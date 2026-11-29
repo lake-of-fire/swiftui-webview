@@ -3174,11 +3174,17 @@ public class WebViewCoordinator: NSObject {
     internal var navigationScrollAxis: NavigationScrollAxis = .vertical
     internal var horizontalForwardSign: CGFloat = 1
 #if os(iOS)
-    internal struct DeferredDownwardNavigationDrag {
+    internal final class DeferredDownwardNavigationDrag {
         let startOffset: CGPoint
         let document: WebViewDocumentCallbackContext
         let navigation: WebViewNavigator.NavigationIntent
         var projectsShortOfBottom = false
+
+        init(startOffset: CGPoint, document: WebViewDocumentCallbackContext, navigation: WebViewNavigator.NavigationIntent) {
+            self.startOffset = startOffset
+            self.document = document
+            self.navigation = navigation
+        }
     }
     internal var deferredDownwardNavigationDrag: DeferredDownwardNavigationDrag?
 #endif

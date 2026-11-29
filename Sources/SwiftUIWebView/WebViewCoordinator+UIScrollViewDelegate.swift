@@ -9,11 +9,7 @@ extension WebViewCoordinator: UIScrollViewDelegate {
         navigator.scrollViewSuppressingNavigationReveal = nil
         deferredDownwardNavigationDrag = nil
         let ownsCallback = beginScrollCallback(for: webView)
-        publishScrollBottomState(for: scrollView)
-        guard ownsCallback() else { return }
         let startOffset = scrollView.contentOffset
-        lastContentOffset = startOffset
-        accumulatedScrollOffset = 0
         let shouldDeferHide = shouldSuppressNativeDownwardNavigationHide?() == true
         let capturedDocument = shouldDeferHide ? captureDocumentCallbackContext(for: webView) : nil
         if let document = capturedDocument {
@@ -23,6 +19,10 @@ extension WebViewCoordinator: UIScrollViewDelegate {
                 navigation: navigator.navigationIntent
             )
         }
+        publishScrollBottomState(for: scrollView)
+        guard ownsCallback() else { return }
+        lastContentOffset = scrollView.contentOffset
+        accumulatedScrollOffset = 0
 #if DEBUG
         let offsets = verticalScrollOffsets(in: scrollView)
         navigator.uiTestNavigationDragProbeText = "event=begin;start=\(startOffset.y);eligible=\(shouldDeferHide);context=\(capturedDocument == nil ? "none" : "captured");deferred=\(deferredDownwardNavigationDrag != nil);projected=none;max=\(offsets.upperBound);settled=none;hide=none"
@@ -47,37 +47,45 @@ extension WebViewCoordinator: UIScrollViewDelegate {
         // Measure the downward travel only at settlement, using the actual offset.
         let offsets = verticalScrollOffsets(in: scrollView)
         let projectedBottom = Self.verticalScrollOffsetIsAtEnd(projectedTargetY, offsets: offsets)
-        deferredDownwardNavigationDrag?.projectsShortOfBottom = !projectedBottom
+        drag.projectsShortOfBottom = !projectedBottom
 #if DEBUG
+        let remainingAtRelease = offsets.upperBound - scrollView.contentOffset.y
         let acceptedProbe = navigator.uiTestNavigationDragProbeText
-        navigator.uiTestNavigationDragProbeText = "\(acceptedProbe);event=willEnd-accepted;start=\(drag.startOffset.y);projected=\(projectedTargetY);max=\(offsets.upperBound);settled=none;projectedBottom=\(projectedBottom)"
+        navigator.uiTestNavigationDragProbeText = "\(acceptedProbe);event=willEnd-accepted;start=\(drag.startOffset.y);projected=\(projectedTargetY);max=\(offsets.upperBound);settled=none;projectedBottom=\(projectedBottom);remainingAtRelease=\(remainingAtRelease)"
 #endif
     }
 
     public func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
         guard let webView = navigator.webView, webView.scrollView === scrollView else { return }
         navigator.scrollViewSuppressingNavigationReveal = nil
-        let ownsCallback = beginScrollCallback(for: webView)
-        publishScrollBottomState(for: scrollView)
-        guard ownsCallback() else { return }
-        guard !decelerate else { return }
-        finishDeferredDownwardNavigationDrag(in: scrollView)
-        guard ownsCallback() else { return }
-        accumulatedScrollOffset = 0
-        lastContentOffset = scrollView.contentOffset
-        refreshPaginationReadback(reason: "scroll.endDrag")
+        if decelerate {
+            _ = beginScrollCallback(for: webView)
+            publishScrollBottomState(for: scrollView)
+        } else {
+            finishScrollGesture(for: webView, reason: "scroll.endDrag")
+        }
     }
 
     public func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
         guard let webView = navigator.webView, webView.scrollView === scrollView else { return }
+        finishScrollGesture(for: webView, reason: "scroll.endDecelerating")
+    }
+
+    private func finishScrollGesture(for webView: WKWebView, reason: String) {
+        let scrollView = webView.scrollView
         let ownsCallback = beginScrollCallback(for: webView)
+        let ownsSettlement = navigationCallbackFence(for: webView)
+        let drag = deferredDownwardNavigationDrag
         publishScrollBottomState(for: scrollView)
-        guard ownsCallback() else { return }
-        finishDeferredDownwardNavigationDrag(in: scrollView)
+        // A nested scroll sample can supersede offset bookkeeping without
+        // invalidating the same drag's one settlement.
+        if let drag, ownsSettlement() {
+            finishDeferredDownwardNavigationDrag(drag, in: scrollView)
+        }
         guard ownsCallback() else { return }
         accumulatedScrollOffset = 0
         lastContentOffset = scrollView.contentOffset
-        refreshPaginationReadback(reason: "scroll.endDecelerating")
+        refreshPaginationReadback(reason: reason)
     }
 
     public func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
@@ -136,8 +144,11 @@ extension WebViewCoordinator: UIScrollViewDelegate {
         lastContentOffset = currentOffset
     }
 
-    private func finishDeferredDownwardNavigationDrag(in scrollView: UIScrollView) {
-        guard let drag = deferredDownwardNavigationDrag else { return }
+    private func finishDeferredDownwardNavigationDrag(
+        _ drag: DeferredDownwardNavigationDrag,
+        in scrollView: UIScrollView
+    ) {
+        guard deferredDownwardNavigationDrag === drag else { return }
         deferredDownwardNavigationDrag = nil
         let offsets = verticalScrollOffsets(in: scrollView)
         let settledOffset = scrollView.contentOffset
@@ -155,7 +166,8 @@ extension WebViewCoordinator: UIScrollViewDelegate {
         let priorProbe = navigator.uiTestNavigationDragProbeText
         navigator.uiTestNavigationDragProbeText = "\(priorProbe);event=settlement;max=\(offsets.upperBound);settled=\(settledOffset.y);hide=\(shouldHide)"
 #endif
-        guard shouldHide else { return }
+        guard shouldHide, deferredDownwardNavigationDrag == nil,
+              ownsDocumentCallbackContext(drag.document), navigator.isCurrent(drag.navigation) else { return }
 
         // Recheck after settlement in case layout or the viewport moved during
         // deceleration. This also keeps the hide from changing the drag's insets.
