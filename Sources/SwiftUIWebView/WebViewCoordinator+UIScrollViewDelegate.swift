@@ -7,12 +7,66 @@ extension WebViewCoordinator: UIScrollViewDelegate {
     public func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         guard let webView = navigator.webView, webView.scrollView === scrollView else { return }
         navigator.scrollViewSuppressingNavigationReveal = nil
+        deferredDownwardNavigationDrag = nil
         let ownsCallback = beginScrollCallback(for: webView)
         publishScrollBottomState(for: scrollView)
         guard ownsCallback() else { return }
         lastContentOffset = scrollView.contentOffset
         accumulatedScrollOffset = 0
+        let shouldDeferHide = shouldSuppressNativeDownwardNavigationHide?() == true
+        let capturedDocument = shouldDeferHide ? captureDocumentCallbackContext(for: webView) : nil
+        if shouldDeferHide, let document = capturedDocument {
+            deferredDownwardNavigationDrag = DeferredDownwardNavigationDrag(
+                startOffset: scrollView.contentOffset,
+                document: document,
+                navigation: navigator.navigationIntent
+            )
+        }
+#if DEBUG
+        let offsets = verticalScrollOffsets(in: scrollView)
+        navigator.uiTestNavigationDragProbeText = "event=begin;start=\(scrollView.contentOffset.y);eligible=\(shouldDeferHide);context=\(capturedDocument == nil ? "none" : "captured");deferred=\(deferredDownwardNavigationDrag != nil);projected=none;max=\(offsets.upperBound);settled=none;hide=none"
+#endif
         refreshNavigationScrollSemantics(scrollView)
+    }
+
+    public func scrollViewWillEndDragging(
+        _ scrollView: UIScrollView,
+        withVelocity _: CGPoint,
+        targetContentOffset: UnsafeMutablePointer<CGPoint>
+    ) {
+#if DEBUG
+        let candidateWebView = navigator.webView
+        let webViewMatches = candidateWebView.map { $0.scrollView === scrollView } ?? false
+        let candidateDrag = deferredDownwardNavigationDrag
+        let contextCurrent = candidateWebView.map { webView in
+            candidateDrag.map { ownsDocumentCallbackContext($0.document) } ?? false
+        } ?? false
+        let navigationCurrent = candidateDrag.map { navigator.isCurrent($0.navigation) } ?? false
+        let priorProbe = navigator.uiTestNavigationDragProbeText
+        navigator.uiTestNavigationDragProbeText = "\(priorProbe);event=willEnd-entered;webView=\(webViewMatches);deferred=\(candidateDrag != nil);context=\(contextCurrent);navigation=\(navigationCurrent);projected=none"
+#endif
+        guard let webView = navigator.webView, webView.scrollView === scrollView,
+              let drag = deferredDownwardNavigationDrag,
+              ownsDocumentCallbackContext(drag.document),
+              navigator.isCurrent(drag.navigation) else { return }
+
+        // WKWebView owns momentum and snapping. Keep the sheet open when its
+        // target is at the end, even though the current offset is still short.
+        let offsets = verticalScrollOffsets(in: scrollView)
+        let shouldHide = Self.shouldHideNavigationAfterVerticalDrag(
+            from: drag.startOffset,
+            to: targetContentOffset.pointee,
+            offsets: offsets
+        )
+        deferredDownwardNavigationDrag?.projectedTargetY = targetContentOffset.pointee.y
+        deferredDownwardNavigationDrag?.projectedBottom = Self.verticalScrollOffsetIsAtEnd(
+            targetContentOffset.pointee.y, offsets: offsets
+        )
+#if DEBUG
+        let acceptedProbe = navigator.uiTestNavigationDragProbeText
+        navigator.uiTestNavigationDragProbeText = "\(acceptedProbe);event=willEnd-accepted;start=\(drag.startOffset.y);projected=\(targetContentOffset.pointee.y);max=\(offsets.upperBound);settled=none;projectedBottom=\(Self.verticalScrollOffsetIsAtEnd(targetContentOffset.pointee.y, offsets: offsets));hide=\(shouldHide)"
+#endif
+        deferredDownwardNavigationDrag?.shouldHideOnSettlement = shouldHide
     }
 
     public func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
@@ -22,6 +76,8 @@ extension WebViewCoordinator: UIScrollViewDelegate {
         publishScrollBottomState(for: scrollView)
         guard ownsCallback() else { return }
         guard !decelerate else { return }
+        finishDeferredDownwardNavigationDrag(in: scrollView)
+        guard ownsCallback() else { return }
         accumulatedScrollOffset = 0
         lastContentOffset = scrollView.contentOffset
         refreshPaginationReadback(reason: "scroll.endDrag")
@@ -31,6 +87,8 @@ extension WebViewCoordinator: UIScrollViewDelegate {
         guard let webView = navigator.webView, webView.scrollView === scrollView else { return }
         let ownsCallback = beginScrollCallback(for: webView)
         publishScrollBottomState(for: scrollView)
+        guard ownsCallback() else { return }
+        finishDeferredDownwardNavigationDrag(in: scrollView)
         guard ownsCallback() else { return }
         accumulatedScrollOffset = 0
         lastContentOffset = scrollView.contentOffset
@@ -83,7 +141,7 @@ extension WebViewCoordinator: UIScrollViewDelegate {
                 )
 #endif
                 withAnimation(.easeIn(duration: newValue ? 0.3 : 0.1)) {
-                    self.setHideNavigationDueToScroll(newValue)
+                    self.setHideNavigationDueToScroll(newValue, cause: "native-live")
                 }
             }
             guard ownsCallback() else { return }
@@ -91,6 +149,33 @@ extension WebViewCoordinator: UIScrollViewDelegate {
         }
 
         lastContentOffset = currentOffset
+    }
+
+    private func finishDeferredDownwardNavigationDrag(in scrollView: UIScrollView) {
+        guard let drag = deferredDownwardNavigationDrag else { return }
+        deferredDownwardNavigationDrag = nil
+        let offsets = verticalScrollOffsets(in: scrollView)
+        let shouldHide = drag.shouldHideOnSettlement
+            && shouldSuppressNativeDownwardNavigationHide?() == true
+            && ownsDocumentCallbackContext(drag.document)
+            && navigator.isCurrent(drag.navigation)
+            && !currentHideNavigationDueToScroll
+            && Self.shouldHideNavigationAfterVerticalDrag(
+                from: drag.startOffset,
+                to: scrollView.contentOffset,
+                offsets: offsets
+            )
+#if DEBUG
+        let priorProbe = navigator.uiTestNavigationDragProbeText
+        navigator.uiTestNavigationDragProbeText = "\(priorProbe);event=settlement;start=\(drag.startOffset.y);projected=\(drag.projectedTargetY ?? -1);max=\(offsets.upperBound);settled=\(scrollView.contentOffset.y);projectedBottom=\(drag.projectedBottom);hide=\(shouldHide)"
+#endif
+        guard shouldHide else { return }
+
+        // Recheck after settlement in case layout or the viewport moved during
+        // deceleration. This also keeps the hide from changing the drag's insets.
+        withAnimation(.easeIn(duration: 0.3)) {
+            setHideNavigationDueToScroll(true, cause: "native-settlement")
+        }
     }
 
     /// Both bottom-state and navigation bindings can synchronously reenter the delegate.
@@ -211,17 +296,36 @@ extension WebViewCoordinator: UIScrollViewDelegate {
         onScrollBottomStateChanged(isAtEnd)
     }
 
+    private func verticalScrollOffsets(in scrollView: UIScrollView) -> ClosedRange<CGFloat> {
+        let minimum = -scrollView.adjustedContentInset.top
+        let maximum = max(
+            minimum,
+            scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom
+        )
+        return minimum...maximum
+    }
+
+    static func shouldHideNavigationAfterVerticalDrag(
+        from start: CGPoint,
+        to destination: CGPoint,
+        offsets: ClosedRange<CGFloat>
+    ) -> Bool {
+        guard !verticalScrollOffsetIsAtEnd(destination.y, offsets: offsets) else { return false }
+        let startY = min(max(start.y, offsets.lowerBound), offsets.upperBound)
+        let destinationY = min(max(destination.y, offsets.lowerBound), offsets.upperBound)
+        let downwardTravel = destinationY - startY
+        return downwardTravel > 24 && downwardTravel >= abs(destination.x - start.x)
+    }
+
+    private static func verticalScrollOffsetIsAtEnd(_ offset: CGFloat, offsets: ClosedRange<CGFloat>) -> Bool {
+        offsets.upperBound - offsets.lowerBound <= 1 || offset >= offsets.upperBound - 2
+    }
+
     private func scrollOffsetIsAtEnd(_ offset: CGPoint, in scrollView: UIScrollView) -> Bool {
         let isAtEnd: Bool
         switch navigationScrollAxis {
         case .vertical:
-            let minimumOffset = -scrollView.adjustedContentInset.top
-            let maximumOffset = max(
-                minimumOffset,
-                scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom
-            )
-            isAtEnd = maximumOffset - minimumOffset <= 1
-                || offset.y >= maximumOffset - 2
+            isAtEnd = Self.verticalScrollOffsetIsAtEnd(offset.y, offsets: verticalScrollOffsets(in: scrollView))
         case .horizontal:
             let minimumOffset = -scrollView.adjustedContentInset.left
             let maximumOffset = max(

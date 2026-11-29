@@ -3173,6 +3173,17 @@ public class WebViewCoordinator: NSObject {
     internal var accumulatedScrollOffset: CGFloat = 0
     internal var navigationScrollAxis: NavigationScrollAxis = .vertical
     internal var horizontalForwardSign: CGFloat = 1
+#if os(iOS)
+    internal struct DeferredDownwardNavigationDrag {
+        let startOffset: CGPoint
+        let document: WebViewDocumentCallbackContext
+        let navigation: WebViewNavigator.NavigationIntent
+        var shouldHideOnSettlement = false
+        var projectedTargetY: CGFloat?
+        var projectedBottom = false
+    }
+    internal var deferredDownwardNavigationDrag: DeferredDownwardNavigationDrag?
+#endif
     public let paginationController = WebViewPaginationController()
     
     var onNavigationCommitted: ((WebViewState) -> Void)?
@@ -3195,7 +3206,11 @@ public class WebViewCoordinator: NSObject {
     internal var currentHideNavigationDueToScroll: Bool {
         mirroredHideNavigationDueToScroll ?? hideNavigationDueToScroll.wrappedValue
     }
-    internal func setHideNavigationDueToScroll(_ value: Bool) {
+    internal func setHideNavigationDueToScroll(_ value: Bool, cause: String = "native") {
+#if DEBUG
+        let priorProbe = navigator.uiTestNavigationDragProbeText
+        navigator.uiTestNavigationDragProbeText = "\(priorProbe);hideWrite=\(cause);value=\(value)"
+#endif
         mirroredHideNavigationDueToScroll = value
         lastNativeHideNavigationSetAt = Date.timeIntervalSinceReferenceDate
         hideNavigationDueToScroll.wrappedValue = value
@@ -3602,6 +3617,9 @@ public class WebViewCoordinator: NSObject {
 
     @MainActor
     private func invalidateDocumentCallbackContext() {
+#if os(iOS)
+        deferredDownwardNavigationDrag = nil
+#endif
         urlPublicationReceiptSequencer.invalidate()
         scriptCaller?.invalidateJavaScriptBindingCommitFence(
             ownedBy: scriptCallerBindingOwnerID
@@ -4865,8 +4883,10 @@ extension WebViewCoordinator: WKScriptMessageHandler {
 #endif
             if let body = message.body as? [String: Any],
                let requestedHideNavigation = body["hideNavigationDueToScroll"] as? Bool {
+                let reason = body["reason"] as? String ?? "unspecified"
+                let inputType = body["inputType"] as? String ?? "unspecified"
                 withAnimation(.easeOut(duration: 0.18)) {
-                    setHideNavigationDueToScroll(requestedHideNavigation)
+                    setHideNavigationDueToScroll(requestedHideNavigation, cause: "message:\(reason):\(inputType)")
                 }
             } else {
                 if let lastScrollHideNavigationMessageAt,
@@ -4875,7 +4895,7 @@ extension WebViewCoordinator: WKScriptMessageHandler {
                 }
                 let nextHideNavigation = !currentHideNavigationDueToScroll
                 withAnimation(.easeOut(duration: 0.18)) {
-                    setHideNavigationDueToScroll(nextHideNavigation)
+                    setHideNavigationDueToScroll(nextHideNavigation, cause: "blank-tap")
                 }
             }
             return
@@ -5955,6 +5975,9 @@ extension WebViewCoordinator: WKNavigationDelegate {
 }
 
 public class WebViewNavigator: NSObject, ObservableObject {
+#if DEBUG
+    @Published public var uiTestNavigationDragProbeText = "none"
+#endif
 #if os(iOS)
     @MainActor weak var scrollViewSuppressingNavigationReveal: UIScrollView?
 
