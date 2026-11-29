@@ -11,20 +11,21 @@ extension WebViewCoordinator: UIScrollViewDelegate {
         let ownsCallback = beginScrollCallback(for: webView)
         publishScrollBottomState(for: scrollView)
         guard ownsCallback() else { return }
-        lastContentOffset = scrollView.contentOffset
+        let startOffset = scrollView.contentOffset
+        lastContentOffset = startOffset
         accumulatedScrollOffset = 0
         let shouldDeferHide = shouldSuppressNativeDownwardNavigationHide?() == true
         let capturedDocument = shouldDeferHide ? captureDocumentCallbackContext(for: webView) : nil
-        if shouldDeferHide, let document = capturedDocument {
+        if let document = capturedDocument {
             deferredDownwardNavigationDrag = DeferredDownwardNavigationDrag(
-                startOffset: scrollView.contentOffset,
+                startOffset: startOffset,
                 document: document,
                 navigation: navigator.navigationIntent
             )
         }
 #if DEBUG
         let offsets = verticalScrollOffsets(in: scrollView)
-        navigator.uiTestNavigationDragProbeText = "event=begin;start=\(scrollView.contentOffset.y);eligible=\(shouldDeferHide);context=\(capturedDocument == nil ? "none" : "captured");deferred=\(deferredDownwardNavigationDrag != nil);projected=none;max=\(offsets.upperBound);settled=none;hide=none"
+        navigator.uiTestNavigationDragProbeText = "event=begin;start=\(startOffset.y);eligible=\(shouldDeferHide);context=\(capturedDocument == nil ? "none" : "captured");deferred=\(deferredDownwardNavigationDrag != nil);projected=none;max=\(offsets.upperBound);settled=none;hide=none"
 #endif
         refreshNavigationScrollSemantics(scrollView)
     }
@@ -34,39 +35,23 @@ extension WebViewCoordinator: UIScrollViewDelegate {
         withVelocity _: CGPoint,
         targetContentOffset: UnsafeMutablePointer<CGPoint>
     ) {
-#if DEBUG
-        let candidateWebView = navigator.webView
-        let webViewMatches = candidateWebView.map { $0.scrollView === scrollView } ?? false
-        let candidateDrag = deferredDownwardNavigationDrag
-        let contextCurrent = candidateWebView.map { webView in
-            candidateDrag.map { ownsDocumentCallbackContext($0.document) } ?? false
-        } ?? false
-        let navigationCurrent = candidateDrag.map { navigator.isCurrent($0.navigation) } ?? false
-        let priorProbe = navigator.uiTestNavigationDragProbeText
-        navigator.uiTestNavigationDragProbeText = "\(priorProbe);event=willEnd-entered;webView=\(webViewMatches);deferred=\(candidateDrag != nil);context=\(contextCurrent);navigation=\(navigationCurrent);projected=none"
-#endif
         guard let webView = navigator.webView, webView.scrollView === scrollView,
               let drag = deferredDownwardNavigationDrag,
               ownsDocumentCallbackContext(drag.document),
               navigator.isCurrent(drag.navigation) else { return }
 
-        // WKWebView owns momentum and snapping. Keep the sheet open when its
-        // target is at the end, even though the current offset is still short.
+        let projectedTargetY = targetContentOffset.pointee.y
+        guard projectedTargetY.isFinite else { return }
+
+        // The native projection can veto a hide if momentum will reach the end.
+        // Measure the downward travel only at settlement, using the actual offset.
         let offsets = verticalScrollOffsets(in: scrollView)
-        let shouldHide = Self.shouldHideNavigationAfterVerticalDrag(
-            from: drag.startOffset,
-            to: targetContentOffset.pointee,
-            offsets: offsets
-        )
-        deferredDownwardNavigationDrag?.projectedTargetY = targetContentOffset.pointee.y
-        deferredDownwardNavigationDrag?.projectedBottom = Self.verticalScrollOffsetIsAtEnd(
-            targetContentOffset.pointee.y, offsets: offsets
-        )
+        let projectedBottom = Self.verticalScrollOffsetIsAtEnd(projectedTargetY, offsets: offsets)
+        deferredDownwardNavigationDrag?.projectsShortOfBottom = !projectedBottom
 #if DEBUG
         let acceptedProbe = navigator.uiTestNavigationDragProbeText
-        navigator.uiTestNavigationDragProbeText = "\(acceptedProbe);event=willEnd-accepted;start=\(drag.startOffset.y);projected=\(targetContentOffset.pointee.y);max=\(offsets.upperBound);settled=none;projectedBottom=\(Self.verticalScrollOffsetIsAtEnd(targetContentOffset.pointee.y, offsets: offsets));hide=\(shouldHide)"
+        navigator.uiTestNavigationDragProbeText = "\(acceptedProbe);event=willEnd-accepted;start=\(drag.startOffset.y);projected=\(projectedTargetY);max=\(offsets.upperBound);settled=none;projectedBottom=\(projectedBottom)"
 #endif
-        deferredDownwardNavigationDrag?.shouldHideOnSettlement = shouldHide
     }
 
     public func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
@@ -155,19 +140,20 @@ extension WebViewCoordinator: UIScrollViewDelegate {
         guard let drag = deferredDownwardNavigationDrag else { return }
         deferredDownwardNavigationDrag = nil
         let offsets = verticalScrollOffsets(in: scrollView)
-        let shouldHide = drag.shouldHideOnSettlement
+        let settledOffset = scrollView.contentOffset
+        let shouldHide = drag.projectsShortOfBottom
             && shouldSuppressNativeDownwardNavigationHide?() == true
             && ownsDocumentCallbackContext(drag.document)
             && navigator.isCurrent(drag.navigation)
             && !currentHideNavigationDueToScroll
             && Self.shouldHideNavigationAfterVerticalDrag(
                 from: drag.startOffset,
-                to: scrollView.contentOffset,
+                to: settledOffset,
                 offsets: offsets
             )
 #if DEBUG
         let priorProbe = navigator.uiTestNavigationDragProbeText
-        navigator.uiTestNavigationDragProbeText = "\(priorProbe);event=settlement;start=\(drag.startOffset.y);projected=\(drag.projectedTargetY ?? -1);max=\(offsets.upperBound);settled=\(scrollView.contentOffset.y);projectedBottom=\(drag.projectedBottom);hide=\(shouldHide)"
+        navigator.uiTestNavigationDragProbeText = "\(priorProbe);event=settlement;max=\(offsets.upperBound);settled=\(settledOffset.y);hide=\(shouldHide)"
 #endif
         guard shouldHide else { return }
 

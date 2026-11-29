@@ -3178,9 +3178,7 @@ public class WebViewCoordinator: NSObject {
         let startOffset: CGPoint
         let document: WebViewDocumentCallbackContext
         let navigation: WebViewNavigator.NavigationIntent
-        var shouldHideOnSettlement = false
-        var projectedTargetY: CGFloat?
-        var projectedBottom = false
+        var projectsShortOfBottom = false
     }
     internal var deferredDownwardNavigationDrag: DeferredDownwardNavigationDrag?
 #endif
