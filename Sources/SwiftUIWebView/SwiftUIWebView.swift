@@ -2940,12 +2940,13 @@ public class WebViewCoordinator: NSObject {
     
     var navigator: WebViewNavigator
     var scriptCaller: WebViewScriptCaller?
-    private var scriptCallerReplacementGeneration: UInt64 = 0
+    internal private(set) var scriptCallerReplacementGeneration: UInt64 = 0
     private let scriptCallerBindingOwnerID = UUID()
     private weak var scriptCallerBoundWebView: WKWebView?
     private var documentCallbackGeneration: UInt64 = 0
     private var navigationPolicyGeneration: UInt64 = 0
     private var documentCallbackContextIsActive = false
+    private var navigationScrollDocument: WebViewNavigationScrollDocument?
     private let trustedUserActionAdmissions =
         WebViewTrustedUserActionAdmissionStore()
     // Existence of the displayed committed document is independent from its
@@ -3002,6 +3003,28 @@ public class WebViewCoordinator: NSObject {
     internal var scrollBottomBoundsObservation: NSKeyValueObservation?
     internal var scrollBottomContentInsetObservation: NSKeyValueObservation?
     internal var lastPublishedScrollBottomState: Bool?
+    @MainActor
+    internal final class InitialScrollBottomPublication {
+        enum RendererWaitState: Equatable {
+            case pending, resolvingScrollSemantics, needsScrollSemantics, completed, retired
+        }
+
+        let context: WebViewDocumentCallbackContext
+        var rendererWaitState: RendererWaitState = .pending {
+            didSet {
+                deadlineTask?.cancel()
+                deadlineTask = nil
+            }
+        }
+        var deadlineTask: Task<Void, Never>?
+
+        init(context: WebViewDocumentCallbackContext) {
+            self.context = context
+        }
+
+        deinit { deadlineTask?.cancel() }
+    }
+    internal var initialScrollBottomPublication: InitialScrollBottomPublication?
     private var awaitingSnapshotReload = false
     private var snapshotReloadCommitted = false
     private var snapshotReloadDocumentReady = false
@@ -3458,6 +3481,12 @@ public class WebViewCoordinator: NSObject {
         )
         documentCallbackGeneration &+= 1
         documentCallbackContextIsActive = false
+        navigationScrollDocument = nil
+#if os(iOS)
+        initialScrollBottomPublication?.rendererWaitState = .retired
+        initialScrollBottomPublication = nil
+        navigator.scrollViewSuppressingNavigationReveal = nil
+#endif
         trustedUserActionAdmissions.invalidateAll()
         cancelPendingWebViewDocumentCallbackTasks(&pendingDocumentCallbackTasks)
     }
@@ -3473,6 +3502,26 @@ public class WebViewCoordinator: NSObject {
         urlPublicationReceiptSequencer.configure(webViewID: ObjectIdentifier(sourceWebView),
             binding: javaScriptBindingToken(for: sourceWebView), url: sourceWebView.url)
         trustedUserActionAdmissions.invalidateAll()
+    }
+
+    @MainActor
+    private func installNavigationScrollDocument(for webView: WKWebView) {
+        guard messageHandlers.handlers["ebookNavigationVisibility"] != nil,
+              let context = captureDocumentCallbackContext(for: webView) else { return }
+        let owner: WebViewNavigationScrollDocument
+        if let current = navigationScrollDocument, current.context == context {
+            owner = current
+        } else {
+            owner = WebViewNavigationScrollDocument(
+                context: context, sequence: WebViewMessageReceiptSequencer.reserve()
+            )
+            navigationScrollDocument = owner
+        }
+        webView.__callAsyncJavaScript(
+            WebViewNavigationScrollDocument.installJavaScript,
+            arguments: ["identifier": owner.identifier], inFrame: nil, in: .page,
+            completionHandler: nil
+        )
     }
 
     @MainActor
@@ -3770,6 +3819,17 @@ public class WebViewCoordinator: NSObject {
         invalidateContentRulesApplication(on: webView)
     }
 
+#if os(iOS)
+    @MainActor
+    internal func canPublishScrollBottomState(for webView: WKWebView) -> Bool {
+        // Retired documents must wait for the successor's committed layout.
+        guard hasCommittedDocument else { return documentCallbackGeneration == 0 }
+        guard let context = captureDocumentCallbackContext(for: webView),
+              let publication = initialScrollBottomPublication else { return false }
+        return publication.context == context && publication.rendererWaitState == .completed
+    }
+#endif
+
     @MainActor
     private func invalidateWebViewObservations() {
         urlObservation?.invalidate()
@@ -3789,6 +3849,9 @@ public class WebViewCoordinator: NSObject {
         scrollBottomContentInsetObservation = nil
         scrollBottomObservedScrollView = nil
         lastPublishedScrollBottomState = nil
+        // Reinstalling observations can leave the finished document in place.
+        // Retain its context so installation can rearm without another finish.
+        initialScrollBottomPublication?.rendererWaitState = .retired
 #endif
         pendingProgressUpdateTask?.cancel()
         pendingProgressUpdateTask = nil
@@ -4570,6 +4633,15 @@ extension WebViewCoordinator: WKScriptMessageHandler {
                 userContentController: userContentController
               ) else { return }
 
+        if let body = message.body as? [String: Any],
+           WebViewNavigationScrollDocument.requiresSender(name: message.name, body: body) {
+            guard navigationScrollDocument?.admits(
+                body[WebViewNavigationScrollDocument.senderField] as? String,
+                isMainFrame: message.frameInfo.isMainFrame,
+                current: captureDocumentCallbackContext(for: sourceWebView)
+            ) == true else { return }
+        }
+
         if message.name == WebViewTrustedUserActionBroker.handlerName {
             guard let body = message.body as? [String: Any],
                   let action = body["action"] as? String,
@@ -5019,6 +5091,11 @@ extension WebViewCoordinator: WKNavigationDelegate {
         
         onNavigationFinished?(newState)
         guard isCurrentCallback() else { return }
+        installNavigationScrollDocument(for: webView)
+#if os(iOS)
+        publishInitialScrollBottomState(for: webView)
+        guard isCurrentCallback() else { return }
+#endif
 
         restoreConfiguredContentRulesAfterBypassIfNeeded(
             on: webView,
@@ -5152,6 +5229,13 @@ extension WebViewCoordinator: WKNavigationDelegate {
             isCurrent: isCurrentCallback
         )
         guard isCurrentCallback() else { return }
+        if preservesCommittedDocument {
+            installNavigationScrollDocument(for: webView)
+#if os(iOS)
+            publishInitialScrollBottomState(for: webView)
+            guard isCurrentCallback() else { return }
+#endif
+        }
         restoreConfiguredContentRulesAfterBypassIfNeeded(
             on: webView,
             navigation: navigation
@@ -5262,6 +5346,9 @@ extension WebViewCoordinator: WKNavigationDelegate {
         invalidatePageStateExtraction()
         invalidateDocumentCallbackContext()
         hasCommittedDocument = true
+#if os(iOS)
+        lastPublishedScrollBottomState = nil
+#endif
         scriptCaller?.removeAllMultiTargetFrames()
         activateDocumentCallbackContext(for: webView)
 #if os(iOS)
@@ -5366,6 +5453,7 @@ extension WebViewCoordinator: WKNavigationDelegate {
         guard isCurrentCallback() else { return }
         onNavigationCommitted?(newState)
         guard isCurrentCallback() else { return }
+        installNavigationScrollDocument(for: webView)
 #if os(iOS)
         webView.applyUnderPageFallbackBackgroundColor(config: config)
         webView.applyConfiguredBackgroundForReaderDocumentIfNeeded(config: config, reason: "navigation.commit")
@@ -5714,6 +5802,23 @@ extension WebViewCoordinator: WKNavigationDelegate {
 }
 
 public class WebViewNavigator: NSObject, ObservableObject {
+#if os(iOS)
+    @MainActor internal weak var scrollViewSuppressingNavigationReveal: UIScrollView?
+
+    /// A host-driven collapse can suppress native reveal for this drag only.
+    @MainActor
+    public func suppressNavigationRevealForCurrentDrag() {
+        guard let scrollView = webView?.scrollView,
+              scrollView.isTracking || scrollView.isDragging else { return }
+        scrollViewSuppressingNavigationReveal = scrollView
+    }
+
+    @MainActor
+    func allowsScrollDrivenNavigationVisibility(_ hidden: Bool, for scrollView: UIScrollView) -> Bool {
+        hidden || scrollViewSuppressingNavigationReveal !== scrollView
+    }
+#endif
+
     /// Authority for one navigator intent, independent of URL equality. A newer
     /// intent invalidates an older asynchronous resolver before it can dispatch.
     public struct NavigationIntent: Equatable, Sendable {
@@ -6861,6 +6966,11 @@ public class WebViewNavigator: NSObject, ObservableObject {
     @MainActor
     weak var webView: WKWebView? {
         didSet {
+#if os(iOS)
+            if oldValue !== webView {
+                scrollViewSuppressingNavigationReveal = nil
+            }
+#endif
             // A queued load keeps its identity on first attachment. Detaching
             // or replacing an existing native host retires that document owner.
             if oldValue != nil, oldValue !== webView {
