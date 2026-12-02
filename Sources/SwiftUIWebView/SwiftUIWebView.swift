@@ -6238,7 +6238,6 @@ public class WebViewNavigator: NSObject, ObservableObject {
     ) -> UUID? {
         guard let progressID,
               issuedNavigationProgressID == progressID,
-              issuedNavigationIdentity != nil,
               issuedNavigationProgressHasStarted,
               !issuedNavigationIsPreparedData,
               issuedNavigationProgressURL?.absoluteString == url.absoluteString else {
