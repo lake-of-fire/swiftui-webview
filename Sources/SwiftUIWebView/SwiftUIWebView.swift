@@ -2972,6 +2972,7 @@ public class WebViewCoordinator: NSObject {
     private var latestURLPublicationReceiptSequence: UInt64 = 0
     private var estimatedProgressObservation: NSKeyValueObservation?
     private var isLoadingObservation: NSKeyValueObservation?
+    private var loadingObservationGeneration: UInt64 = 0
 #if os(iOS)
     private var sampledPageTopColorObservation: NSKeyValueObservation?
 #endif
@@ -3832,6 +3833,7 @@ public class WebViewCoordinator: NSObject {
 
     @MainActor
     private func invalidateWebViewObservations() {
+        loadingObservationGeneration &+= 1
         urlObservation?.invalidate()
         urlObservation = nil
         estimatedProgressObservation?.invalidate()
@@ -4255,31 +4257,20 @@ public class WebViewCoordinator: NSObject {
             }
         }
 
+        let observationGeneration = loadingObservationGeneration
         estimatedProgressObservation = webView.observe(\.estimatedProgress, options: [.initial, .new]) { [weak self] webView, change in
-            guard let self else { return }
-            guard let progress = change.newValue else { return }
+            guard change.newValue != nil else { return }
             Task { @MainActor [weak self, weak webView] in
-                guard let self,
-                      let webView,
-                      self.ownsWebView(webView) else {
-                    return
-                }
-                guard !self.navigator.hasPendingInternalReaderLoadBeforeProvisionalStart else { return }
-                self.updateLoadingProgress(isLoading: nil, estimatedProgress: progress)
+                guard let webView else { return }
+                self?.sampleObservedLoadingProgress(from: webView, generation: observationGeneration)
             }
         }
 
         isLoadingObservation = webView.observe(\.isLoading, options: [.initial, .new]) { [weak self] webView, change in
-            guard let self else { return }
-            guard let isLoading = change.newValue else { return }
+            guard change.newValue != nil else { return }
             Task { @MainActor [weak self, weak webView] in
-                guard let self,
-                      let webView,
-                      self.ownsWebView(webView) else {
-                    return
-                }
-                guard !self.navigator.hasPendingInternalReaderLoadBeforeProvisionalStart else { return }
-                self.updateLoadingProgress(isLoading: isLoading, estimatedProgress: nil)
+                guard let webView else { return }
+                self?.sampleObservedLoadingProgress(from: webView, generation: observationGeneration)
             }
         }
 
@@ -4527,6 +4518,15 @@ public class WebViewCoordinator: NSObject {
         updateLoadingProgress(isLoading: isLoading, estimatedProgress: navigator.webView?.estimatedProgress)
 
         return newState
+    }
+
+    @MainActor
+    private func sampleObservedLoadingProgress(from webView: WKWebView, generation: UInt64) {
+        guard loadingObservationGeneration == generation, ownsWebView(webView),
+              !navigator.hasPendingInternalReaderLoadBeforeProvisionalStart else { return }
+        // KVO wakes this task. The native load may have changed on this same
+        // WebView before the task runs, so sample both fields on the main actor.
+        updateLoadingProgress(isLoading: webView.isLoading, estimatedProgress: webView.estimatedProgress)
     }
 
     @MainActor
@@ -11247,17 +11247,7 @@ extension WebView: UIViewControllerRepresentable {
         config: WebViewConfig,
         coordinator: WebViewCoordinator
     ) -> EnhancedWKWebView {
-        let createWebView = makeDetachedWebViewFactory(config: config)
-        let web: EnhancedWKWebView
-        if let resolvedWebViewPool {
-            resolvedWebViewPool.setCreationClosureIfNeeded(createWebView)
-            web = resolvedWebViewPool.dequeue(
-                preferredContentID: poolContentID,
-                createIfNeeded: createWebView
-            )
-        } else {
-            web = createWebView()
-        }
+        let web = acquireDetachedWebView(config: config)
         
         web.buildMenu = buildMenu
         
@@ -11344,7 +11334,6 @@ extension WebView: UIViewControllerRepresentable {
             nativeLookupHitTestingEnabled,
             reason: "configureWebView"
         )
-        refreshDarkModeSetting(webView: webView)
         applyVisualConfiguration(
             webView: webView,
             containerView: controller.view,
@@ -11940,23 +11929,7 @@ public final class WebViewHostNSView: NSView {
 extension WebView: NSViewRepresentable {
     @MainActor
     public func makeNSView(context: Context) -> WebViewHostNSView {
-        let createWebView = makeDetachedWebViewFactory(
-            config: config,
-            drawsBackground: drawsBackground
-        )
-        if let resolvedWebViewPool {
-            resolvedWebViewPool.setCreationClosureIfNeeded(createWebView)
-        }
-
-        let webView: EnhancedWKWebView
-        if let resolvedWebViewPool {
-            webView = resolvedWebViewPool.dequeue(
-                preferredContentID: poolContentID,
-                createIfNeeded: createWebView
-            )
-        } else {
-            webView = createWebView()
-        }
+        let webView = acquireDetachedWebView(config: config, drawsBackground: drawsBackground)
         context.coordinator.registerReturnOwner(for: webView, pool: resolvedWebViewPool)
 
         let resolvedContentRules = navigator.peekContentRulesBypass(for: webView) ? nil : config.contentRules
@@ -11982,8 +11955,6 @@ extension WebView: NSViewRepresentable {
             webView.isInspectable = true
         }
         
-        refreshDarkModeSetting(webView: webView)
-
         let hostView = WebViewHostNSView(webView: webView)
         navigator.nativeLookupHitTesting.isEnabled = config.nativeLookupHitTestingEnabled
         hostView.setNativeLookupHitTestStore(navigator.nativeLookupHitTesting)
@@ -12183,6 +12154,16 @@ extension WebView: NSViewRepresentable {
 #endif
 
 extension WebView {
+    @MainActor
+    func acquireDetachedWebView(config: WebViewConfig, drawsBackground: Bool = false) -> EnhancedWKWebView {
+        let createWebView = makeDetachedWebViewFactory(config: config, drawsBackground: drawsBackground)
+        guard let resolvedWebViewPool else { return createWebView() }
+        resolvedWebViewPool.setCreationClosureIfNeeded(createWebView)
+        let webView = resolvedWebViewPool.dequeue(preferredContentID: poolContentID, createIfNeeded: createWebView)
+        Self.applyDarkModeSetting(config.darkModeSetting, to: webView)
+        return webView
+    }
+
     /// Returns a pool-safe factory that captures only WebKit creation inputs.
     ///
     /// The pool can outlive the SwiftUI `WebView` value that installed it. Capturing
@@ -12219,6 +12200,7 @@ extension WebView {
             }
 
             let webView = EnhancedWKWebView(frame: .zero, configuration: configuration)
+            Self.applyDarkModeSetting(config.darkModeSetting, to: webView)
 #if os(iOS)
             webView.isOpaque = config.isOpaque
             if #available(iOS 14.0, *) {
@@ -12338,9 +12320,14 @@ extension WebView {
 
     @MainActor
     func refreshDarkModeSetting(webView: WKWebView) {
+        Self.applyDarkModeSetting(config.darkModeSetting, to: webView)
+    }
+
+    @MainActor
+    private static func applyDarkModeSetting(_ setting: DarkModeSetting, to webView: WKWebView) {
 #if os(iOS)
         let desiredStyle: UIUserInterfaceStyle
-        switch config.darkModeSetting {
+        switch setting {
         case .system:
             desiredStyle = .unspecified
         case .darkModeOverride:
@@ -12353,7 +12340,7 @@ extension WebView {
         }
 #elseif os(macOS)
         let desiredAppearanceName: NSAppearance.Name?
-        switch config.darkModeSetting {
+        switch setting {
         case .system:
             desiredAppearanceName = nil
         case .darkModeOverride:

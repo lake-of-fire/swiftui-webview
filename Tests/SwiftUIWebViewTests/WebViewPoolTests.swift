@@ -238,6 +238,66 @@ final class WebViewPoolTests: XCTestCase {
         )
     }
 
+    func testDetachedFactoryUsesItsCapturedAppearanceBeforeMounting() {
+        let source = WebView(navigator: WebViewNavigator(), state: .constant(.empty))
+        let dark = WebViewConfig(darkModeSetting: .darkModeOverride)
+        let webView = source.makeDetachedWebViewFactory(config: dark)()
+
+        XCTAssertNil(webView.superview)
+#if os(iOS)
+        XCTAssertEqual(webView.overrideUserInterfaceStyle, .dark)
+#elseif os(macOS)
+        XCTAssertEqual(webView.appearance?.name, .darkAqua)
+#endif
+    }
+
+    func testRefreshingPooledWebViewSwitchesAppearanceAndRestoresSystemDefault() {
+        let pool = WebViewPool(warmUpCount: 1)
+        defer { pool.invalidate() }
+        let navigator = WebViewNavigator()
+        let state = Binding<WebViewState>.constant(.empty)
+        let dark = WebViewConfig(darkModeSetting: .darkModeOverride)
+        let light = WebViewConfig(darkModeSetting: .alwaysLightMode)
+        let system = WebViewConfig(darkModeSetting: .system)
+        let source = WebView(navigator: navigator, state: state, webViewPool: pool)
+        let makeDarkWebView = source.makeDetachedWebViewFactory(config: dark)
+        var warmedWebView: EnhancedWKWebView?
+        pool.setCreationClosureIfNeeded {
+            let webView = makeDarkWebView()
+            warmedWebView = webView
+            return webView
+        }
+        let reused = source.acquireDetachedWebView(config: dark)
+        XCTAssertTrue(reused === warmedWebView)
+        XCTAssertNil(reused.superview)
+#if os(iOS)
+        XCTAssertEqual(reused.overrideUserInterfaceStyle, .dark)
+#elseif os(macOS)
+        XCTAssertEqual(reused.appearance?.name, .darkAqua)
+#endif
+        pool.enqueue(reused)
+
+        let lightWebView = source.acquireDetachedWebView(config: light)
+        XCTAssertTrue(lightWebView === reused)
+        XCTAssertNil(lightWebView.superview)
+#if os(iOS)
+        XCTAssertEqual(lightWebView.overrideUserInterfaceStyle, .light)
+#elseif os(macOS)
+        XCTAssertEqual(lightWebView.appearance?.name, .aqua)
+#endif
+        pool.enqueue(lightWebView)
+
+        let systemWebView = source.acquireDetachedWebView(config: system)
+        XCTAssertTrue(systemWebView === reused)
+        XCTAssertNil(systemWebView.superview)
+#if os(iOS)
+        XCTAssertEqual(systemWebView.overrideUserInterfaceStyle, .unspecified)
+#elseif os(macOS)
+        XCTAssertNil(systemWebView.appearance)
+#endif
+        pool.enqueue(systemWebView)
+    }
+
     func testDetachedProductionFactoryDoesNotRetainSourceNavigatorOrPrewarmer() {
         weak var weakNavigator: WebViewNavigator?
         weak var weakPrewarmer: WebViewPrewarmer?
