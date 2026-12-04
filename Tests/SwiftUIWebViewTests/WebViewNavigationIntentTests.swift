@@ -154,6 +154,165 @@ final class WebViewNavigationIntentTests: XCTestCase {
         XCTAssertEqual(navigator.debugLoadSnapshot.lastRequestURL, url.absoluteString)
     }
 
+    func testHistoryNavigationCanCaptureItsExactReaderModeProgressSource() async throws {
+        let probe = IssuedNavigationProbe()
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.setURLSchemeHandler(probe, forURLScheme: "fixture")
+        let view = EnhancedWKWebView(
+            frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+            configuration: configuration
+        )
+        let navigator = WebViewNavigator()
+        navigator.shouldLoadFallbackOnAttach = false
+        var observeHistoryCommit: ((WebViewState) -> Void)?
+        let model = WebView(
+            navigator: navigator,
+            state: .constant(.empty),
+            onNavigationCommitted: { observeHistoryCommit?($0) }
+        )
+        let coordinator = model.makeCoordinatorForTesting()
+#if os(iOS)
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: view.frame)
+        window.frame = view.frame
+        let host = UIViewController()
+        window.rootViewController = host
+        host.view.addSubview(view)
+        window.isHidden = false
+        host.view.layoutIfNeeded()
+#elseif os(macOS)
+        let window = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let host = NSView(frame: view.frame)
+        host.addSubview(view)
+        window.contentView = host
+#endif
+        coordinator.setWebView(view)
+        probe.policy = { source, action, preferences in
+            await coordinator.webView(source, decidePolicyFor: action, preferences: preferences)
+        }
+        probe.started = { source, navigation in
+            coordinator.webView(source, didStartProvisionalNavigation: navigation)
+        }
+        probe.committed = { source, navigation in
+            coordinator.webView(source, didCommit: navigation)
+        }
+        probe.finishedNavigation = { source, navigation in
+            coordinator.webView(source, didFinish: navigation)
+        }
+        view.navigationDelegate = probe
+        defer {
+            view.stopLoading()
+            view.navigationDelegate = nil
+            coordinator.tearDownBindingsForDetachedWebView(view)
+            probe.policy = nil
+            probe.started = nil
+            probe.committed = nil
+            probe.finishedNavigation = nil
+#if os(iOS)
+            window.isHidden = true
+            window.rootViewController = nil
+#elseif os(macOS)
+            window.close()
+#endif
+        }
+
+        let firstURL = URL(string: "fixture://local/reader-article")!
+        let secondURL = URL(string: "fixture://local/other-article")!
+        let firstFinished = expectation(description: "first history item finished")
+        probe.finished = { source in
+            if source.url == firstURL { firstFinished.fulfill() }
+        }
+        navigator.load(URLRequest(url: firstURL))
+        await fulfillment(of: [firstFinished], timeout: 10)
+
+        let secondFinished = expectation(description: "second history item finished")
+        probe.finished = { source in
+            if source.url == secondURL { secondFinished.fulfill() }
+        }
+        navigator.load(URLRequest(url: secondURL))
+        await fulfillment(of: [secondFinished], timeout: 10)
+        XCTAssertTrue(view.canGoBack)
+
+        var backProgressID: UUID?
+        var backProgressSourceID: UUID?
+        let backFinished = expectation(description: "history back navigation finished")
+        observeHistoryCommit = { state in
+            guard state.pageURL == firstURL else { return }
+            XCTAssertNil(navigator.issuedNavigationIdentity)
+            let progressID = state.committedNavigationProgressID
+            backProgressID = progressID
+            XCTAssertEqual(navigator.issuedNavigationProgressURL, firstURL)
+            XCTAssertTrue(navigator.issuedNavigationProgressHasStarted)
+            backProgressSourceID = navigator.captureReaderModeProgressSource(
+                progressID: progressID,
+                forCommittedURL: firstURL
+            )
+        }
+        probe.finished = { source in
+            if source.url == firstURL { backFinished.fulfill() }
+        }
+        navigator.goBack()
+        await fulfillment(of: [backFinished], timeout: 10)
+        let expectedBackProgressID = try XCTUnwrap(backProgressID)
+        XCTAssertEqual(backProgressSourceID, expectedBackProgressID)
+
+        var forwardProgressID: UUID?
+        var forwardProgressSourceID: UUID?
+        let forwardFinished = expectation(description: "history forward navigation finished")
+        observeHistoryCommit = { state in
+            guard state.pageURL == secondURL else { return }
+            XCTAssertNil(navigator.issuedNavigationIdentity)
+            let progressID = state.committedNavigationProgressID
+            forwardProgressID = progressID
+            XCTAssertEqual(navigator.issuedNavigationProgressURL, secondURL)
+            XCTAssertTrue(navigator.issuedNavigationProgressHasStarted)
+            forwardProgressSourceID = navigator.captureReaderModeProgressSource(
+                progressID: progressID,
+                forCommittedURL: secondURL
+            )
+        }
+        probe.finished = { source in
+            if source.url == secondURL { forwardFinished.fulfill() }
+        }
+        navigator.goForward()
+        await fulfillment(of: [forwardFinished], timeout: 10)
+        let expectedForwardProgressID = try XCTUnwrap(forwardProgressID)
+        let expectedForwardReceipt = try XCTUnwrap(forwardProgressSourceID)
+        XCTAssertEqual(expectedForwardReceipt, expectedForwardProgressID)
+
+        var replacementProgressID: UUID?
+        var replacementProgressSourceID: UUID?
+        let sameURLFinished = expectation(description: "new same-URL navigation finished")
+        observeHistoryCommit = { state in
+            guard state.pageURL == secondURL else { return }
+            XCTAssertNotNil(navigator.issuedNavigationIdentity)
+            guard let progressID = state.committedNavigationProgressID else {
+                return XCTFail("The same-URL navigation must publish its committed progress identity")
+            }
+            replacementProgressID = progressID
+            XCTAssertNotEqual(progressID, expectedForwardReceipt)
+            XCTAssertNil(navigator.captureReaderModeProgressSource(
+                progressID: expectedForwardReceipt,
+                forCommittedURL: secondURL
+            ), "The old forward receipt must not capture a newer same-URL navigation")
+            replacementProgressSourceID = navigator.captureReaderModeProgressSource(
+                progressID: progressID,
+                forCommittedURL: secondURL
+            )
+        }
+        probe.finished = { source in
+            if source.url == secondURL { sameURLFinished.fulfill() }
+        }
+        navigator.load(URLRequest(url: secondURL))
+        await fulfillment(of: [sameURLFinished], timeout: 10)
+        let expectedReplacementProgressID = try XCTUnwrap(replacementProgressID)
+        XCTAssertEqual(replacementProgressSourceID, expectedReplacementProgressID)
+        XCTAssertEqual(navigator.issuedNavigationProgressSourceID, expectedReplacementProgressID)
+    }
+
     func testRefusedAndReplayedReservationsCannotChangeActualRequest() {
         let navigator = WebViewNavigator()
         let old = navigator.beginNavigationIntent()
