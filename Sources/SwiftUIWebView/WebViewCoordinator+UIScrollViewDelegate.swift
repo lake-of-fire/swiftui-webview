@@ -6,12 +6,16 @@ import WebKit
 extension WebViewCoordinator: UIScrollViewDelegate {
     public func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         guard let webView = navigator.webView, webView.scrollView === scrollView else { return }
-        navigator.scrollViewSuppressingNavigationReveal = nil
         deferredDownwardNavigationDrag = nil
         let ownsCallback = beginScrollCallback(for: webView)
         let startOffset = scrollView.contentOffset
+        let documentContext = captureDocumentCallbackContext(for: webView)
+        navigator.navigationScrollGesture = documentContext.map {
+            WebViewNavigator.NavigationScrollGesture(coordinator: self, document: $0)
+        }
         let shouldDeferHide = shouldSuppressNativeDownwardNavigationHide?() == true
-        let capturedDocument = shouldDeferHide ? captureDocumentCallbackContext(for: webView) : nil
+        guard ownsCallback() else { return }
+        let capturedDocument = shouldDeferHide ? documentContext : nil
         if let document = capturedDocument {
             deferredDownwardNavigationDrag = DeferredDownwardNavigationDrag(
                 startOffset: startOffset,
@@ -57,21 +61,43 @@ extension WebViewCoordinator: UIScrollViewDelegate {
 
     public func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
         guard let webView = navigator.webView, webView.scrollView === scrollView else { return }
-        navigator.scrollViewSuppressingNavigationReveal = nil
+        let gesture = ownedNavigationScrollGesture
         if decelerate {
+            gesture?.awaitsDeceleration = true
             _ = beginScrollCallback(for: webView)
             publishScrollBottomState(for: scrollView)
         } else {
-            finishScrollGesture(for: webView, reason: "scroll.endDrag")
+            finishScrollGesture(for: webView, reason: "scroll.endDrag", completingGesture: gesture)
         }
     }
 
     public func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
         guard let webView = navigator.webView, webView.scrollView === scrollView else { return }
-        finishScrollGesture(for: webView, reason: "scroll.endDecelerating")
+        let gesture = ownedNavigationScrollGesture
+        finishScrollGesture(
+            for: webView,
+            reason: "scroll.endDecelerating",
+            completingGesture: gesture?.awaitsDeceleration == true ? gesture : nil
+        )
     }
 
-    private func finishScrollGesture(for webView: WKWebView, reason: String) {
+    private var ownedNavigationScrollGesture: WebViewNavigator.NavigationScrollGesture? {
+        guard let gesture = navigator.navigationScrollGesture,
+              gesture.coordinator === self, gesture.isCurrent else { return nil }
+        return gesture
+    }
+
+    private func finishScrollGesture(
+        for webView: WKWebView,
+        reason: String,
+        completingGesture: WebViewNavigator.NavigationScrollGesture?
+    ) {
+        defer {
+            // Bottom publication can reenter and start another gesture.
+            if let completingGesture, navigator.navigationScrollGesture === completingGesture {
+                navigator.navigationScrollGesture = nil
+            }
+        }
         let scrollView = webView.scrollView
         let ownsCallback = beginScrollCallback(for: webView)
         let ownsSettlement = navigationCallbackFence(for: webView)

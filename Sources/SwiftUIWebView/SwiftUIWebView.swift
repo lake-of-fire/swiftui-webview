@@ -3623,6 +3623,9 @@ public class WebViewCoordinator: NSObject {
     private func invalidateDocumentCallbackContext() {
 #if os(iOS)
         deferredDownwardNavigationDrag = nil
+        if navigator.navigationScrollGesture?.coordinator === self {
+            navigator.navigationScrollGesture = nil
+        }
 #endif
         urlPublicationReceiptSequencer.invalidate()
         scriptCaller?.invalidateJavaScriptBindingCommitFence(
@@ -5983,7 +5986,28 @@ public class WebViewNavigator: NSObject, ObservableObject {
     @Published public var uiTestNavigationDragProbeText = "none"
 #endif
 #if os(iOS)
-    @MainActor weak var scrollViewSuppressingNavigationReveal: UIScrollView?
+    @MainActor
+    final class NavigationScrollGesture {
+        private(set) weak var coordinator: WebViewCoordinator?
+        private let document: WebViewDocumentCallbackContext
+        private let navigation: NavigationIntent
+        var awaitsDeceleration = false
+        var suppressesReveal = false
+
+        init(coordinator: WebViewCoordinator, document: WebViewDocumentCallbackContext) {
+            self.coordinator = coordinator
+            self.document = document
+            navigation = coordinator.navigator.navigationIntent
+        }
+
+        var isCurrent: Bool {
+            guard let coordinator else { return false }
+            return coordinator.ownsDocumentCallbackContext(document)
+                && coordinator.navigator.isCurrent(navigation)
+        }
+    }
+
+    @MainActor var navigationScrollGesture: NavigationScrollGesture?
 
     @MainActor
     public var isNativeScrollInProgress: Bool {
@@ -5991,18 +6015,20 @@ public class WebViewNavigator: NSObject, ObservableObject {
         return scrollView.isTracking || scrollView.isDragging || scrollView.isDecelerating
     }
 
-    /// Keeps a host-requested collapse from being undone by the native
-    /// reveal threshold during the same drag.
+    /// Keeps a host-requested collapse through settlement even when WebKit's
+    /// departure message arrives during the transition out of tracking.
     @MainActor
     public func suppressNavigationRevealForCurrentDrag() {
-        guard let scrollView = webView?.scrollView,
-              scrollView.isTracking || scrollView.isDragging else { return }
-        scrollViewSuppressingNavigationReveal = scrollView
+        guard let gesture = navigationScrollGesture, gesture.isCurrent else { return }
+        gesture.suppressesReveal = true
     }
 
     @MainActor
     func allowsScrollDrivenNavigationVisibility(_ hidden: Bool, for scrollView: UIScrollView) -> Bool {
-        hidden || scrollViewSuppressingNavigationReveal !== scrollView
+        guard !hidden, webView?.scrollView === scrollView,
+              let gesture = navigationScrollGesture,
+              gesture.suppressesReveal, gesture.isCurrent else { return true }
+        return false
     }
 #endif
 
@@ -6052,6 +6078,9 @@ public class WebViewNavigator: NSObject, ObservableObject {
     @discardableResult
     fileprivate func beginNavigationIntent(preservingPreparedDataProgress: Bool) -> NavigationIntent {
         navigationIntentID = UUID()
+#if os(iOS)
+        navigationScrollGesture = nil
+#endif
         let intent = navigationIntent
         // Policy does not expose a WKNavigation. Acknowledging a policy event
         // revokes any pending HTML dispatch, but leaves accepted data progress
@@ -7377,9 +7406,6 @@ public class WebViewNavigator: NSObject, ObservableObject {
             // Initial attachment must preserve requests queued before a native
             // view exists. Detachment and replacement retire their old owner.
             if oldValue != nil, oldValue !== webView {
-#if os(iOS)
-                scrollViewSuppressingNavigationReveal = nil
-#endif
                 beginNavigationIntent()
                 retireIssuedNavigation()
                 // Ownership retirement cannot make an accepted request eligible
