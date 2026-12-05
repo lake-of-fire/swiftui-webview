@@ -1934,6 +1934,7 @@ public final class WebViewNativeLookupHitTestStore {
     @MainActor
     public func closeActiveLookupFromBlankTap() {
         guard !webTextSelectionActive else { return }
+        suppressUnhandledTapUntil = Date().timeIntervalSinceReferenceDate + 0.5
         onActiveLookupBlankTap?()
     }
 

@@ -148,10 +148,15 @@ final class WebViewNativeLookupHitTestStoreTests: XCTestCase {
         store.onActiveLookupBlankTap = { closeCount += 1 }
 
         XCTAssertFalse(store.closeActiveLookupFromBlankTapIfNeeded())
+        XCTAssertFalse(store.shouldSuppressUnhandledTapForNativeLookup)
 
         store.activeLookupElementID = { "segment" }
         XCTAssertTrue(store.closeActiveLookupFromBlankTapIfNeeded())
         XCTAssertEqual(closeCount, 1)
+        XCTAssertTrue(
+            store.shouldSuppressUnhandledTapForNativeLookup,
+            "Dismissing an active lookup via blank tap must suppress the paired unhandled tap from also toggling navigation chrome"
+        )
 
         store.updateWebTextSelection(active: true)
         XCTAssertFalse(store.closeActiveLookupFromBlankTapIfNeeded())
