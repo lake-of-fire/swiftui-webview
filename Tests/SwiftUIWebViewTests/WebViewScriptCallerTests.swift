@@ -1316,6 +1316,34 @@ final class WebViewScriptCallerTests: XCTestCase {
             CGPoint(x: 408, y: 52)
         )
     }
+
+    @MainActor
+    func testViewCoordinateOriginInWindowDoesNotDoubleCountFullSizeContentViewChrome() {
+        let window = NSWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 1_250, height: 850),
+            styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        let contentView = NSView(frame: CGRect(x: 0, y: 0, width: 1_250, height: 850))
+        window.contentView = contentView
+
+        let toolbarInset: CGFloat = 52
+        let subviewBelowToolbar = NSView(
+            frame: CGRect(x: 408, y: 0, width: 842, height: 850 - toolbarInset)
+        )
+        contentView.addSubview(subviewBelowToolbar)
+
+        let originBelowToolbar = viewCoordinateOriginInWindow(subviewBelowToolbar)
+        XCTAssertEqual(originBelowToolbar?.x ?? -1, 408, accuracy: 0.5)
+        XCTAssertEqual(originBelowToolbar?.y ?? -1, toolbarInset, accuracy: 0.5)
+
+        let fullHeightSubview = NSView(frame: CGRect(x: 0, y: 0, width: 1_250, height: 850))
+        contentView.addSubview(fullHeightSubview)
+        let originFullHeight = viewCoordinateOriginInWindow(fullHeightSubview)
+        XCTAssertEqual(originFullHeight?.x ?? -1, 0, accuracy: 0.5)
+        XCTAssertEqual(originFullHeight?.y ?? -1, 0, accuracy: 0.5)
+    }
 #endif
 
 #if os(iOS)
