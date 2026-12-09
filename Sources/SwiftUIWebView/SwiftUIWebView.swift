@@ -6437,7 +6437,16 @@ public class WebViewNavigator: NSObject, ObservableObject {
     @MainActor fileprivate var readerLoadCommittedAt: Date?
     public var attachFallbackURL: URL?
     public var attachFallbackDelayNanoseconds: UInt64 = 250_000_000
-    public var shouldLoadFallbackOnAttach = true
+    @MainActor
+    public var shouldLoadFallbackOnAttach = true {
+        didSet {
+            if !shouldLoadFallbackOnAttach {
+                cancelAttachFallbackLoadTask(
+                    reason: attachFallbackLoadTask != nil ? "fallbackDisabled" : nil
+                )
+            }
+        }
+    }
     public var paginationStateEnrichment: WebViewPaginationStateEnrichment?
     @MainActor fileprivate var forceClearLoadingIndicatorsHandler: ((String, URL?) -> Void)?
 
@@ -7023,6 +7032,10 @@ public class WebViewNavigator: NSObject, ObservableObject {
             guard !Task.isCancelled else { return }
             guard self.attachFallbackLoadGeneration == generation else { return }
             guard self.ownsBoundWebView(webView) else { return }
+            guard self.shouldLoadFallbackOnAttach else {
+                self.attachFallbackLoadTask = nil
+                return
+            }
             if let requestedURL = self.readerLoadRequestedURL,
                requestedURL.absoluteString != fallbackURL.absoluteString,
                self.readerLoadProvisionalStartedAt == nil,
@@ -9207,8 +9220,13 @@ public class WebViewScriptCaller: /*Equatable,*/ Identifiable, ObservableObject 
     public func addMultiTargetFrame(_ frame: WKFrameInfo, uuid: String, canonicalURL: URL? = nil) -> Bool {
         let previousFrame = multiTargetFrames[uuid]
         let previousCanonicalKey = canonicalFrameKeyByUUID[uuid]
+        let wasTrackedWordTarget = trackedWordTargetFrameUUIDs.contains(uuid)
         let resolvedCanonicalURL = canonicalURL ?? frame.request.url ?? frame.request.mainDocumentURL
         let resolvedCanonicalKey = canonicalFrameKey(for: resolvedCanonicalURL)
+        let preserveTrackedWordTarget = wasTrackedWordTarget
+            && previousFrame != nil
+            && previousCanonicalKey == resolvedCanonicalKey
+            && previousFrame?.isMainFrame == frame.isMainFrame
         let registrationChanged: Bool
         if let previousFrame {
             registrationChanged = previousFrame !== frame
@@ -9220,6 +9238,9 @@ public class WebViewScriptCaller: /*Equatable,*/ Identifiable, ObservableObject 
             registrationChanged = true
         }
         multiTargetFrames[uuid] = frame
+        if preserveTrackedWordTarget {
+            trackedWordTargetFrameUUIDs.insert(uuid)
+        }
         if let resolvedCanonicalKey {
             canonicalFrameKeyByUUID[uuid] = resolvedCanonicalKey
             framesByCanonicalURL[resolvedCanonicalKey] = frame
