@@ -383,7 +383,7 @@ extension WebViewCoordinator: UIScrollViewDelegate {
         }
     }
 
-    private func refreshNavigationScrollSemantics(_ scrollView: UIScrollView) {
+    internal func refreshNavigationScrollSemantics(_ scrollView: UIScrollView) {
         guard let webView = navigator.webView,
               webView.scrollView === scrollView,
               let documentContext = captureDocumentCallbackContext(for: webView) else { return }
@@ -456,6 +456,8 @@ extension WebViewCoordinator: UIScrollViewDelegate {
                   let payload = value as? [String: Any] else {
                 return
             }
+            let previousAxis = self.navigationScrollAxis
+            let previousSign = self.horizontalForwardSign
             if let axisRaw = payload["axis"] as? String, axisRaw == "horizontal" {
                 self.navigationScrollAxis = .horizontal
             } else {
@@ -465,6 +467,9 @@ extension WebViewCoordinator: UIScrollViewDelegate {
                 self.horizontalForwardSign = -1
             } else {
                 self.horizontalForwardSign = 1
+            }
+            if previousAxis != self.navigationScrollAxis || previousSign != self.horizontalForwardSign {
+                self.publishScrollBottomState(for: scrollView)
             }
         }
     }

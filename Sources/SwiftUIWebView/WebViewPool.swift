@@ -228,12 +228,25 @@ public final class WebViewPool: ObservableObject {
         }
     }
 
+    private final class RetainedWebViewsStorage: @unchecked Sendable {
+        var objects = [EnhancedWKWebView]()
+        var onDequeue: ((EnhancedWKWebView) -> Void)?
+    }
+
+    private let retainedStorage = RetainedWebViewsStorage()
+
     public var onEnqueue: ((EnhancedWKWebView) -> Void)?
-    public var onDequeue: ((EnhancedWKWebView) -> Void)?
+    public var onDequeue: ((EnhancedWKWebView) -> Void)? {
+        get { retainedStorage.onDequeue }
+        set { retainedStorage.onDequeue = newValue }
+    }
     public var defaultResetURL: URL?
     public var debugLabel: String?
 
-    private var warmedUpObjects = [EnhancedWKWebView]()
+    private var warmedUpObjects: [EnhancedWKWebView] {
+        get { retainedStorage.objects }
+        set { retainedStorage.objects = newValue }
+    }
     private var leasedObjectIdentifiers = Set<ObjectIdentifier>()
     private var creationClosure: (() -> EnhancedWKWebView)?
     private var isInvalidated = false
@@ -268,12 +281,23 @@ public final class WebViewPool: ObservableObject {
     }
 
     deinit {
-        MainActor.assumeIsolated {
-            for webView in warmedUpObjects {
-                onDequeue?(webView)
-                webView.resetForReuse(resetURL: nil)
+        let storage = retainedStorage
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                for webView in storage.objects {
+                    storage.onDequeue?(webView)
+                    webView.resetForReuse(resetURL: nil)
+                }
+                storage.objects.removeAll()
             }
-            warmedUpObjects.removeAll()
+        } else {
+            Task { @MainActor in
+                for webView in storage.objects {
+                    storage.onDequeue?(webView)
+                    webView.resetForReuse(resetURL: nil)
+                }
+                storage.objects.removeAll()
+            }
         }
     }
 

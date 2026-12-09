@@ -5,12 +5,16 @@ import OrderedCollections
 import LRUCache
 import Foundation
 import CoreFoundation
+import QuartzCore
+#if DEBUG
+import OSLog
+#endif
 #if os(iOS)
 import UIKit
-private typealias WebViewSnapshotPlatformImage = UIImage
+internal typealias WebViewSnapshotPlatformImage = UIImage
 #elseif os(macOS)
 import AppKit
-private typealias WebViewSnapshotPlatformImage = NSImage
+internal typealias WebViewSnapshotPlatformImage = NSImage
 #endif
 
 #if os(iOS)
@@ -3163,6 +3167,8 @@ public class WebViewCoordinator: NSObject {
     var lastVisualConfigurationUsesSampledTopColor: Bool?
     var lastVisualConfigurationUsesReaderBackground: Bool?
     var lastVisualConfigurationDarkModeSetting: DarkModeSetting?
+#elseif os(macOS)
+    weak var hostNSView: WebViewHostNSView?
 #endif
     
     // UIScrollViewDelegate
@@ -3624,10 +3630,13 @@ public class WebViewCoordinator: NSObject {
     private func invalidateDocumentCallbackContext() {
 #if os(iOS)
         deferredDownwardNavigationDrag = nil
+        navigationScrollSemanticsGeneration &+= 1
         if navigator.navigationScrollGesture?.coordinator === self {
             navigator.navigationScrollGesture = nil
         }
 #endif
+        navigationScrollAxis = .vertical
+        horizontalForwardSign = 1
         urlPublicationReceiptSequencer.invalidate()
         scriptCaller?.invalidateJavaScriptBindingCommitFence(
             ownedBy: scriptCallerBindingOwnerID
@@ -4806,7 +4815,19 @@ extension WebViewCoordinator: WKScriptMessageHandler {
         if message.name == "swiftUIWebViewBackgroundStatus", let hasBackground = message.body as? Bool {
             webView.drawsBackground = !hasBackground
             return
-        } else if message.name == "swiftUIWebViewLocationChanged" {
+        }
+        if message.name == "ebookSlideController" {
+            guard message.frameInfo.isMainFrame,
+                  let body = message.body as? [String: Any],
+                  let enhancedWebView = sourceWebView as? EnhancedWKWebView else { return }
+#if os(iOS)
+            hostLayoutController?.handleEBookSlideControllerMessage(body, from: enhancedWebView)
+#elseif os(macOS)
+            hostNSView?.handleEBookSlideControllerMessage(body, from: enhancedWebView)
+#endif
+            return
+        }
+        if message.name == "swiftUIWebViewLocationChanged" {
             guard let urlString = message.body as? String,
                   let newURL = URL(string: urlString), newURL == sourceWebView.url else { return }
             let receipt = urlPublicationReceiptSequencer.observe(newURL, from: ObjectIdentifier(sourceWebView))
@@ -4844,10 +4865,19 @@ extension WebViewCoordinator: WKScriptMessageHandler {
             let requestedHideNavigation = navigationPayload?["hideNavigationDueToScroll"] as? Bool
             let isNavigationStateMessage = requestedHideNavigation != nil
 #if os(iOS)
+            if !isNavigationStateMessage,
+               hostLayoutController?.shouldSuppressUnhandledTapForSlideInteraction == true {
+                return
+            }
             if requestedHideNavigation == true,
                navigationPayload?["reason"] as? String == "documentScrollDown",
                navigationPayload?["inputType"] as? String == "touch",
                shouldSuppressNativeDownwardNavigationHide?() == true {
+                return
+            }
+#elseif os(macOS)
+            if !isNavigationStateMessage,
+               hostNSView?.shouldSuppressUnhandledTapForSlideInteraction == true {
                 return
             }
 #endif
@@ -4856,12 +4886,6 @@ extension WebViewCoordinator: WKScriptMessageHandler {
             }
             if let requestedHideNavigation,
                requestedHideNavigation == currentHideNavigationDueToScroll {
-                return
-            }
-            if hasActiveLookup,
-               !isNavigationStateMessage,
-               navigator.nativeLookupHitTesting.activeNativeTouchElementID == nil {
-                navigator.nativeLookupHitTesting.closeActiveLookupFromBlankTap()
                 return
             }
             if navigator.nativeLookupHitTesting.shouldSuppressUnhandledTapForNativeLookup, !isNavigationStateMessage {
@@ -5103,10 +5127,12 @@ extension WebViewCoordinator: WKUIDelegate {
     
 #if os(macOS)
     public func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String) async -> URL? {
-        let urls = FileManager.default.urls(for: .documentDirectory, in: .allDomainsMask)
-        // for Japanese names.
-        let name = suggestedFilename.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "cannotencode"
-        return URL(string: name, relativeTo: urls[0])
+        guard let documentsDirectory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let sanitizedFilename = (suggestedFilename as NSString).lastPathComponent
+        let filename = sanitizedFilename.isEmpty ? "download" : sanitizedFilename
+        return documentsDirectory.appendingPathComponent(filename, isDirectory: false)
     }
     
     public func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor ([URL]?) -> Void) {
@@ -5115,23 +5141,18 @@ extension WebViewCoordinator: WKUIDelegate {
             return
         }
         let openPanel = NSOpenPanel()
-        openPanel.allowsMultipleSelection = true
-        openPanel.canChooseDirectories = false
+        openPanel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        openPanel.canChooseDirectories = parameters.allowsDirectories
         openPanel.canChooseFiles = true
         openPanel.resolvesAliases = true
         
         func handleResult(_ result: NSApplication.ModalResponse) {
-            guard ownsWebView(webView) else {
+            guard ownsWebView(webView), result == .OK else {
                 completionHandler(nil)
                 return
             }
-            if result == NSApplication.ModalResponse.OK {
-                if let url = openPanel.url {
-                    completionHandler([url])
-                }
-            } else if result == NSApplication.ModalResponse.cancel {
-                completionHandler(nil)
-            }
+            let selectedURLs = openPanel.urls
+            completionHandler(selectedURLs.isEmpty ? nil : selectedURLs)
         }
         
         if let window = webView.window {
@@ -5252,6 +5273,8 @@ extension WebViewCoordinator: WKNavigationDelegate {
         // Commit can still expose predecessor geometry. Replay once the new
         // document has loaded and the consumer's finish callback has settled.
         publishInitialScrollBottomState(for: webView)
+        guard isCurrentCallback() else { return }
+        refreshNavigationScrollSemantics(webView.scrollView)
         guard isCurrentCallback() else { return }
 #endif
 
@@ -5393,6 +5416,8 @@ extension WebViewCoordinator: WKNavigationDelegate {
         if preservesCommittedDocument {
             publishInitialScrollBottomState(for: webView)
             guard isCurrentCallback() else { return }
+            refreshNavigationScrollSemantics(webView.scrollView)
+            guard isCurrentCallback() else { return }
         }
 #endif
         restoreConfiguredContentRulesAfterBypassIfNeeded(
@@ -5420,6 +5445,11 @@ extension WebViewCoordinator: WKNavigationDelegate {
     public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         guard ownsWebView(webView) else { return }
         navigator.retireIssuedNavigationForTerminatedWebView(webView)
+#if os(iOS)
+        hostLayoutController?.invalidateEBookSlideController(reason: "webContentProcessTerminated")
+#elseif os(macOS)
+        hostNSView?.invalidateEBookSlideController(reason: "webContentProcessTerminated")
+#endif
         invalidatePageStateExtraction()
         invalidateDocumentCallbackContext()
         hasCommittedDocument = false
@@ -6212,14 +6242,13 @@ public class WebViewNavigator: NSObject, ObservableObject {
 
     @MainActor
     fileprivate func observeFailedIssuedNavigation(_ navigation: WKNavigation?, in webView: WKWebView) {
-        guard let navigation, issuedStagingNavigation !== navigation,
-              progressNavigationWebView === webView,
-              progressNativeNavigation === navigation else { return }
+        guard let navigation, issuedStagingNavigation !== navigation else { return }
         if issuedNavigationWebView === webView,
            issuedNativeNavigation === navigation,
            issuedNavigationIdentity != nil {
             retireIssuedNavigation()
-        } else {
+        } else if progressNavigationWebView === webView,
+                  progressNativeNavigation === navigation {
             issuedNavigationProgressID = nil
             issuedNavigationProgressURL = nil
             issuedNavigationProgressHasStarted = false
@@ -8149,19 +8178,26 @@ func webViewCoordinateOriginInWindow(_ webView: WKWebView) -> CGPoint? {
     guard webView.window != nil else { return nil }
     return webView.convert(webView.bounds, to: nil).origin
 #elseif os(macOS)
-    guard let window = webView.window,
+    return viewCoordinateOriginInWindow(webView)
+#endif
+}
+
+#if os(macOS)
+@MainActor
+func viewCoordinateOriginInWindow(_ view: NSView) -> CGPoint? {
+    guard let window = view.window,
           let contentView = window.contentView else { return nil }
-    let frameInWindow = webView.convert(webView.bounds, to: nil)
-    let windowChromeTopInset = max(window.frame.height - window.contentLayoutRect.height, 0)
+    let frameInWindow = view.convert(view.bounds, to: nil)
+    // On `.fullSizeContentView` windows `contentView.bounds.height == window.frame.height`,
+    // so `contentView.bounds.height - frameInWindow.maxY` already includes the toolbar height.
+    let windowChromeTopInset = max(window.frame.height - contentView.bounds.height, 0)
     return topLeadingWebViewOriginInWindow(
         frameInWindow: frameInWindow,
         contentViewHeight: contentView.bounds.height,
         windowChromeTopInset: windowChromeTopInset
     )
-#endif
 }
 
-#if os(macOS)
 func topLeadingWebViewOriginInWindow(
     frameInWindow: CGRect,
     contentViewHeight: CGFloat,
@@ -8700,6 +8736,24 @@ public class WebViewScriptCaller: /*Equatable,*/ Identifiable, ObservableObject 
         return HTTPClientContext(cookies: cookies, userAgent: userAgent)
     }
 
+    internal static func normalizedJavaScriptArgument(_ value: any Sendable) -> any Sendable {
+        if let set = value as? Set<String> { return Array(set) }
+        if let set = value as? Set<Int> { return Array(set) }
+        if let set = value as? Set<Int64> { return Array(set) }
+        if let set = value as? Set<Int32> { return Array(set) }
+        if let set = value as? Set<UInt> { return Array(set) }
+        if let set = value as? Set<Double> { return Array(set) }
+        if let set = value as? Set<Float> { return Array(set) }
+        if let set = value as? Set<Bool> { return Array(set) }
+        if let set = value as? Set<Date> { return Array(set) }
+        if let set = value as? Set<URL> { return set.map(\.absoluteString) }
+        if let set = value as? Set<UUID> { return set.map(\.uuidString) }
+        if let set = value as? Set<AnyHashable> {
+            return set.map { String(describing: $0.base) }
+        }
+        return value
+    }
+
     //    @MainActor
     @discardableResult
     public func evaluateJavaScript(
@@ -8718,12 +8772,7 @@ public class WebViewScriptCaller: /*Equatable,*/ Identifiable, ObservableObject 
         }
         let asyncCaller = evaluationContext.asyncCaller
         let bindingToken = evaluationContext.bindingToken
-        let primitiveArguments: [String: any Sendable]? = arguments?.mapValues {
-            if let set = $0 as? Set<AnyHashable> {
-                return Array(set) as! any Sendable
-            }
-            return $0
-        }
+        let primitiveArguments: [String: any Sendable]? = arguments?.mapValues(Self.normalizedJavaScriptArgument)
         var primaryError: Error?
         var result: Any?
 
@@ -8791,7 +8840,7 @@ public class WebViewScriptCaller: /*Equatable,*/ Identifiable, ObservableObject 
                         result = try await evaluateBoundJavaScript(
                             asyncCaller,
                             bindingToken,
-                            "(function () { try { return String(window.location && window.location.href) } catch (_) { return null } })();",
+                            "return (function () { try { return String(window.location && window.location.href) } catch (_) { return null } })();",
                             primitiveArguments,
                             frame,
                             world,
@@ -8927,12 +8976,7 @@ public class WebViewScriptCaller: /*Equatable,*/ Identifiable, ObservableObject 
         }
         let asyncCaller = evaluationContext.asyncCaller
         let bindingToken = evaluationContext.bindingToken
-        let primitiveArguments: [String: any Sendable]? = arguments?.mapValues {
-            if let set = $0 as? Set<AnyHashable> {
-                return Array(set) as! any Sendable
-            }
-            return $0
-        }
+        let primitiveArguments: [String: any Sendable]? = arguments?.mapValues(Self.normalizedJavaScriptArgument)
 
         func requireContinuation() throws {
             try validateJavaScriptOperation(bindingToken)
@@ -9903,11 +9947,6 @@ public enum WebViewSnapshotCache {
 }
 #endif
 
-fileprivate let kLeftArrowKeyCode:  UInt16  = 123
-fileprivate let kRightArrowKeyCode: UInt16  = 124
-fileprivate let kDownArrowKeyCode:  UInt16  = 125
-fileprivate let kUpArrowKeyCode:    UInt16  = 126
-
 enum PendingRequestLoadDisposition: Equatable {
     case deferUntilAttached
     case loadRequest
@@ -10067,16 +10106,6 @@ public class EnhancedWKWebView: WKWebView {
 #if os(macOS)
     public override var isOpaque: Bool {
         return true
-    }
-
-    public override func keyDown(with event: NSEvent) {
-        //                    print(">> key \(event.keyCode)")
-        switch event.keyCode {
-        case kLeftArrowKeyCode, kRightArrowKeyCode, kDownArrowKeyCode, kUpArrowKeyCode:
-            return
-        default:
-            super.keyDown(with: event)
-        }
     }
 #elseif os(iOS)
     override open func buildMenu(with builder: UIMenuBuilder) {
@@ -10565,6 +10594,19 @@ private final class NativeLookupHitTestTapGestureRecognizer: UIGestureRecognizer
         guard let target = touchStartTarget,
               let point = touchStartPoint,
               let coordinateView else { return }
+        guard isEnabled, coordinateView.window != nil else {
+            touchStartOverlay?.clearPressedTarget()
+            store?.onTouchDownHitCancelled?(target)
+            return
+        }
+        if let startedAt = touchStartTime, startedAt > 0 {
+            let now = ProcessInfo.processInfo.systemUptime
+            if now >= startedAt, (now - startedAt) > Self.segmentTapMaximumDuration {
+                touchStartOverlay?.clearPressedTarget()
+                store?.onTouchDownHitCancelled?(target)
+                return
+            }
+        }
         guard store?.isCapturedNativeTouchCurrent(
             target,
             lookupInteractionID: touchStartLookupInteractionID
@@ -10573,7 +10615,7 @@ private final class NativeLookupHitTestTapGestureRecognizer: UIGestureRecognizer
             return
         }
         guard Self.point(point, isInside: target),
-              store?.hasActiveWebTextSelection != true else {
+              store?.shouldPassThroughForWebTextSelection != true else {
             touchStartOverlay?.clearPressedTarget()
             store?.onTouchDownHitCancelled?(target)
             return
@@ -10725,9 +10767,13 @@ public class WebViewController: UIViewController {
 
     var webView: EnhancedWKWebView
     private var webViewConstraints: [NSLayoutConstraint] = []
+    private var slideTransitionOverlayConstraints: [NSLayoutConstraint] = []
     private var nativeLookupHitTestOverlayConstraints: [NSLayoutConstraint] = []
     private var snapshotImageView: UIImageView?
     private var snapshotOverlayCacheKey: WebViewSnapshotCacheKey?
+    private let slideTransitionOverlayView = SlideTransitionOverlayView()
+    private let slideTouchTracker = PassiveSlideTouchTrackerGestureRecognizer()
+    private var ebookSlideCoordinator: EBookNativeSlideCoordinator?
     private let nativeLookupHitTestOverlayView = NativeLookupHitTestOverlayView()
     private let nativeLookupHitTestGestureRecognizer = NativeLookupHitTestTapGestureRecognizer()
     private weak var nativeLookupHitTestStore: WebViewNativeLookupHitTestStore?
@@ -10768,6 +10814,9 @@ public class WebViewController: UIViewController {
         onViewDidDisappear = nil
         onWillAttachToParent = nil
         onDidDetachFromParent = nil
+        ebookSlideCoordinator?.teardown()
+        ebookSlideCoordinator = nil
+        slideTouchTracker.view?.removeGestureRecognizer(slideTouchTracker)
         isWebViewUnloaded = true
     }
     
@@ -10784,17 +10833,24 @@ public class WebViewController: UIViewController {
         guard !isWebViewUnloaded else { return }
         let size = webView.bounds.size
         if size.width > 1, size.height > 1 {
+            let previousSize = lastKnownWebViewSize
             lastKnownWebViewSize = size
+            if previousSize.width > 1, previousSize.height > 1,
+               abs(size.width - previousSize.width) > 0.5 || abs(size.height - previousSize.height) > 0.5 {
+                ebookSlideCoordinator?.handleViewportResize(newSize: size)
+            }
         }
     }
 
     public override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        ebookSlideCoordinator?.handleViewDidAppear()
         onViewDidAppear?()
     }
 
     public override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
+        ebookSlideCoordinator?.handleViewDidDisappear()
         onViewDidDisappear?()
     }
 
@@ -10967,6 +11023,11 @@ public class WebViewController: UIViewController {
             obscuredTopInsetSource: 'webview-obscured-insets:\(escapedReason)',
             revision: Date.now()
           };
+          const rootStyle = document.documentElement?.style;
+          if (rootStyle) {
+            rootStyle.setProperty('--mnb-webview-obscured-top-inset', '\(max(0, insets.top))px');
+            rootStyle.setProperty('--mnb-webview-obscured-bottom-inset', '\(max(0, insets.bottom))px');
+          }
         })();
         """
         Task { @MainActor [weak self, weak coordinator, weak webView] in
@@ -11015,6 +11076,7 @@ public class WebViewController: UIViewController {
 
     @MainActor
     func replaceWebView(_ newWebView: EnhancedWKWebView) {
+        ebookSlideCoordinator?.resetForWebViewChange(reason: "replaceWebView")
         cancelPendingSnapshotBoundsAdjustment()
         if !isWebViewUnloaded {
             detachWebView()
@@ -11075,9 +11137,15 @@ public class WebViewController: UIViewController {
 
     @MainActor
     func detachWebView() {
+        ebookSlideCoordinator?.resetForWebViewChange(reason: "detachWebView")
         cancelPendingSnapshotBoundsAdjustment()
         NSLayoutConstraint.deactivate(webViewConstraints)
         webViewConstraints.removeAll()
+        NSLayoutConstraint.deactivate(slideTransitionOverlayConstraints)
+        slideTransitionOverlayConstraints.removeAll()
+        slideTransitionOverlayView.resetAndHide()
+        slideTransitionOverlayView.removeFromSuperview()
+        slideTouchTracker.view?.removeGestureRecognizer(slideTouchTracker)
         NSLayoutConstraint.deactivate(nativeLookupHitTestOverlayConstraints)
         nativeLookupHitTestOverlayConstraints.removeAll()
         nativeLookupHitTestOverlayView.clearPressedTarget()
@@ -11104,6 +11172,7 @@ public class WebViewController: UIViewController {
         ])
         snapshotImageView = imageView
         snapshotOverlayCacheKey = cacheKey
+        ensureSubviewZOrder()
     }
 
     var hasSnapshotOverlay: Bool {
@@ -11288,6 +11357,94 @@ public class WebViewController: UIViewController {
     }
 
     @MainActor
+    private func ensureSubviewZOrder() {
+        // Maintain bottom -> top order:
+        // 1. webView (transform stays .identity)
+        // 2. snapshotImageView (pool-restore snapshot)
+        // 3. slideTransitionOverlayView (sibling above webView so takeSnapshot never captures it)
+        // 4. nativeLookupHitTestOverlayView (topmost for NativeLookupHitTestTapGestureRecognizer)
+        if webView.superview === view {
+            view.bringSubviewToFront(webView)
+        }
+        if let snapshotImageView, snapshotImageView.superview === view {
+            view.bringSubviewToFront(snapshotImageView)
+        }
+        if slideTransitionOverlayView.superview === view {
+            view.bringSubviewToFront(slideTransitionOverlayView)
+        }
+        if nativeLookupHitTestOverlayView.superview === view {
+            view.bringSubviewToFront(nativeLookupHitTestOverlayView)
+        }
+    }
+
+    @MainActor
+    private func ensureSlideCoordinator() -> EBookNativeSlideCoordinator {
+        if let existing = ebookSlideCoordinator {
+            return existing
+        }
+        let coordinator = EBookNativeSlideCoordinator(
+            host: self,
+            overlayView: slideTransitionOverlayView,
+            touchTracker: slideTouchTracker
+        )
+        ebookSlideCoordinator = coordinator
+        return coordinator
+    }
+
+    @MainActor
+    func makeSlideDisplayLink(target: Any, selector: Selector) -> CADisplayLink? {
+        CADisplayLink(target: target, selector: selector)
+    }
+
+    @MainActor
+    var shouldSuppressUnhandledTapForSlideInteraction: Bool {
+        ebookSlideCoordinator?.shouldSuppressUnhandledTap ?? false
+    }
+
+    @MainActor
+    func cancelNativeLookupForSlidePageTurn() {
+        nativeLookupHitTestOverlayView.clearPressedTarget()
+        nativeLookupHitTestGestureRecognizer.cancelForExternalInteraction(reason: "slidePageTurn")
+    }
+
+    @MainActor
+    func setSlideContainerCornerRadii(_ radii: EBookSlideCornerRadii?) {
+        slideTransitionOverlayView.setExplicitContainerCornerRadii(radii)
+    }
+
+    @MainActor
+    func handleEBookSlideControllerMessage(_ body: [String: Any], from sourceWebView: EnhancedWKWebView) {
+        guard !isWebViewUnloaded, sourceWebView === webView else { return }
+        ensureSlideCoordinator().handleMessage(body, webView: sourceWebView)
+    }
+
+    @MainActor
+    func invalidateEBookSlideController(reason: String) {
+        ebookSlideCoordinator?.resetForWebViewChange(reason: reason)
+    }
+
+    @MainActor
+    private func attachSlideTransitionOverlay() {
+        NSLayoutConstraint.deactivate(slideTransitionOverlayConstraints)
+        slideTransitionOverlayConstraints.removeAll()
+        slideTransitionOverlayView.removeFromSuperview()
+        slideTransitionOverlayView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(slideTransitionOverlayView)
+        slideTransitionOverlayConstraints = [
+            view.topAnchor.constraint(equalTo: slideTransitionOverlayView.topAnchor),
+            view.leftAnchor.constraint(equalTo: slideTransitionOverlayView.leftAnchor),
+            view.bottomAnchor.constraint(equalTo: slideTransitionOverlayView.bottomAnchor),
+            view.rightAnchor.constraint(equalTo: slideTransitionOverlayView.rightAnchor),
+        ]
+        NSLayoutConstraint.activate(slideTransitionOverlayConstraints)
+        if slideTouchTracker.view !== view {
+            slideTouchTracker.view?.removeGestureRecognizer(slideTouchTracker)
+            view.addGestureRecognizer(slideTouchTracker)
+        }
+        _ = ensureSlideCoordinator()
+    }
+
+    @MainActor
     private func attachWebView(_ webView: EnhancedWKWebView) {
         webView.translatesAutoresizingMaskIntoConstraints = false
         if let snapshotImageView {
@@ -11302,7 +11459,9 @@ public class WebViewController: UIViewController {
             view.rightAnchor.constraint(equalTo: webView.rightAnchor)
         ]
         NSLayoutConstraint.activate(webViewConstraints)
+        attachSlideTransitionOverlay()
         attachNativeLookupHitTestOverlay()
+        ensureSubviewZOrder()
     }
 
     @MainActor
@@ -11314,11 +11473,7 @@ public class WebViewController: UIViewController {
             nativeLookupHitTestGestureRecognizer.detachFromView()
             webView.addGestureRecognizer(nativeLookupHitTestGestureRecognizer)
         }
-        if let snapshotImageView {
-            view.insertSubview(nativeLookupHitTestOverlayView, belowSubview: snapshotImageView)
-        } else {
-            view.addSubview(nativeLookupHitTestOverlayView)
-        }
+        view.addSubview(nativeLookupHitTestOverlayView)
         nativeLookupHitTestOverlayConstraints = [
             nativeLookupHitTestOverlayView.topAnchor.constraint(equalTo: webView.topAnchor),
             nativeLookupHitTestOverlayView.leftAnchor.constraint(equalTo: webView.leftAnchor),
@@ -11326,6 +11481,7 @@ public class WebViewController: UIViewController {
             nativeLookupHitTestOverlayView.rightAnchor.constraint(equalTo: webView.rightAnchor)
         ]
         NSLayoutConstraint.activate(nativeLookupHitTestOverlayConstraints)
+        ensureSubviewZOrder()
     }
 
     @MainActor
@@ -11497,6 +11653,7 @@ public struct WebView {
     @Binding var hideNavigationDueToScroll: Bool
     @Binding var textSelection: String?
     let obscuredInsets: EdgeInsets
+    let containerCornerRadii: EBookSlideCornerRadii?
     var bounces = true
     let websiteDataStore: WKWebsiteDataStore?
     let webViewPool: WebViewPool?
@@ -11517,6 +11674,7 @@ public struct WebView {
                 blockedHosts: Set<String>? = nil,
                 htmlInState: Bool = false,
                 obscuredInsets: EdgeInsets = EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0),
+                containerCornerRadii: EBookSlideCornerRadii? = nil,
                 bounces: Bool = true,
                 //                onWarm: (() async -> Void)? = nil,
                 schemeHandlers: [(WKURLSchemeHandler, String)] = [],
@@ -11545,6 +11703,7 @@ public struct WebView {
         self.blockedHosts = blockedHosts
         self.htmlInState = htmlInState
         self.obscuredInsets = obscuredInsets
+        self.containerCornerRadii = containerCornerRadii
         self.bounces = bounces
         //        self.onWarm = onWarm
         self.schemeHandlers = schemeHandlers
@@ -11735,6 +11894,7 @@ extension WebView: UIViewControllerRepresentable {
             nativeLookupHitTestingEnabled,
             reason: "configureWebView"
         )
+        controller.setSlideContainerCornerRadii(containerCornerRadii)
         refreshDarkModeSetting(webView: webView)
         applyVisualConfiguration(
             webView: webView,
@@ -11866,6 +12026,7 @@ extension WebView: UIViewControllerRepresentable {
             nativeLookupHitTestingEnabled,
             reason: "updateUIViewController"
         )
+        controller.setSlideContainerCornerRadii(containerCornerRadii)
 #if DEBUG
         let requestedAt = context.coordinator.navigator.readerLoadRequestedAt
         let provisionalStartedAt = context.coordinator.navigator.readerLoadProvisionalStartedAt
@@ -12137,13 +12298,9 @@ private final class NativeLookupHitTestOverlayNSView: NSView {
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        let containsTarget = !isHidden
-            && alphaValue > 0
-            && store?.containsClaimableTarget(at: point, in: bounds.size) == true
-        guard containsTarget else {
-            return nil
-        }
-        return self
+        // Stay transparent to AppKit hit-testing so drags, right-clicks, and
+        // scroll-wheel events flow straight to WKWebView (matching iOS).
+        nil
     }
 }
 
@@ -12151,6 +12308,7 @@ private final class NativeLookupHitTestClickGestureRecognizer: NSClickGestureRec
     private static let segmentClickPressedHandoffDuration: TimeInterval = 0.16
 
     weak var store: WebViewNativeLookupHitTestStore?
+    weak var coordinateView: NativeLookupHitTestOverlayNSView?
     private weak var interactionStore: WebViewNativeLookupHitTestStore?
     private weak var pressedOverlay: NativeLookupHitTestOverlayNSView?
     private var interactionTarget: WebViewNativeLookupHitTarget?
@@ -12159,16 +12317,17 @@ private final class NativeLookupHitTestClickGestureRecognizer: NSClickGestureRec
 
     override func mouseDown(with event: NSEvent) {
         finishInteraction(clearPressedTarget: true)
-        guard let view,
-              let store else {
+        guard let targetView = coordinateView ?? view,
+              let store,
+              store.isEnabled else {
             state = .failed
             return
         }
-        let point = view.convert(event.locationInWindow, from: nil)
-        let coordinateViewWindowOrigin = view.convert(CGPoint.zero, to: nil)
+        let point = targetView.convert(event.locationInWindow, from: nil)
+        let coordinateViewWindowOrigin = viewCoordinateOriginInWindow(targetView)
         guard let target = store.hitTarget(
             at: point,
-            in: view.bounds.size,
+            in: targetView.bounds.size,
             coordinateViewWindowOrigin: coordinateViewWindowOrigin
         ) else {
             state = .failed
@@ -12177,7 +12336,7 @@ private final class NativeLookupHitTestClickGestureRecognizer: NSClickGestureRec
         interactionStore = store
         interactionTarget = target
         interactionLookupID = store.captureActiveLookupInteractionID()
-        pressedOverlay = view as? NativeLookupHitTestOverlayNSView
+        pressedOverlay = coordinateView ?? (view as? NativeLookupHitTestOverlayNSView)
         mouseDownWasActiveTarget = store.matchesActiveLookupTarget(target)
         store.beginNativeTouchStream(on: target)
         if store.showsPressedTargetOverlay {
@@ -12209,7 +12368,7 @@ private final class NativeLookupHitTestClickGestureRecognizer: NSClickGestureRec
             didComplete = true
         } else {
             let point = location(in: coordinateView)
-            let coordinateViewWindowOrigin = coordinateView.convert(CGPoint.zero, to: nil)
+            let coordinateViewWindowOrigin = viewCoordinateOriginInWindow(coordinateView)
             didComplete = interactionStore.handleTap(
                 on: target,
                 at: point,
@@ -12253,14 +12412,20 @@ private final class NativeLookupHitTestClickGestureRecognizer: NSClickGestureRec
     }
 }
 
-public final class WebViewHostNSView: NSView {
+public final class WebViewHostNSView: NSView, EBookNativeSlideHost {
     let webView: EnhancedWKWebView
+    private let slideTransitionOverlayView = SlideTransitionOverlayNSView()
+    private var ebookSlideCoordinator: EBookNativeSlideCoordinator?
     private let nativeLookupHitTestOverlayView = NativeLookupHitTestOverlayNSView()
     private lazy var nativeLookupHitTestGestureRecognizer = NativeLookupHitTestClickGestureRecognizer(
         target: self,
         action: #selector(handleNativeLookupHitTestClick(_:))
     )
     private weak var nativeLookupHitTestStore: WebViewNativeLookupHitTestStore?
+    private var lastKnownWebViewSize: CGSize = .zero
+    private var lastKnownBackingScale: CGFloat = 0
+    var isWebViewUnloaded = false
+    var hasSnapshotOverlay: Bool { false }
 
     public override var isFlipped: Bool { true }
 
@@ -12273,6 +12438,105 @@ public final class WebViewHostNSView: NSView {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    public override func layout() {
+        super.layout()
+        guard !isWebViewUnloaded else { return }
+        let size = webView.bounds.size
+        if size.width > 1, size.height > 1 {
+            let previousSize = lastKnownWebViewSize
+            lastKnownWebViewSize = size
+            if previousSize.width > 1, previousSize.height > 1,
+               abs(size.width - previousSize.width) > 0.5 || abs(size.height - previousSize.height) > 0.5 {
+                ebookSlideCoordinator?.handleViewportResize(newSize: size)
+            }
+        }
+    }
+
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let window {
+            lastKnownBackingScale = window.backingScaleFactor
+            ebookSlideCoordinator?.handleViewDidAppear()
+        } else {
+            ebookSlideCoordinator?.handleViewDidDisappear()
+        }
+    }
+
+    public override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        guard let window else { return }
+        let scale = window.backingScaleFactor
+        if lastKnownBackingScale > 0, abs(scale - lastKnownBackingScale) > 0.01 {
+            lastKnownBackingScale = scale
+            ebookSlideCoordinator?.handleBackingScaleChanged()
+        } else {
+            lastKnownBackingScale = scale
+        }
+    }
+
+    @MainActor
+    private func ensureSlideCoordinator() -> EBookNativeSlideCoordinator {
+        if let existing = ebookSlideCoordinator {
+            return existing
+        }
+        let coordinator = EBookNativeSlideCoordinator(
+            host: self,
+            overlayView: slideTransitionOverlayView
+        )
+        ebookSlideCoordinator = coordinator
+        return coordinator
+    }
+
+    @MainActor
+    func handleEBookSlideControllerMessage(_ body: [String: Any], from sourceWebView: EnhancedWKWebView) {
+        guard !isWebViewUnloaded, sourceWebView === webView else { return }
+        ensureSlideCoordinator().handleMessage(body, webView: sourceWebView)
+    }
+
+    @MainActor
+    func invalidateEBookSlideController(reason: String) {
+        ebookSlideCoordinator?.resetForWebViewChange(reason: reason)
+    }
+
+    @MainActor
+    var shouldSuppressUnhandledTapForSlideInteraction: Bool {
+        ebookSlideCoordinator?.shouldSuppressUnhandledTap == true
+    }
+
+    @MainActor
+    func cancelNativeLookupForSlidePageTurn() {
+        nativeLookupHitTestOverlayView.clearPressedTarget()
+        nativeLookupHitTestGestureRecognizer.cancelForExternalInteraction(reason: "slidePageTurn")
+    }
+
+    @MainActor
+    func makeSlideDisplayLink(target: Any, selector: Selector) -> CADisplayLink? {
+        guard slideTransitionOverlayView.window != nil || window != nil else { return nil }
+        return slideTransitionOverlayView.displayLink(target: target, selector: selector)
+    }
+
+    @MainActor
+    func teardownSlideCoordinator() {
+        isWebViewUnloaded = true
+        ebookSlideCoordinator?.teardown()
+        ebookSlideCoordinator = nil
+    }
+
+    @MainActor
+    func teardownNativeLookupHitTest() {
+        nativeLookupHitTestOverlayView.clearPressedTarget()
+        nativeLookupHitTestGestureRecognizer.cancelForExternalInteraction(
+            reason: "nativeLookup.dismantleNSView"
+        )
+        nativeLookupHitTestGestureRecognizer.store = nil
+        nativeLookupHitTestGestureRecognizer.coordinateView = nil
+        if nativeLookupHitTestGestureRecognizer.view === webView {
+            webView.removeGestureRecognizer(nativeLookupHitTestGestureRecognizer)
+        }
+        nativeLookupHitTestOverlayView.store = nil
+        nativeLookupHitTestStore = nil
     }
 
     @MainActor
@@ -12307,6 +12571,14 @@ public final class WebViewHostNSView: NSView {
             bottomAnchor.constraint(equalTo: webView.bottomAnchor),
             rightAnchor.constraint(equalTo: webView.rightAnchor)
         ])
+        slideTransitionOverlayView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(slideTransitionOverlayView)
+        NSLayoutConstraint.activate([
+            topAnchor.constraint(equalTo: slideTransitionOverlayView.topAnchor),
+            leftAnchor.constraint(equalTo: slideTransitionOverlayView.leftAnchor),
+            bottomAnchor.constraint(equalTo: slideTransitionOverlayView.bottomAnchor),
+            rightAnchor.constraint(equalTo: slideTransitionOverlayView.rightAnchor)
+        ])
         nativeLookupHitTestOverlayView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(nativeLookupHitTestOverlayView)
         NSLayoutConstraint.activate([
@@ -12319,8 +12591,9 @@ public final class WebViewHostNSView: NSView {
 
     private func installNativeLookupHitTestGestureRecognizer() {
         nativeLookupHitTestGestureRecognizer.numberOfClicksRequired = 1
-        nativeLookupHitTestGestureRecognizer.delaysPrimaryMouseButtonEvents = true
-        nativeLookupHitTestOverlayView.addGestureRecognizer(nativeLookupHitTestGestureRecognizer)
+        nativeLookupHitTestGestureRecognizer.delaysPrimaryMouseButtonEvents = false
+        nativeLookupHitTestGestureRecognizer.coordinateView = nativeLookupHitTestOverlayView
+        webView.addGestureRecognizer(nativeLookupHitTestGestureRecognizer)
     }
 
     @objc private func handleNativeLookupHitTestClick(_ recognizer: NativeLookupHitTestClickGestureRecognizer) {
@@ -12374,6 +12647,7 @@ extension WebView: NSViewRepresentable {
         refreshDarkModeSetting(webView: webView)
 
         let hostView = WebViewHostNSView(webView: webView)
+        context.coordinator.hostNSView = hostView
         navigator.nativeLookupHitTesting.isEnabled = config.nativeLookupHitTestingEnabled
         hostView.setNativeLookupHitTestStore(navigator.nativeLookupHitTesting)
         return hostView
@@ -12508,6 +12782,7 @@ extension WebView: NSViewRepresentable {
     @MainActor
     public func updateNSView(_ uiView: WebViewHostNSView, context: Context) {
         updateCoordinatorBindings(context: context)
+        context.coordinator.hostNSView = uiView
 
         navigator.nativeLookupHitTesting.isEnabled = config.nativeLookupHitTestingEnabled
         uiView.setNativeLookupHitTestStore(navigator.nativeLookupHitTesting)
@@ -12552,6 +12827,11 @@ extension WebView: NSViewRepresentable {
     }
     
     public static func dismantleNSView(_ nsView: WebViewHostNSView, coordinator: WebViewCoordinator) {
+        nsView.teardownSlideCoordinator()
+        nsView.teardownNativeLookupHitTest()
+        if coordinator.hostNSView === nsView {
+            coordinator.hostNSView = nil
+        }
         let webView = nsView.webView
         coordinator.tearDownBindingsForDetachedWebView(webView)
         if let pool = coordinator.returnPool(for: webView) {
@@ -12988,20 +13268,23 @@ extension WebView {
         TextSelectionUserScript().userScript,
     ]
     
-    fileprivate static let systemMessageHandlers: [String] = [
-        WebViewTrustedUserActionBroker.handlerName,
-        "swiftUIWebViewBackgroundStatus",
-        "swiftUIWebViewLocationChanged",
-        "swiftUIWebViewImageUpdated",
-        "swiftUIWebViewPageIconUpdated",
-        "swiftUIWebViewPaginationReadback",
-        "swiftUIWebViewTextSelection",
-        "readerBootstrapPing",
-        "readerDocState",
-        "swiftUIWebViewUnhandledTap",
-    ]
+    fileprivate static let systemMessageHandlers: [String] = {
+        var handlers = [
+            WebViewTrustedUserActionBroker.handlerName,
+            "swiftUIWebViewBackgroundStatus",
+            "swiftUIWebViewLocationChanged",
+            "swiftUIWebViewImageUpdated",
+            "swiftUIWebViewPageIconUpdated",
+            "swiftUIWebViewPaginationReadback",
+            "swiftUIWebViewTextSelection",
+            "readerBootstrapPing",
+            "readerDocState",
+            "swiftUIWebViewUnhandledTap",
+            "ebookSlideController",
+        ]
+        return handlers
+    }()
 }
-
 
 //// https://adam.garrett-harris.com/2021-08-21-providing-access-to-directories-in-ios-with-bookmarks/
 //fileprivate struct FileBookmarks {

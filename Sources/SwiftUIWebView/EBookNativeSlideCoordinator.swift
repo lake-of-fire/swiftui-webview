@@ -1,0 +1,3731 @@
+import SwiftUI
+import WebKit
+import Foundation
+import CoreFoundation
+import QuartzCore
+#if DEBUG
+import OSLog
+#endif
+#if os(iOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
+
+// MARK: - Native EPUB 3-Page Snapshot Slide Model & Geometry
+
+public enum EBookSlideReadingDirection: String, Equatable, Hashable, Sendable {
+    case ltr
+    case rtl
+}
+
+public enum EBookSlideKind: String, Equatable, Hashable, Sendable {
+    case sameSection
+    case crossChapter
+    case rubberBand
+}
+
+public struct EBookSlideCornerRadii: Equatable, Hashable, Sendable {
+    public let topLeft: CGFloat
+    public let topRight: CGFloat
+    public let bottomLeft: CGFloat
+    public let bottomRight: CGFloat
+
+    public static let zero = EBookSlideCornerRadii()
+
+    public init(
+        topLeft: CGFloat = 0,
+        topRight: CGFloat = 0,
+        bottomLeft: CGFloat = 0,
+        bottomRight: CGFloat = 0
+    ) {
+        self.topLeft = topLeft.isFinite ? max(0, topLeft) : 0
+        self.topRight = topRight.isFinite ? max(0, topRight) : 0
+        self.bottomLeft = bottomLeft.isFinite ? max(0, bottomLeft) : 0
+        self.bottomRight = bottomRight.isFinite ? max(0, bottomRight) : 0
+    }
+
+    public init(
+        topLeading: CGFloat,
+        topTrailing: CGFloat,
+        bottomLeading: CGFloat,
+        bottomTrailing: CGFloat,
+        isRightToLeft: Bool
+    ) {
+        if isRightToLeft {
+            self.init(
+                topLeft: topTrailing,
+                topRight: topLeading,
+                bottomLeft: bottomTrailing,
+                bottomRight: bottomLeading
+            )
+        } else {
+            self.init(
+                topLeft: topLeading,
+                topRight: topTrailing,
+                bottomLeft: bottomLeading,
+                bottomRight: bottomTrailing
+            )
+        }
+    }
+
+    public var isZero: Bool {
+        topLeft <= 0 && topRight <= 0 && bottomLeft <= 0 && bottomRight <= 0
+    }
+
+    public func verticalEdgeInsets(isLeftSide: Bool) -> (top: CGFloat, bottom: CGFloat) {
+        isLeftSide ? (topLeft, bottomLeft) : (topRight, bottomRight)
+    }
+}
+
+public struct EBookSlideRGBA: Equatable, Sendable {
+    public let r: Double
+    public let g: Double
+    public let b: Double
+    public let a: Double
+    public let isDisplayP3: Bool
+
+    public init(r: Double, g: Double, b: Double, a: Double = 1.0, isDisplayP3: Bool = false) {
+        self.r = max(0, min(1, r))
+        self.g = max(0, min(1, g))
+        self.b = max(0, min(1, b))
+        self.a = max(0, min(1, a))
+        self.isDisplayP3 = isDisplayP3
+    }
+
+    public var luma: Double {
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+}
+
+public struct EBookSlidePose: Equatable, Sendable {
+    public let progress: Double
+    public let currentX: CGFloat
+    public let neighborX: CGFloat
+    public let currentShade: Double
+    public let neighborShade: Double
+    public let currentLift: Double
+    public let neighborLift: Double
+}
+
+public enum EBookSlideGeometry {
+    public static let flickVelocityThreshold: Double = 0.0009
+    public static let flickMinProgress: Double = 0.08
+    public static let flickSampleWindowMs: Double = 100
+    public static let flickMinDtMs: Double = 8
+    public static let flickMaxPauseMs: Double = 90
+    public static let edgeShadowWidth: CGFloat = 20
+    public static let parallaxRatio: Double = 0.35
+    public static let underShadeMax: Double = 0.35
+    public static let outgoingLiftMax: Double = 0.125
+    public static let springOmega: Double = 18.0
+    public static let springSettleEpsilon: Double = 0.001
+    private static let springMaxDurationSec: Double = 0.65
+
+    public static func parseCSSColor(_ raw: String?) -> EBookSlideRGBA? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.isEmpty || trimmed == "transparent" || trimmed == "clear" {
+            return nil
+        }
+        if trimmed == "white" {
+            return EBookSlideRGBA(r: 1, g: 1, b: 1, a: 1)
+        }
+        if trimmed == "black" {
+            return EBookSlideRGBA(r: 0, g: 0, b: 0, a: 1)
+        }
+        if trimmed.hasPrefix("#") {
+            let hex = String(trimmed.dropFirst())
+            var value: UInt64 = 0
+            guard Scanner(string: hex).scanHexInt64(&value) else { return nil }
+            switch hex.count {
+            case 3:
+                return EBookSlideRGBA(
+                    r: Double((value >> 8) & 0xF) / 15.0,
+                    g: Double((value >> 4) & 0xF) / 15.0,
+                    b: Double(value & 0xF) / 15.0,
+                    a: 1
+                )
+            case 4:
+                let a = Double(value & 0xF) / 15.0
+                guard a > 0.01 else { return nil }
+                return EBookSlideRGBA(
+                    r: Double((value >> 12) & 0xF) / 15.0,
+                    g: Double((value >> 8) & 0xF) / 15.0,
+                    b: Double((value >> 4) & 0xF) / 15.0,
+                    a: 1
+                )
+            case 6:
+                return EBookSlideRGBA(
+                    r: Double((value >> 16) & 0xFF) / 255.0,
+                    g: Double((value >> 8) & 0xFF) / 255.0,
+                    b: Double(value & 0xFF) / 255.0,
+                    a: 1
+                )
+            case 8:
+                let a = Double(value & 0xFF) / 255.0
+                guard a > 0.01 else { return nil }
+                return EBookSlideRGBA(
+                    r: Double((value >> 24) & 0xFF) / 255.0,
+                    g: Double((value >> 16) & 0xFF) / 255.0,
+                    b: Double((value >> 8) & 0xFF) / 255.0,
+                    a: 1
+                )
+            default:
+                return nil
+            }
+        }
+        if trimmed.hasPrefix("rgb(") || trimmed.hasPrefix("rgba("),
+           let openParen = trimmed.firstIndex(of: "("),
+           let closeParen = trimmed.lastIndex(of: ")"),
+           openParen < closeParen {
+            let inner = trimmed[trimmed.index(after: openParen)..<closeParen]
+            let cleaned = inner.replacingOccurrences(of: ",", with: " ").replacingOccurrences(of: "/", with: " ")
+            let tokens = cleaned.split(whereSeparator: { $0.isWhitespace })
+            if tokens.count >= 3 {
+                let parseChan: (Substring) -> Double? = { tok in
+                    if tok.hasSuffix("%"), let pct = Double(tok.dropLast()) { return pct / 100.0 }
+                    if let val = Double(tok) { return val / 255.0 }
+                    return nil
+                }
+                if let r = parseChan(tokens[0]), let g = parseChan(tokens[1]), let b = parseChan(tokens[2]) {
+                    let a: Double
+                    if tokens.count >= 4 {
+                        let aTok = tokens[3]
+                        if aTok.hasSuffix("%"), let pct = Double(aTok.dropLast()) {
+                            a = pct / 100.0
+                        } else {
+                            a = Double(aTok) ?? 1.0
+                        }
+                    } else {
+                        a = 1.0
+                    }
+                    guard a > 0.01 else { return nil }
+                    return EBookSlideRGBA(r: r, g: g, b: b, a: 1)
+                }
+            }
+        }
+        if trimmed.hasPrefix("color("),
+           let openParen = trimmed.firstIndex(of: "("),
+           let closeParen = trimmed.lastIndex(of: ")"),
+           openParen < closeParen {
+            let inner = trimmed[trimmed.index(after: openParen)..<closeParen]
+            let cleaned = inner.replacingOccurrences(of: "/", with: " ")
+            let tokens = cleaned.split(whereSeparator: { $0.isWhitespace })
+            if tokens.count >= 4 {
+                let colorSpace = String(tokens[0])
+                if colorSpace == "srgb" || colorSpace == "display-p3" {
+                    let parseUnit: (Substring) -> Double? = { tok in
+                        if tok.hasSuffix("%"), let pct = Double(tok.dropLast()) { return pct / 100.0 }
+                        return Double(tok)
+                    }
+                    if let r = parseUnit(tokens[1]), let g = parseUnit(tokens[2]), let b = parseUnit(tokens[3]) {
+                        let a = tokens.count >= 5 ? (parseUnit(tokens[4]) ?? 1.0) : 1.0
+                        guard a > 0.01 else { return nil }
+                        return EBookSlideRGBA(r: r, g: g, b: b, a: 1, isDisplayP3: colorSpace == "display-p3")
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    public static func paperLiftStrength(luma: Double) -> Double {
+        guard luma.isFinite else { return 0 }
+        if luma <= 0.06 { return outgoingLiftMax }
+        if luma >= 0.22 { return 0 }
+        return outgoingLiftMax * ((0.22 - luma) / (0.22 - 0.06))
+    }
+
+    public static func isNearBlackPaper(luma: Double) -> Bool {
+        luma.isFinite && luma < 0.08
+    }
+
+    public static func slideGeometry(
+        value: Double,
+        turn: Int,
+        reading: EBookSlideReadingDirection,
+        width: CGFloat,
+        paperLiftMax: Double = 0
+    ) -> EBookSlidePose {
+        let progress = value.isFinite ? max(0, min(1, value)) : 0
+        let extent = width.isFinite ? max(0, Double(width)) : 0
+        let sign: Double = reading == .rtl ? 1 : -1
+        let liftMax = paperLiftMax.isFinite ? max(0, min(outgoingLiftMax, paperLiftMax)) : 0
+        let currentX = sign * extent * (turn == 1 ? progress : -parallaxRatio * progress)
+        let neighborX = sign * extent * (turn == 1 ? -parallaxRatio * (1 - progress) : 1 - progress)
+        let currentShade = turn == -1 ? underShadeMax * progress : 0
+        let neighborShade = turn == 1 ? underShadeMax * (1 - progress) : 0
+        return EBookSlidePose(
+            progress: progress,
+            currentX: CGFloat(currentX),
+            neighborX: CGFloat(neighborX),
+            currentShade: currentShade,
+            neighborShade: neighborShade,
+            currentLift: liftMax * progress,
+            neighborLift: 0
+        )
+    }
+
+    public static func edgeRubberBandOffset(
+        value: Double,
+        turn: Int,
+        reading: EBookSlideReadingDirection,
+        width: CGFloat
+    ) -> CGFloat {
+        let progress = value.isFinite ? max(0, min(1, value)) : 0
+        let extent = width.isFinite ? max(0, Double(width)) : 0
+        let sign: Double = (reading == .rtl ? 1 : -1) * (turn == 1 ? 1 : -1)
+        return CGFloat(sign * extent * 0.14 * (1 - exp(-progress * 3)))
+    }
+
+    public static func shouldCommitSlideDrag(progress: Double, velocity: Double = 0) -> Bool {
+        let clamped = progress.isFinite ? max(0, min(1, progress)) : 0
+        let speed = velocity.isFinite ? velocity : 0
+        if speed >= flickVelocityThreshold && clamped >= flickMinProgress { return true }
+        if speed <= -flickVelocityThreshold { return false }
+        return clamped >= 0.5
+    }
+
+    private static func clampedSpringInitialVelocitySec(delta: Double, velocityPerMs: Double?) -> Double {
+        guard delta.isFinite, delta != 0, let velocityPerMs, velocityPerMs.isFinite else { return 0 }
+        let v0 = velocityPerMs * 1000.0
+        let limit = springOmega * delta
+        return delta > 0
+            ? max(0, min(limit, v0))
+            : max(limit, min(0, v0))
+    }
+
+    private static func springDisplacementRemaining(tauSec: Double, absDelta: Double, absV0: Double) -> Double {
+        (absDelta + (springOmega * absDelta - absV0) * tauSec) * exp(-springOmega * tauSec)
+    }
+
+    public static func settleDurationMs(start: Double, end: Double, velocity: Double = 0) -> Double {
+        let delta = (start.isFinite && end.isFinite) ? (end - start) : 1.0
+        let absDelta = min(1.0, abs(delta))
+        if absDelta <= springSettleEpsilon { return 0 }
+        let absV0 = abs(clampedSpringInitialVelocitySec(delta: delta, velocityPerMs: velocity))
+        var lo = 0.0
+        var hi = springMaxDurationSec
+        if springDisplacementRemaining(tauSec: hi, absDelta: absDelta, absV0: absV0) > springSettleEpsilon {
+            return (hi * 1000.0).rounded()
+        }
+        for _ in 0..<20 {
+            let mid = 0.5 * (lo + hi)
+            if springDisplacementRemaining(tauSec: mid, absDelta: absDelta, absV0: absV0) > springSettleEpsilon {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+        return (hi * 1000.0).rounded()
+    }
+
+    public static func settleProgress(
+        t: Double,
+        start: Double,
+        end: Double,
+        velocity: Double? = nil,
+        duration: Double? = nil
+    ) -> Double {
+        let clampedT = t.isFinite ? max(0, min(1, t)) : 1
+        if clampedT <= 0 { return start }
+        if clampedT >= 1 || start == end { return end }
+        let delta = end - start
+        let durationMs: Double
+        if let duration, duration.isFinite, duration > 0 {
+            durationMs = duration
+        } else {
+            durationMs = settleDurationMs(start: start, end: end, velocity: velocity ?? 0)
+        }
+        if durationMs <= 0 { return end }
+        let totalSec = durationMs / 1000.0
+        let v0 = clampedSpringInitialVelocitySec(delta: delta, velocityPerMs: velocity)
+        let coeffB = springOmega * delta - v0
+        func evalRaw(_ tau: Double) -> Double {
+            end - (delta + coeffB * tau) * exp(-springOmega * tau)
+        }
+        let endRaw = evalRaw(totalSec)
+        let span = endRaw - start
+        if abs(span) <= 1e-12 { return end }
+        let raw = evalRaw(clampedT * totalSec)
+        let normalized = (raw - start) / span
+        return start + delta * max(0, min(1, normalized))
+    }
+
+    public static func edgeShadowMetrics(
+        pose: EBookSlidePose,
+        turn: Int,
+        reading: EBookSlideReadingDirection,
+        width: CGFloat
+    ) -> (visible: Bool, isLeftSide: Bool, x: CGFloat, opacity: Float) {
+        let visible = pose.progress > 0 && pose.progress < 1 && width > 0
+        let rtl = reading == .rtl
+        guard visible else {
+            return (false, rtl, 0, 0)
+        }
+        let topSheetX = turn > 0 ? pose.currentX : pose.neighborX
+        let edgeX = rtl ? topSheetX - edgeShadowWidth : topSheetX + width
+        let fade = min(1, min(pose.progress * 10, (1 - pose.progress) * 10))
+        return (true, rtl, edgeX, Float(fade))
+    }
+
+    public struct VelocitySample: Equatable, Sendable {
+        public let signed: Double
+        public let timeMs: Double
+        public init(signed: Double, timeMs: Double) {
+            self.signed = signed
+            self.timeMs = timeMs
+        }
+    }
+
+    public static func releaseVelocity(
+        samples: [VelocitySample],
+        releaseTimeMs: Double,
+        direction: Int
+    ) -> Double {
+        guard samples.count >= 2, releaseTimeMs.isFinite,
+              let latest = samples.last else { return 0 }
+        if releaseTimeMs - latest.timeMs > flickMaxPauseMs { return 0 }
+        let cutoff = releaseTimeMs - flickSampleWindowMs
+        let trailingDelta = latest.signed - samples[samples.count - 2].signed
+        let trailingSign = trailingDelta > 0 ? 1 : (trailingDelta < 0 ? -1 : 0)
+        var startIdx = samples.count - 2
+        while startIdx > 0 && samples[startIdx - 1].timeMs >= cutoff {
+            let stepDelta = samples[startIdx].signed - samples[startIdx - 1].signed
+            let stepSign = stepDelta > 0 ? 1 : (stepDelta < 0 ? -1 : 0)
+            if trailingSign != 0 && stepSign != 0 && stepSign != trailingSign { break }
+            startIdx -= 1
+        }
+        let earliest = samples[startIdx]
+        let dt = latest.timeMs - earliest.timeMs
+        guard dt >= flickMinDtMs && dt <= flickSampleWindowMs * 2 else { return 0 }
+        let deltaProgress = (latest.signed - earliest.signed) * Double(direction)
+        return deltaProgress / dt
+    }
+}
+
+public struct EBookSlideSnapshotContext: Equatable, Hashable, Sendable {
+    public let packageURL: String
+    public let sectionIndex: Int
+    public let totalPages: Int
+    public let presentationSignature: String
+    public let viewportSizeDeciPoints: (width: Int, height: Int)
+
+    public init(
+        packageURL: String,
+        sectionIndex: Int,
+        totalPages: Int,
+        presentationSignature: String,
+        viewportSize: CGSize
+    ) {
+        self.packageURL = packageURL
+        self.sectionIndex = sectionIndex
+        self.totalPages = totalPages
+        self.presentationSignature = presentationSignature
+        let w = viewportSize.width.isFinite ? Int((max(0, viewportSize.width) * 10).rounded()) : 0
+        let h = viewportSize.height.isFinite ? Int((max(0, viewportSize.height) * 10).rounded()) : 0
+        self.viewportSizeDeciPoints = (w, h)
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.packageURL == rhs.packageURL
+            && lhs.sectionIndex == rhs.sectionIndex
+            && lhs.totalPages == rhs.totalPages
+            && lhs.presentationSignature == rhs.presentationSignature
+            && lhs.viewportSizeDeciPoints.width == rhs.viewportSizeDeciPoints.width
+            && lhs.viewportSizeDeciPoints.height == rhs.viewportSizeDeciPoints.height
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(packageURL)
+        hasher.combine(sectionIndex)
+        hasher.combine(totalPages)
+        hasher.combine(presentationSignature)
+        hasher.combine(viewportSizeDeciPoints.width)
+        hasher.combine(viewportSizeDeciPoints.height)
+    }
+}
+
+public struct EBookSlideSnapshotCacheKey: Equatable, Hashable, Sendable {
+    public let context: EBookSlideSnapshotContext
+    public let pageIndex: Int
+    public let capturedNavHidden: Bool
+    public let trackingSignature: String
+
+    public init(
+        context: EBookSlideSnapshotContext,
+        pageIndex: Int,
+        capturedNavHidden: Bool,
+        trackingSignature: String = ""
+    ) {
+        self.context = context
+        self.pageIndex = pageIndex
+        self.capturedNavHidden = capturedNavHidden
+        self.trackingSignature = trackingSignature
+    }
+}
+
+public struct EBookSlideSnapshotRingBuffer<Image> {
+    public enum Slot: Equatable, Sendable {
+        case prev
+        case current
+        case next
+    }
+
+    public struct Entry {
+        public let key: EBookSlideSnapshotCacheKey
+        public let image: Image
+
+        public init(key: EBookSlideSnapshotCacheKey, image: Image) {
+            self.key = key
+            self.image = image
+        }
+    }
+
+    public struct HarvestTarget: Equatable, Sendable {
+        public let slot: Slot
+        public let pageIndex: Int
+        public let simulatedNavHidden: Bool
+
+        public init(slot: Slot, pageIndex: Int, simulatedNavHidden: Bool) {
+            self.slot = slot
+            self.pageIndex = pageIndex
+            self.simulatedNavHidden = simulatedNavHidden
+        }
+    }
+
+    public private(set) var prev: Entry?
+    public private(set) var current: Entry?
+    public private(set) var next: Entry?
+
+    public var isEmpty: Bool {
+        prev == nil && current == nil && next == nil
+    }
+
+    public init() {}
+
+    public static func isValidReadablePage(_ pageIndex: Int, totalPages: Int) -> Bool {
+        totalPages >= 3 && pageIndex >= 1 && pageIndex <= totalPages - 2
+    }
+
+    @discardableResult
+    public mutating func store(_ image: Image, for key: EBookSlideSnapshotCacheKey, in slot: Slot) -> Bool {
+        guard Self.isValidReadablePage(key.pageIndex, totalPages: key.context.totalPages) else {
+            return false
+        }
+        invalidateIfContextChanged(key.context)
+        let entry = Entry(key: key, image: image)
+        switch slot {
+        case .prev: prev = entry
+        case .current: current = entry
+        case .next: next = entry
+        }
+        return true
+    }
+
+    public mutating func invalidateIfContextChanged(_ context: EBookSlideSnapshotContext) {
+        if let existing = current ?? next ?? prev, existing.key.context != context {
+            purgeAll()
+        }
+    }
+
+    public mutating func purgeAll() {
+        prev = nil
+        current = nil
+        next = nil
+    }
+
+    public func matchingEntry(
+        in slot: Slot,
+        context: EBookSlideSnapshotContext,
+        pageIndex: Int,
+        requiredNavHidden: Bool? = nil,
+        requiredTrackingSignature: String? = nil
+    ) -> Entry? {
+        guard Self.isValidReadablePage(pageIndex, totalPages: context.totalPages) else { return nil }
+        let candidate: Entry?
+        switch slot {
+        case .prev: candidate = prev
+        case .current: candidate = current
+        case .next: candidate = next
+        }
+        guard let candidate,
+              candidate.key.context == context,
+              candidate.key.pageIndex == pageIndex else {
+            return nil
+        }
+        if let requiredNavHidden, candidate.key.capturedNavHidden != requiredNavHidden {
+            return nil
+        }
+        if let requiredTrackingSignature, candidate.key.trackingSignature != requiredTrackingSignature {
+            return nil
+        }
+        return candidate
+    }
+
+    /// Promotes `next -> current` and `current -> prev` after a committed forward turn (`k -> k + 1`).
+    /// Returns `true` when stationary `current` needs re-capture to match `liveNavHidden`.
+    @discardableResult
+    public mutating func promoteAfterForwardTurn(
+        context: EBookSlideSnapshotContext,
+        newPage: Int,
+        liveNavHidden: Bool
+    ) -> Bool {
+        invalidateIfContextChanged(context)
+        let oldCurrent = current
+        let oldNext = next
+        if let oldNext,
+           oldNext.key.context == context,
+           oldNext.key.pageIndex == newPage,
+           Self.isValidReadablePage(newPage, totalPages: context.totalPages) {
+            current = oldNext
+        } else {
+            current = nil
+        }
+        if let oldCurrent,
+           oldCurrent.key.context == context,
+           oldCurrent.key.pageIndex == newPage - 1,
+           Self.isValidReadablePage(newPage - 1, totalPages: context.totalPages) {
+            prev = oldCurrent
+        } else {
+            prev = nil
+        }
+        next = nil
+        return current?.key.capturedNavHidden != liveNavHidden
+    }
+
+    /// Promotes `prev -> current` and `current -> next` after a committed backward turn (`k -> k - 1`).
+    /// Returns `true` when stationary `current` needs re-capture to match `liveNavHidden`.
+    @discardableResult
+    public mutating func promoteAfterBackwardTurn(
+        context: EBookSlideSnapshotContext,
+        newPage: Int,
+        liveNavHidden: Bool
+    ) -> Bool {
+        invalidateIfContextChanged(context)
+        let oldCurrent = current
+        let oldPrev = prev
+        if let oldPrev,
+           oldPrev.key.context == context,
+           oldPrev.key.pageIndex == newPage,
+           Self.isValidReadablePage(newPage, totalPages: context.totalPages) {
+            current = oldPrev
+        } else {
+            current = nil
+        }
+        if let oldCurrent,
+           oldCurrent.key.context == context,
+           oldCurrent.key.pageIndex == newPage + 1,
+           Self.isValidReadablePage(newPage + 1, totalPages: context.totalPages) {
+            next = oldCurrent
+        } else {
+            next = nil
+        }
+        prev = nil
+        return current?.key.capturedNavHidden != liveNavHidden
+    }
+
+    /// Missing same-section neighbor targets clamped strictly to `[1 ... totalPages - 2]`.
+    /// Forward (`next`) simulates `navHidden = true`; backward (`prev`) simulates `navHidden = false`.
+    public func missingNeighborTargets(
+        currentPage: Int,
+        context: EBookSlideSnapshotContext,
+        requiredTrackingSignature: String? = nil
+    ) -> [HarvestTarget] {
+        guard Self.isValidReadablePage(currentPage, totalPages: context.totalPages) else { return [] }
+        var targets: [HarvestTarget] = []
+        let nextPage = currentPage + 1
+        if Self.isValidReadablePage(nextPage, totalPages: context.totalPages),
+           matchingEntry(
+            in: .next,
+            context: context,
+            pageIndex: nextPage,
+            requiredNavHidden: true,
+            requiredTrackingSignature: requiredTrackingSignature
+           ) == nil {
+            targets.append(HarvestTarget(slot: .next, pageIndex: nextPage, simulatedNavHidden: true))
+        }
+        let prevPage = currentPage - 1
+        if Self.isValidReadablePage(prevPage, totalPages: context.totalPages),
+           matchingEntry(
+            in: .prev,
+            context: context,
+            pageIndex: prevPage,
+            requiredNavHidden: false,
+            requiredTrackingSignature: requiredTrackingSignature
+           ) == nil {
+            targets.append(HarvestTarget(slot: .prev, pageIndex: prevPage, simulatedNavHidden: false))
+        }
+        return targets
+    }
+}
+
+public struct EBookSlideHarvestGate: Sendable {
+    public private(set) var generation: UInt64 = 0
+    public private(set) var isHarvesting: Bool = false
+    public private(set) var isPeekActive: Bool = false
+
+    public init() {}
+
+    public mutating func beginHarvest() -> UInt64 {
+        generation &+= 1
+        isHarvesting = true
+        return generation
+    }
+
+    /// Starts a new harvest only when neither a harvest nor a silent DOM peek is active.
+    public mutating func tryBeginHarvest() -> UInt64? {
+        guard !isHarvesting && !isPeekActive else { return nil }
+        return beginHarvest()
+    }
+
+    public func isCurrent(_ token: UInt64) -> Bool {
+        isHarvesting && generation == token
+    }
+
+    public mutating func markPeekEntered(for token: UInt64) -> Bool {
+        guard isCurrent(token) else { return false }
+        isPeekActive = true
+        return true
+    }
+
+    public mutating func markPeekRestored() {
+        isPeekActive = false
+    }
+
+    public mutating func finishHarvest(for token: UInt64) {
+        if generation == token {
+            isHarvesting = false
+        }
+    }
+
+    /// Cancels an active harvest immediately on `touchesBegan`.
+    /// Returns `true` if a silent DOM peek is currently active and must be restored.
+    @discardableResult
+    public mutating func cancelForTouchBegan() -> Bool {
+        generation &+= 1
+        isHarvesting = false
+        return isPeekActive
+    }
+
+    @discardableResult
+    public mutating func cancelForInvalidation() -> Bool {
+        generation &+= 1
+        isHarvesting = false
+        return isPeekActive
+    }
+}
+
+@MainActor
+internal protocol EBookNativeSlideHost: AnyObject {
+    var webView: EnhancedWKWebView { get }
+    var isWebViewUnloaded: Bool { get }
+    var hasSnapshotOverlay: Bool { get }
+    func cancelNativeLookupForSlidePageTurn()
+    func makeSlideDisplayLink(target: Any, selector: Selector) -> CADisplayLink?
+}
+
+@MainActor
+internal protocol EBookSlideOverlayControlling: AnyObject {
+    var curtainImage: WebViewSnapshotPlatformImage? { get }
+    var isCurtainHidden: Bool { get }
+    func showCurtain(_ image: WebViewSnapshotPlatformImage)
+    func hideCurtain()
+    func restoreCurtainOverSlideLayers()
+    func beginSlide(
+        direction: Int,
+        reading: EBookSlideReadingDirection,
+        kind: EBookSlideKind,
+        currentImage: WebViewSnapshotPlatformImage?,
+        currentFallbackView: AnyObject?,
+        neighborImage: WebViewSnapshotPlatformImage?,
+        paperColor: EBookSlideRGBA,
+        paperLiftMax: Double,
+        isNearBlackPaper: Bool
+    )
+    func updatePose(
+        progress: Double,
+        direction: Int,
+        reading: EBookSlideReadingDirection,
+        kind: EBookSlideKind
+    )
+    func lockCommittedCover(direction: Int)
+    func hideSlideLayers()
+    func resetAndHide()
+}
+
+@MainActor
+private final class WeakSlideDisplayLinkProxy: NSObject {
+    weak var target: EBookNativeSlideCoordinator?
+    init(target: EBookNativeSlideCoordinator) {
+        self.target = target
+    }
+    @objc func tick(_ link: CADisplayLink) {
+        target?.handleDisplayLinkTick(link)
+    }
+}
+
+#if os(iOS)
+extension WebViewController: EBookNativeSlideHost {}
+
+internal extension UIColor {
+    static func manabiSlideColor(fromCSS raw: String?) -> UIColor? {
+        guard let rgba = EBookSlideGeometry.parseCSSColor(raw) else { return nil }
+        return manabiSlideColor(from: rgba)
+    }
+
+    static func manabiSlideColor(from rgba: EBookSlideRGBA) -> UIColor {
+        if rgba.isDisplayP3 {
+            return UIColor(displayP3Red: CGFloat(rgba.r), green: CGFloat(rgba.g), blue: CGFloat(rgba.b), alpha: 1)
+        }
+        return UIColor(red: CGFloat(rgba.r), green: CGFloat(rgba.g), blue: CGFloat(rgba.b), alpha: 1)
+    }
+
+    func manabiResolvedPaperLuma(traitCollection: UITraitCollection) -> Double {
+        let resolved = resolvedColor(with: traitCollection)
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        if resolved.getRed(&r, green: &g, blue: &b, alpha: &a) {
+            return 0.2126 * Double(r) + 0.7152 * Double(g) + 0.0722 * Double(b)
+        }
+        var white: CGFloat = 0
+        if resolved.getWhite(&white, alpha: &a) {
+            return Double(white)
+        }
+        return 1.0
+    }
+
+    func manabiIsNearBlackPaper(traitCollection: UITraitCollection) -> Bool {
+        EBookSlideGeometry.isNearBlackPaper(luma: manabiResolvedPaperLuma(traitCollection: traitCollection))
+    }
+}
+
+@MainActor
+internal final class SlideSheetLayerView: UIView {
+    let paperView = UIView()
+    let imageView = UIImageView()
+    let liftView = UIView()
+    let shadeView = UIView()
+    private var fallbackSnapshotView: UIView?
+    private var appliedCornerRadii: EBookSlideCornerRadii = .zero
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        isOpaque = true
+        clipsToBounds = false
+        paperView.isUserInteractionEnabled = false
+        paperView.isOpaque = true
+        imageView.isUserInteractionEnabled = false
+        imageView.isOpaque = true
+        imageView.contentMode = .scaleToFill
+        liftView.isUserInteractionEnabled = false
+        liftView.backgroundColor = .white
+        liftView.alpha = 0
+        shadeView.isUserInteractionEnabled = false
+        shadeView.backgroundColor = .black
+        shadeView.alpha = 0
+        addSubview(paperView)
+        addSubview(imageView)
+        addSubview(liftView)
+        addSubview(shadeView)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        paperView.frame = bounds
+        imageView.frame = bounds
+        fallbackSnapshotView?.frame = bounds
+        liftView.frame = bounds
+        shadeView.frame = bounds
+    }
+
+    func applyCornerRadii(_ radii: EBookSlideCornerRadii) {
+        guard appliedCornerRadii != radii else { return }
+        appliedCornerRadii = radii
+        if #available(iOS 26.0, *) {
+            if radii.isZero {
+                cornerConfiguration = .corners(radius: .fixed(0))
+                clipsToBounds = false
+                isOpaque = true
+            } else {
+                cornerConfiguration = .corners(
+                    topLeftRadius: .fixed(Double(radii.topLeft)),
+                    topRightRadius: .fixed(Double(radii.topRight)),
+                    bottomLeftRadius: .fixed(Double(radii.bottomLeft)),
+                    bottomRightRadius: .fixed(Double(radii.bottomRight))
+                )
+                clipsToBounds = true
+                isOpaque = false
+            }
+        }
+    }
+
+    func configure(
+        image: UIImage?,
+        fallbackView: UIView? = nil,
+        paperColor: UIColor,
+        liftAlpha: CGFloat = 0,
+        shadeAlpha: CGFloat = 0
+    ) {
+        fallbackSnapshotView?.removeFromSuperview()
+        fallbackSnapshotView = nil
+        paperView.backgroundColor = paperColor
+        if let image {
+            imageView.image = image
+            imageView.isHidden = false
+        } else {
+            imageView.image = nil
+            imageView.isHidden = true
+            if let fallbackView {
+                fallbackView.isUserInteractionEnabled = false
+                fallbackView.frame = bounds
+                insertSubview(fallbackView, belowSubview: liftView)
+                fallbackSnapshotView = fallbackView
+            }
+        }
+        liftView.alpha = liftAlpha
+        shadeView.alpha = shadeAlpha
+    }
+}
+
+@MainActor
+internal final class SlideEdgeShadowView: UIView {
+    private let gradientLayer = CAGradientLayer()
+    private var currentIsLeftSide: Bool?
+    private var currentIsNearBlackPaper: Bool = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        gradientLayer.startPoint = CGPoint(x: 0, y: 0.5)
+        gradientLayer.endPoint = CGPoint(x: 1, y: 0.5)
+        layer.addSublayer(gradientLayer)
+        setSide(isLeftSide: false, isNearBlackPaper: false)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        gradientLayer.frame = bounds
+        CATransaction.commit()
+    }
+
+    func setSide(isLeftSide: Bool, isNearBlackPaper: Bool? = nil) {
+        let nearBlack = isNearBlackPaper ?? currentIsNearBlackPaper
+        guard currentIsLeftSide != isLeftSide || currentIsNearBlackPaper != nearBlack else { return }
+        currentIsLeftSide = isLeftSide
+        currentIsNearBlackPaper = nearBlack
+        let strong: CGColor
+        let mid: CGColor
+        let clear = UIColor.clear.cgColor
+        let leftLocations: [NSNumber]
+        let rightLocations: [NSNumber]
+        if nearBlack {
+            // Crisp 1pt seam hairline on OLED pure-black paper (surface lift handles sheet separation without a glow halo).
+            strong = UIColor.white.withAlphaComponent(0.045).cgColor
+            mid = UIColor.clear.cgColor
+            leftLocations = [0.0, 0.94, 1.0]
+            rightLocations = [0.0, 0.06, 1.0]
+        } else {
+            strong = UIColor.black.withAlphaComponent(0.16).cgColor
+            mid = UIColor.black.withAlphaComponent(0.05).cgColor
+            leftLocations = [0.0, 0.55, 1.0]
+            rightLocations = [0.0, 0.45, 1.0]
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if isLeftSide {
+            gradientLayer.colors = [clear, mid, strong]
+            gradientLayer.locations = leftLocations
+        } else {
+            gradientLayer.colors = [strong, mid, clear]
+            gradientLayer.locations = rightLocations
+        }
+        CATransaction.commit()
+    }
+}
+
+@MainActor
+internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayControlling {
+    let curtainImageView = UIImageView()
+    let underSheetView = SlideSheetLayerView()
+    let overSheetView = SlideSheetLayerView()
+    let edgeShadowView = SlideEdgeShadowView()
+    let spinnerView = UIActivityIndicatorView(style: .medium)
+
+    private var spinnerHostSheet: SlideSheetLayerView?
+    private var slideLayersActive = false
+    private var currentPaperLiftMax: Double = 0
+    private var explicitContainerCornerRadii: EBookSlideCornerRadii?
+    private var resolvedSheetCornerRadii: EBookSlideCornerRadii = .zero
+    private var currentEdgeShadowIsLeftSide: Bool = false
+
+    var curtainImage: UIImage? { curtainImageView.image }
+    var isCurtainHidden: Bool { curtainImageView.isHidden }
+
+    func setExplicitContainerCornerRadii(_ radii: EBookSlideCornerRadii?) {
+        guard explicitContainerCornerRadii != radii else { return }
+        explicitContainerCornerRadii = radii
+        refreshSheetCornerRadii()
+    }
+
+    private func computeEffectiveCornerRadii() -> EBookSlideCornerRadii {
+        if let explicit = explicitContainerCornerRadii {
+            return explicit
+        }
+        if #available(iOS 26.0, *) {
+            return EBookSlideCornerRadii(
+                topLeft: effectiveRadius(corner: .topLeft),
+                topRight: effectiveRadius(corner: .topRight),
+                bottomLeft: effectiveRadius(corner: .bottomLeft),
+                bottomRight: effectiveRadius(corner: .bottomRight)
+            )
+        }
+        return .zero
+    }
+
+    private func refreshSheetCornerRadii() {
+        let radii = computeEffectiveCornerRadii()
+        let changed = resolvedSheetCornerRadii != radii
+        resolvedSheetCornerRadii = radii
+        underSheetView.applyCornerRadii(radii)
+        overSheetView.applyCornerRadii(radii)
+        if changed {
+            layoutEdgeShadowBounds()
+        }
+    }
+
+    private func layoutEdgeShadowBounds() {
+        let insets = resolvedSheetCornerRadii.verticalEdgeInsets(isLeftSide: currentEdgeShadowIsLeftSide)
+        let maxInset = bounds.height * 0.5
+        let topInset = min(maxInset, insets.top)
+        let bottomInset = min(maxInset, insets.bottom)
+        let shadowHeight = max(0, bounds.height - topInset - bottomInset)
+        edgeShadowView.bounds = CGRect(
+            x: 0,
+            y: 0,
+            width: EBookSlideGeometry.edgeShadowWidth,
+            height: shadowHeight
+        )
+        edgeShadowView.center = CGPoint(
+            x: EBookSlideGeometry.edgeShadowWidth * 0.5,
+            y: topInset + shadowHeight * 0.5
+        )
+    }
+
+    func restoreCurtainOverSlideLayers() {
+        guard curtainImageView.image != nil else { return }
+        curtainImageView.isHidden = false
+        bringSubviewToFront(curtainImageView)
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        clipsToBounds = true
+        backgroundColor = .clear
+        isHidden = true
+        if #available(iOS 26.0, *) {
+            cornerConfiguration = .corners(radius: .containerConcentric())
+        }
+
+        underSheetView.isHidden = true
+        overSheetView.isHidden = true
+        edgeShadowView.alpha = 0
+        edgeShadowView.isHidden = true
+
+        curtainImageView.isUserInteractionEnabled = false
+        curtainImageView.contentMode = .scaleToFill
+        curtainImageView.isHidden = true
+
+        spinnerView.hidesWhenStopped = true
+        spinnerView.color = UIColor(red: 0x8E / 255.0, green: 0x8E / 255.0, blue: 0x93 / 255.0, alpha: 1)
+        spinnerView.isUserInteractionEnabled = false
+
+        addSubview(underSheetView)
+        addSubview(overSheetView)
+        addSubview(edgeShadowView)
+        addSubview(curtainImageView)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        curtainImageView.frame = bounds
+        underSheetView.bounds = CGRect(origin: .zero, size: bounds.size)
+        underSheetView.center = CGPoint(x: bounds.midX, y: bounds.midY)
+        overSheetView.bounds = CGRect(origin: .zero, size: bounds.size)
+        overSheetView.center = CGPoint(x: bounds.midX, y: bounds.midY)
+        refreshSheetCornerRadii()
+        layoutEdgeShadowBounds()
+        if let spinnerHostSheet {
+            spinnerView.center = CGPoint(x: spinnerHostSheet.bounds.midX, y: spinnerHostSheet.bounds.midY)
+        }
+    }
+
+    func showCurtain(_ image: UIImage) {
+        curtainImageView.frame = bounds
+        curtainImageView.image = image
+        curtainImageView.isHidden = false
+        isHidden = false
+        bringSubviewToFront(curtainImageView)
+    }
+
+    func hideCurtain() {
+        curtainImageView.isHidden = true
+        curtainImageView.image = nil
+        if !slideLayersActive {
+            isHidden = true
+        }
+    }
+
+    func beginSlide(
+        direction: Int,
+        reading: EBookSlideReadingDirection,
+        kind: EBookSlideKind,
+        currentImage: UIImage?,
+        currentFallbackView: AnyObject? = nil,
+        neighborImage: UIImage?,
+        paperColor rgba: EBookSlideRGBA,
+        paperLiftMax: Double,
+        isNearBlackPaper: Bool
+    ) {
+        let paperColor = UIColor.manabiSlideColor(from: rgba)
+        let fallbackUIView = currentFallbackView as? UIView
+        currentPaperLiftMax = paperLiftMax
+        slideLayersActive = true
+        isHidden = false
+        curtainImageView.isHidden = true
+        spinnerView.stopAnimating()
+        spinnerView.removeFromSuperview()
+        spinnerHostSheet = nil
+
+        // Ensure z-order: underSheetView < overSheetView < edgeShadowView
+        bringSubviewToFront(underSheetView)
+        bringSubviewToFront(overSheetView)
+        bringSubviewToFront(edgeShadowView)
+        bringSubviewToFront(curtainImageView)
+
+        underSheetView.isHidden = false
+        overSheetView.isHidden = false
+        edgeShadowView.isHidden = (kind == .rubberBand)
+        edgeShadowView.alpha = 0
+        currentEdgeShadowIsLeftSide = (reading == .rtl)
+        edgeShadowView.setSide(
+            isLeftSide: currentEdgeShadowIsLeftSide,
+            isNearBlackPaper: isNearBlackPaper
+        )
+        refreshSheetCornerRadii()
+        layoutEdgeShadowBounds()
+
+        let effectiveNeighborImage: UIImage? = (kind == .sameSection) ? neighborImage : nil
+        if kind == .rubberBand {
+            underSheetView.configure(image: nil, paperColor: paperColor, liftAlpha: 0, shadeAlpha: 0)
+            overSheetView.configure(image: currentImage, fallbackView: fallbackUIView, paperColor: paperColor, liftAlpha: 0, shadeAlpha: 0)
+        } else if direction > 0 {
+            overSheetView.configure(image: currentImage, fallbackView: fallbackUIView, paperColor: paperColor, liftAlpha: 0, shadeAlpha: 0)
+            underSheetView.configure(image: effectiveNeighborImage, paperColor: paperColor, liftAlpha: 0, shadeAlpha: CGFloat(EBookSlideGeometry.underShadeMax))
+            if kind == .crossChapter {
+                attachSpinner(to: underSheetView)
+            }
+        } else {
+            underSheetView.configure(image: currentImage, fallbackView: fallbackUIView, paperColor: paperColor, liftAlpha: 0, shadeAlpha: 0)
+            overSheetView.configure(image: effectiveNeighborImage, paperColor: paperColor, liftAlpha: 0, shadeAlpha: 0)
+            if kind == .crossChapter {
+                attachSpinner(to: overSheetView)
+            }
+        }
+        setNeedsLayout()
+        layoutIfNeeded()
+    }
+
+    private func attachSpinner(to sheet: SlideSheetLayerView) {
+        spinnerHostSheet = sheet
+        sheet.insertSubview(spinnerView, belowSubview: sheet.liftView)
+        spinnerView.center = CGPoint(x: sheet.bounds.midX, y: sheet.bounds.midY)
+        spinnerView.startAnimating()
+    }
+
+    func updatePose(
+        progress: Double,
+        direction: Int,
+        reading: EBookSlideReadingDirection,
+        kind: EBookSlideKind
+    ) {
+        let width = bounds.width
+        guard width > 0 else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if kind == .rubberBand {
+            let offsetX = EBookSlideGeometry.edgeRubberBandOffset(
+                value: progress,
+                turn: direction,
+                reading: reading,
+                width: width
+            )
+            overSheetView.transform = CGAffineTransform(translationX: offsetX, y: 0)
+            underSheetView.transform = .identity
+            overSheetView.liftView.alpha = 0
+            underSheetView.liftView.alpha = 0
+            overSheetView.shadeView.alpha = 0
+            underSheetView.shadeView.alpha = 0
+            edgeShadowView.alpha = 0
+        } else {
+            let pose = EBookSlideGeometry.slideGeometry(
+                value: progress,
+                turn: direction,
+                reading: reading,
+                width: width,
+                paperLiftMax: currentPaperLiftMax
+            )
+            if direction > 0 {
+                overSheetView.transform = CGAffineTransform(translationX: pose.currentX, y: 0)
+                underSheetView.transform = CGAffineTransform(translationX: pose.neighborX, y: 0)
+                overSheetView.liftView.alpha = CGFloat(pose.currentLift)
+                underSheetView.liftView.alpha = CGFloat(pose.neighborLift)
+                overSheetView.shadeView.alpha = CGFloat(pose.currentShade)
+                underSheetView.shadeView.alpha = CGFloat(pose.neighborShade)
+                let shouldHideUnder = pose.progress <= 0
+                if underSheetView.isHidden != shouldHideUnder {
+                    underSheetView.isHidden = shouldHideUnder
+                }
+            } else {
+                underSheetView.transform = CGAffineTransform(translationX: pose.currentX, y: 0)
+                overSheetView.transform = CGAffineTransform(translationX: pose.neighborX, y: 0)
+                underSheetView.liftView.alpha = CGFloat(pose.currentLift)
+                overSheetView.liftView.alpha = CGFloat(pose.neighborLift)
+                underSheetView.shadeView.alpha = CGFloat(pose.currentShade)
+                overSheetView.shadeView.alpha = CGFloat(pose.neighborShade)
+                let shouldHideOver = pose.progress <= 0
+                if overSheetView.isHidden != shouldHideOver {
+                    overSheetView.isHidden = shouldHideOver
+                }
+            }
+            let shadow = EBookSlideGeometry.edgeShadowMetrics(
+                pose: pose,
+                turn: direction,
+                reading: reading,
+                width: width
+            )
+            if shadow.visible {
+                if edgeShadowView.isHidden {
+                    edgeShadowView.isHidden = false
+                }
+                if currentEdgeShadowIsLeftSide != shadow.isLeftSide {
+                    currentEdgeShadowIsLeftSide = shadow.isLeftSide
+                    layoutEdgeShadowBounds()
+                }
+                edgeShadowView.setSide(isLeftSide: shadow.isLeftSide)
+                edgeShadowView.transform = CGAffineTransform(translationX: shadow.x, y: 0)
+                edgeShadowView.alpha = CGFloat(shadow.opacity)
+            } else if edgeShadowView.alpha != 0 {
+                edgeShadowView.alpha = 0
+            }
+        }
+        CATransaction.commit()
+    }
+
+    func lockCommittedCover(direction: Int) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        edgeShadowView.alpha = 0
+        edgeShadowView.isHidden = true
+        if direction > 0 {
+            overSheetView.isHidden = true
+            overSheetView.transform = .identity
+            overSheetView.liftView.alpha = 0
+            underSheetView.isHidden = false
+            underSheetView.transform = .identity
+            underSheetView.liftView.alpha = 0
+            underSheetView.shadeView.alpha = 0
+        } else {
+            underSheetView.isHidden = true
+            underSheetView.transform = .identity
+            underSheetView.liftView.alpha = 0
+            overSheetView.isHidden = false
+            overSheetView.transform = .identity
+            overSheetView.liftView.alpha = 0
+            overSheetView.shadeView.alpha = 0
+        }
+        CATransaction.commit()
+    }
+
+    func hideSlideLayers() {
+        slideLayersActive = false
+        currentPaperLiftMax = 0
+        spinnerView.stopAnimating()
+        spinnerView.removeFromSuperview()
+        spinnerHostSheet = nil
+        underSheetView.isHidden = true
+        underSheetView.transform = .identity
+        underSheetView.configure(image: nil, paperColor: .clear, liftAlpha: 0, shadeAlpha: 0)
+        overSheetView.isHidden = true
+        overSheetView.transform = .identity
+        overSheetView.configure(image: nil, paperColor: .clear, liftAlpha: 0, shadeAlpha: 0)
+        edgeShadowView.alpha = 0
+        edgeShadowView.isHidden = true
+        if curtainImageView.isHidden {
+            isHidden = true
+        }
+    }
+
+    func resetAndHide() {
+        curtainImageView.isHidden = true
+        curtainImageView.image = nil
+        hideSlideLayers()
+        isHidden = true
+    }
+}
+
+@MainActor
+final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGestureRecognizerDelegate {
+    struct RawSample {
+        let x: CGFloat
+        let timeMs: Double
+    }
+
+    struct EndedTouchSnapshot {
+        let startX: CGFloat
+        let endX: CGFloat
+        let maxAbsDeltaX: CGFloat
+        let endTimeMs: Double
+        let samples: [RawSample]
+        let cancelled: Bool
+        var consumedForBegin: Bool = false
+    }
+
+    private var trackedTouchID: ObjectIdentifier?
+    private var suppressUntilAllTouchesEnd = false
+    private(set) var startX: CGFloat = 0
+    private(set) var latestX: CGFloat = 0
+    private(set) var maxAbsDeltaX: CGFloat = 0
+    private(set) var startTimeMs: Double = 0
+    private(set) var samples: [RawSample] = []
+    private(set) var lastEndedTouch: EndedTouchSnapshot?
+
+    var hasActiveTouch: Bool { trackedTouchID != nil }
+
+    var onTouchesBegan: (@MainActor () -> Void)?
+    var onTouchMoved: (@MainActor (_ x: CGFloat, _ timeMs: Double) -> Void)?
+    var onTouchEnded: (@MainActor (_ x: CGFloat, _ timeMs: Double, _ cancelled: Bool) -> Void)?
+    var onMultiTouch: (@MainActor () -> Void)?
+
+    override init(target: Any?, action: Selector?) {
+        super.init(target: target, action: action)
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+        delegate = self
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        true
+    }
+
+    override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool {
+        false
+    }
+
+    override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool {
+        false
+    }
+
+    private func recordSample(x: CGFloat, timeMs: Double) {
+        samples.append(RawSample(x: x, timeMs: timeMs))
+        let cutoff = timeMs - EBookSlideGeometry.flickSampleWindowMs
+        while samples.count > 2, samples[0].timeMs < cutoff {
+            samples.removeFirst()
+        }
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesBegan(touches, with: event)
+        let activeCount = event.allTouches?.filter {
+            $0.phase == .began || $0.phase == .moved || $0.phase == .stationary
+        }.count ?? touches.count
+        if activeCount > 1 {
+            trackedTouchID = nil
+            suppressUntilAllTouchesEnd = true
+            maxAbsDeltaX = 0
+            samples.removeAll()
+            onMultiTouch?()
+            return
+        }
+        if activeCount == 1 && touches.count == 1 {
+            suppressUntilAllTouchesEnd = false
+        }
+        guard !suppressUntilAllTouchesEnd, trackedTouchID == nil, let touch = touches.first, let view else { return }
+        let x = touch.location(in: view).x
+        let timeMs = event.timestamp * 1000.0
+        trackedTouchID = ObjectIdentifier(touch)
+        startX = x
+        latestX = x
+        maxAbsDeltaX = 0
+        startTimeMs = timeMs
+        lastEndedTouch = nil
+        samples = [RawSample(x: x, timeMs: timeMs)]
+        onTouchesBegan?()
+    }
+
+    private func adoptSingleRemainingTouchIfNeeded(from event: UIEvent) {
+        let remaining = event.allTouches?.filter {
+            $0.phase == .began || $0.phase == .moved || $0.phase == .stationary
+        } ?? []
+        if remaining.isEmpty {
+            suppressUntilAllTouchesEnd = false
+            return
+        }
+        guard !suppressUntilAllTouchesEnd, trackedTouchID == nil, let view else { return }
+        guard remaining.count == 1, let touch = remaining.first else { return }
+        let x = touch.location(in: view).x
+        let timeMs = event.timestamp * 1000.0
+        trackedTouchID = ObjectIdentifier(touch)
+        startX = x
+        latestX = x
+        maxAbsDeltaX = 0
+        startTimeMs = timeMs
+        lastEndedTouch = nil
+        samples = [RawSample(x: x, timeMs: timeMs)]
+        onTouchesBegan?()
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesMoved(touches, with: event)
+        if trackedTouchID == nil {
+            adoptSingleRemainingTouchIfNeeded(from: event)
+        }
+        guard let trackedTouchID, let view,
+              let touch = touches.first(where: { ObjectIdentifier($0) == trackedTouchID }) else { return }
+        let x = touch.location(in: view).x
+        let timeMs = event.timestamp * 1000.0
+        latestX = x
+        maxAbsDeltaX = max(maxAbsDeltaX, abs(x - startX))
+        recordSample(x: x, timeMs: timeMs)
+        onTouchMoved?(x, timeMs)
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesEnded(touches, with: event)
+        finishTouch(touches, event: event, cancelled: false)
+        adoptSingleRemainingTouchIfNeeded(from: event)
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesCancelled(touches, with: event)
+        finishTouch(touches, event: event, cancelled: true)
+        adoptSingleRemainingTouchIfNeeded(from: event)
+    }
+
+    override func reset() {
+        super.reset()
+        let hadActiveTouch = trackedTouchID != nil
+        let lastX = latestX
+        trackedTouchID = nil
+        suppressUntilAllTouchesEnd = false
+        maxAbsDeltaX = 0
+        samples.removeAll()
+        if hadActiveTouch {
+            onTouchEnded?(lastX, CACurrentMediaTime() * 1000.0, true)
+        }
+    }
+
+    private func finishTouch(_ touches: Set<UITouch>, event: UIEvent, cancelled: Bool) {
+        guard let trackedTouchID,
+              let touch = touches.first(where: { ObjectIdentifier($0) == trackedTouchID }) else { return }
+        let timeMs = event.timestamp * 1000.0
+        guard let view else {
+            self.trackedTouchID = nil
+            self.maxAbsDeltaX = 0
+            onTouchEnded?(latestX, timeMs, true)
+            return
+        }
+        let x = touch.location(in: view).x
+        latestX = x
+        maxAbsDeltaX = max(maxAbsDeltaX, abs(x - startX))
+        if let last = samples.last, abs(x - last.x) > 1.5 {
+            recordSample(x: x, timeMs: timeMs)
+        }
+        lastEndedTouch = EndedTouchSnapshot(
+            startX: startX,
+            endX: x,
+            maxAbsDeltaX: maxAbsDeltaX,
+            endTimeMs: timeMs,
+            samples: samples,
+            cancelled: cancelled
+        )
+        self.trackedTouchID = nil
+        self.maxAbsDeltaX = 0
+        onTouchEnded?(x, timeMs, cancelled)
+    }
+
+    func recentEndedTouch(
+        withinMs maxAgeMs: Double = 250,
+        minimumHorizontalTravel: CGFloat = 4.0,
+        includeConsumed: Bool = false
+    ) -> EndedTouchSnapshot? {
+        guard let snapshot = lastEndedTouch,
+              (includeConsumed || !snapshot.consumedForBegin),
+              snapshot.maxAbsDeltaX >= minimumHorizontalTravel else { return nil }
+        let nowMs = CACurrentMediaTime() * 1000.0
+        guard abs(nowMs - snapshot.endTimeMs) <= maxAgeMs else { return nil }
+        return snapshot
+    }
+
+    func consumeEndedTouch() {
+        lastEndedTouch?.consumedForBegin = true
+    }
+}
+#elseif os(macOS)
+internal extension NSColor {
+    static func manabiSlideColor(fromCSS raw: String?) -> NSColor? {
+        guard let rgba = EBookSlideGeometry.parseCSSColor(raw) else { return nil }
+        return manabiSlideColor(from: rgba)
+    }
+
+    static func manabiSlideColor(from rgba: EBookSlideRGBA) -> NSColor {
+        if rgba.isDisplayP3 {
+            return NSColor(displayP3Red: CGFloat(rgba.r), green: CGFloat(rgba.g), blue: CGFloat(rgba.b), alpha: 1)
+        }
+        return NSColor(srgbRed: CGFloat(rgba.r), green: CGFloat(rgba.g), blue: CGFloat(rgba.b), alpha: 1)
+    }
+
+    func manabiResolvedPaperLuma(appearance: NSAppearance?) -> Double {
+        var resolved = self
+        if let appearance {
+            appearance.performAsCurrentDrawingAppearance {
+                resolved = self.usingColorSpace(.sRGB) ?? self
+            }
+        } else {
+            resolved = self.usingColorSpace(.sRGB) ?? self
+        }
+        if let srgb = resolved.usingColorSpace(.sRGB) {
+            return 0.2126 * Double(srgb.redComponent) + 0.7152 * Double(srgb.greenComponent) + 0.0722 * Double(srgb.blueComponent)
+        }
+        return 1.0
+    }
+}
+
+private func makeSlideLayerDisabledActions() -> [String: CAAction] {
+    [
+        "position": NSNull(),
+        "bounds": NSNull(),
+        "transform": NSNull(),
+        "opacity": NSNull(),
+        "hidden": NSNull(),
+        "contents": NSNull(),
+        "contentsScale": NSNull(),
+        "backgroundColor": NSNull(),
+        "colors": NSNull(),
+        "locations": NSNull(),
+    ]
+}
+
+internal final class SlideSheetCALayer: CALayer {
+    let paperLayer = CALayer()
+    let imageLayer = CALayer()
+    let liftLayer = CALayer()
+    let shadeLayer = CALayer()
+
+    override init() {
+        super.init()
+        let disabled = makeSlideLayerDisabledActions()
+        actions = disabled
+        masksToBounds = false
+
+        paperLayer.actions = disabled
+        imageLayer.actions = disabled
+        imageLayer.contentsGravity = .resize
+        liftLayer.actions = disabled
+        liftLayer.backgroundColor = NSColor.white.cgColor
+        liftLayer.opacity = 0
+        shadeLayer.actions = disabled
+        shadeLayer.backgroundColor = NSColor.black.cgColor
+        shadeLayer.opacity = 0
+
+        addSublayer(paperLayer)
+        addSublayer(imageLayer)
+        addSublayer(liftLayer)
+        addSublayer(shadeLayer)
+    }
+
+    override init(layer: Any) {
+        super.init(layer: layer)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func layoutSublayers(to size: CGSize) {
+        let rect = CGRect(origin: .zero, size: size)
+        bounds = rect
+        position = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
+        paperLayer.frame = rect
+        imageLayer.frame = rect
+        liftLayer.frame = rect
+        shadeLayer.frame = rect
+    }
+
+    func configure(
+        image: NSImage?,
+        paperColor: NSColor,
+        liftAlpha: Float = 0,
+        shadeAlpha: Float = 0,
+        backingScale: CGFloat
+    ) {
+        paperLayer.backgroundColor = paperColor.cgColor
+        if let image {
+            let scale = image.recommendedLayerContentsScale(backingScale)
+            imageLayer.contentsScale = scale
+            imageLayer.contents = image.layerContents(forContentsScale: scale)
+            imageLayer.isHidden = false
+        } else {
+            imageLayer.contents = nil
+            imageLayer.isHidden = true
+        }
+        liftLayer.opacity = liftAlpha
+        shadeLayer.opacity = shadeAlpha
+    }
+}
+
+internal final class SlideEdgeShadowCALayer: CAGradientLayer {
+    private var currentIsLeftSide: Bool?
+    private var currentIsNearBlackPaper: Bool = false
+
+    override init() {
+        super.init()
+        actions = makeSlideLayerDisabledActions()
+        startPoint = CGPoint(x: 0, y: 0.5)
+        endPoint = CGPoint(x: 1, y: 0.5)
+        setSide(isLeftSide: false, isNearBlackPaper: false)
+    }
+
+    override init(layer: Any) {
+        super.init(layer: layer)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func setSide(isLeftSide: Bool, isNearBlackPaper: Bool? = nil) {
+        let nearBlack = isNearBlackPaper ?? currentIsNearBlackPaper
+        guard currentIsLeftSide != isLeftSide || currentIsNearBlackPaper != nearBlack else { return }
+        currentIsLeftSide = isLeftSide
+        currentIsNearBlackPaper = nearBlack
+        let strong: CGColor
+        let mid: CGColor
+        let clear = NSColor.clear.cgColor
+        let leftLocations: [NSNumber]
+        let rightLocations: [NSNumber]
+        if nearBlack {
+            strong = NSColor.white.withAlphaComponent(0.045).cgColor
+            mid = NSColor.clear.cgColor
+            leftLocations = [0.0, 0.94, 1.0]
+            rightLocations = [0.0, 0.06, 1.0]
+        } else {
+            strong = NSColor.black.withAlphaComponent(0.16).cgColor
+            mid = NSColor.black.withAlphaComponent(0.05).cgColor
+            leftLocations = [0.0, 0.55, 1.0]
+            rightLocations = [0.0, 0.45, 1.0]
+        }
+        if isLeftSide {
+            colors = [clear, mid, strong]
+            locations = leftLocations
+        } else {
+            colors = [strong, mid, clear]
+            locations = rightLocations
+        }
+    }
+}
+
+@MainActor
+internal final class SlideTransitionOverlayNSView: NSView, EBookSlideOverlayControlling {
+    let underSheetLayer = SlideSheetCALayer()
+    let overSheetLayer = SlideSheetCALayer()
+    let edgeShadowLayer = SlideEdgeShadowCALayer()
+    let curtainLayer = CALayer()
+    let spinnerView = NSProgressIndicator()
+
+    private var currentCurtainImage: NSImage?
+    private var spinnerFollowsOverSheet: Bool?
+    private var slideLayersActive = false
+    private var currentPaperLiftMax: Double = 0
+    private var underTranslateX: CGFloat = 0
+    private var overTranslateX: CGFloat = 0
+    private var shadowTranslateX: CGFloat = 0
+
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    var curtainImage: NSImage? { currentCurtainImage }
+    var isCurtainHidden: Bool { curtainLayer.isHidden }
+
+    private var effectiveBackingScale: CGFloat {
+        window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        let rootLayer = layer ?? CALayer()
+        if layer == nil {
+            layer = rootLayer
+        }
+        let disabled = makeSlideLayerDisabledActions()
+        rootLayer.masksToBounds = true
+        rootLayer.actions = disabled
+        isHidden = true
+
+        underSheetLayer.isHidden = true
+        underSheetLayer.zPosition = 10
+        overSheetLayer.isHidden = true
+        overSheetLayer.zPosition = 30
+        edgeShadowLayer.opacity = 0
+        edgeShadowLayer.isHidden = true
+        edgeShadowLayer.zPosition = 40
+
+        curtainLayer.actions = disabled
+        curtainLayer.contentsGravity = .resize
+        curtainLayer.isHidden = true
+        curtainLayer.zPosition = 50
+
+        spinnerView.wantsLayer = true
+        spinnerView.style = .spinning
+        spinnerView.controlSize = .small
+        spinnerView.isDisplayedWhenStopped = false
+        spinnerView.isHidden = true
+        spinnerView.layer?.zPosition = 15
+
+        // Fixed z-order: underSheetLayer < overSheetLayer < edgeShadowLayer < curtainLayer
+        rootLayer.addSublayer(underSheetLayer)
+        rootLayer.addSublayer(overSheetLayer)
+        rootLayer.addSublayer(edgeShadowLayer)
+        rootLayer.addSublayer(curtainLayer)
+        addSubview(spinnerView)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        let scale = effectiveBackingScale
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer?.contentsScale = scale
+        edgeShadowLayer.contentsScale = scale
+        if let image = currentCurtainImage {
+            let cs = image.recommendedLayerContentsScale(scale)
+            curtainLayer.contentsScale = cs
+            curtainLayer.contents = image.layerContents(forContentsScale: cs)
+        }
+        CATransaction.commit()
+    }
+
+    override func layout() {
+        super.layout()
+        layoutSlideLayers()
+    }
+
+    private func layoutSlideLayers() {
+        let size = bounds.size
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        curtainLayer.frame = CGRect(origin: .zero, size: size)
+        underSheetLayer.transform = CATransform3DIdentity
+        underSheetLayer.layoutSublayers(to: size)
+        overSheetLayer.transform = CATransform3DIdentity
+        overSheetLayer.layoutSublayers(to: size)
+        edgeShadowLayer.transform = CATransform3DIdentity
+        edgeShadowLayer.bounds = CGRect(x: 0, y: 0, width: EBookSlideGeometry.edgeShadowWidth, height: size.height)
+        edgeShadowLayer.position = CGPoint(x: EBookSlideGeometry.edgeShadowWidth * 0.5, y: size.height * 0.5)
+        if slideLayersActive {
+            underSheetLayer.transform = CATransform3DMakeTranslation(underTranslateX, 0, 0)
+            overSheetLayer.transform = CATransform3DMakeTranslation(overTranslateX, 0, 0)
+            edgeShadowLayer.transform = CATransform3DMakeTranslation(shadowTranslateX, 0, 0)
+        }
+        positionSpinnerIfActive()
+        CATransaction.commit()
+    }
+
+    private func positionSpinnerIfActive() {
+        guard let followsOver = spinnerFollowsOverSheet else { return }
+        let sheetX = followsOver ? overTranslateX : underTranslateX
+        let spinnerSize = CGSize(width: 20, height: 20)
+        spinnerView.frame = CGRect(
+            x: sheetX + (bounds.width - spinnerSize.width) * 0.5,
+            y: (bounds.height - spinnerSize.height) * 0.5,
+            width: spinnerSize.width,
+            height: spinnerSize.height
+        )
+    }
+
+    func showCurtain(_ image: NSImage) {
+        currentCurtainImage = image
+        let scale = effectiveBackingScale
+        let cs = image.recommendedLayerContentsScale(scale)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        curtainLayer.frame = bounds
+        curtainLayer.contentsScale = cs
+        curtainLayer.contents = image.layerContents(forContentsScale: cs)
+        curtainLayer.isHidden = false
+        CATransaction.commit()
+        isHidden = false
+    }
+
+    func hideCurtain() {
+        currentCurtainImage = nil
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        curtainLayer.isHidden = true
+        curtainLayer.contents = nil
+        CATransaction.commit()
+        if !slideLayersActive {
+            isHidden = true
+        }
+    }
+
+    func restoreCurtainOverSlideLayers() {
+        guard currentCurtainImage != nil else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        curtainLayer.isHidden = false
+        CATransaction.commit()
+        isHidden = false
+    }
+
+    func beginSlide(
+        direction: Int,
+        reading: EBookSlideReadingDirection,
+        kind: EBookSlideKind,
+        currentImage: NSImage?,
+        currentFallbackView _: AnyObject? = nil,
+        neighborImage: NSImage?,
+        paperColor rgba: EBookSlideRGBA,
+        paperLiftMax: Double,
+        isNearBlackPaper: Bool
+    ) {
+        let paperColor = NSColor.manabiSlideColor(from: rgba)
+        let scale = effectiveBackingScale
+        currentPaperLiftMax = paperLiftMax
+        slideLayersActive = true
+        underTranslateX = 0
+        overTranslateX = 0
+        shadowTranslateX = 0
+        spinnerFollowsOverSheet = nil
+        spinnerView.stopAnimation(nil)
+        spinnerView.isHidden = true
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        curtainLayer.isHidden = true
+        underSheetLayer.isHidden = false
+        overSheetLayer.isHidden = false
+        edgeShadowLayer.isHidden = (kind == .rubberBand)
+        edgeShadowLayer.opacity = 0
+        edgeShadowLayer.contentsScale = scale
+        edgeShadowLayer.setSide(
+            isLeftSide: reading == .rtl,
+            isNearBlackPaper: isNearBlackPaper
+        )
+
+        let effectiveNeighborImage: NSImage? = (kind == .sameSection) ? neighborImage : nil
+        if kind == .rubberBand {
+            underSheetLayer.configure(image: nil, paperColor: paperColor, liftAlpha: 0, shadeAlpha: 0, backingScale: scale)
+            overSheetLayer.configure(image: currentImage, paperColor: paperColor, liftAlpha: 0, shadeAlpha: 0, backingScale: scale)
+        } else if direction > 0 {
+            overSheetLayer.configure(image: currentImage, paperColor: paperColor, liftAlpha: 0, shadeAlpha: 0, backingScale: scale)
+            underSheetLayer.configure(image: effectiveNeighborImage, paperColor: paperColor, liftAlpha: 0, shadeAlpha: Float(EBookSlideGeometry.underShadeMax), backingScale: scale)
+            if kind == .crossChapter {
+                spinnerFollowsOverSheet = false
+            }
+        } else {
+            underSheetLayer.configure(image: currentImage, paperColor: paperColor, liftAlpha: 0, shadeAlpha: 0, backingScale: scale)
+            overSheetLayer.configure(image: effectiveNeighborImage, paperColor: paperColor, liftAlpha: 0, shadeAlpha: 0, backingScale: scale)
+            if kind == .crossChapter {
+                spinnerFollowsOverSheet = true
+            }
+        }
+        CATransaction.commit()
+
+        isHidden = false
+        layoutSlideLayers()
+        if let followsOver = spinnerFollowsOverSheet {
+            spinnerView.appearance = NSAppearance(named: (isNearBlackPaper || rgba.luma < 0.35) ? .darkAqua : .aqua)
+            spinnerView.layer?.zPosition = followsOver ? 35 : 15
+            spinnerView.isHidden = false
+            spinnerView.startAnimation(nil)
+        }
+    }
+
+    func updatePose(
+        progress: Double,
+        direction: Int,
+        reading: EBookSlideReadingDirection,
+        kind: EBookSlideKind
+    ) {
+        let width = bounds.width
+        guard width > 0 else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if kind == .rubberBand {
+            let offsetX = EBookSlideGeometry.edgeRubberBandOffset(
+                value: progress,
+                turn: direction,
+                reading: reading,
+                width: width
+            )
+            overTranslateX = offsetX
+            underTranslateX = 0
+            overSheetLayer.transform = CATransform3DMakeTranslation(offsetX, 0, 0)
+            underSheetLayer.transform = CATransform3DIdentity
+            overSheetLayer.liftLayer.opacity = 0
+            underSheetLayer.liftLayer.opacity = 0
+            overSheetLayer.shadeLayer.opacity = 0
+            underSheetLayer.shadeLayer.opacity = 0
+            edgeShadowLayer.opacity = 0
+        } else {
+            let pose = EBookSlideGeometry.slideGeometry(
+                value: progress,
+                turn: direction,
+                reading: reading,
+                width: width,
+                paperLiftMax: currentPaperLiftMax
+            )
+            if direction > 0 {
+                overTranslateX = pose.currentX
+                underTranslateX = pose.neighborX
+                overSheetLayer.transform = CATransform3DMakeTranslation(pose.currentX, 0, 0)
+                underSheetLayer.transform = CATransform3DMakeTranslation(pose.neighborX, 0, 0)
+                overSheetLayer.liftLayer.opacity = Float(pose.currentLift)
+                underSheetLayer.liftLayer.opacity = Float(pose.neighborLift)
+                overSheetLayer.shadeLayer.opacity = Float(pose.currentShade)
+                underSheetLayer.shadeLayer.opacity = Float(pose.neighborShade)
+                let shouldHideUnder = pose.progress <= 0
+                if underSheetLayer.isHidden != shouldHideUnder {
+                    underSheetLayer.isHidden = shouldHideUnder
+                }
+            } else {
+                underTranslateX = pose.currentX
+                overTranslateX = pose.neighborX
+                underSheetLayer.transform = CATransform3DMakeTranslation(pose.currentX, 0, 0)
+                overSheetLayer.transform = CATransform3DMakeTranslation(pose.neighborX, 0, 0)
+                underSheetLayer.liftLayer.opacity = Float(pose.currentLift)
+                overSheetLayer.liftLayer.opacity = Float(pose.neighborLift)
+                underSheetLayer.shadeLayer.opacity = Float(pose.currentShade)
+                overSheetLayer.shadeLayer.opacity = Float(pose.neighborShade)
+                let shouldHideOver = pose.progress <= 0
+                if overSheetLayer.isHidden != shouldHideOver {
+                    overSheetLayer.isHidden = shouldHideOver
+                }
+            }
+            let shadow = EBookSlideGeometry.edgeShadowMetrics(
+                pose: pose,
+                turn: direction,
+                reading: reading,
+                width: width
+            )
+            if shadow.visible {
+                if edgeShadowLayer.isHidden {
+                    edgeShadowLayer.isHidden = false
+                }
+                edgeShadowLayer.setSide(isLeftSide: shadow.isLeftSide)
+                shadowTranslateX = shadow.x
+                edgeShadowLayer.transform = CATransform3DMakeTranslation(shadow.x, 0, 0)
+                edgeShadowLayer.opacity = shadow.opacity
+            } else if edgeShadowLayer.opacity != 0 {
+                edgeShadowLayer.opacity = 0
+            }
+        }
+        positionSpinnerIfActive()
+        CATransaction.commit()
+    }
+
+    func lockCommittedCover(direction: Int) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        edgeShadowLayer.opacity = 0
+        edgeShadowLayer.isHidden = true
+        overTranslateX = 0
+        underTranslateX = 0
+        shadowTranslateX = 0
+        if direction > 0 {
+            overSheetLayer.isHidden = true
+            overSheetLayer.transform = CATransform3DIdentity
+            overSheetLayer.liftLayer.opacity = 0
+            underSheetLayer.isHidden = false
+            underSheetLayer.transform = CATransform3DIdentity
+            underSheetLayer.liftLayer.opacity = 0
+            underSheetLayer.shadeLayer.opacity = 0
+        } else {
+            underSheetLayer.isHidden = true
+            underSheetLayer.transform = CATransform3DIdentity
+            underSheetLayer.liftLayer.opacity = 0
+            overSheetLayer.isHidden = false
+            overSheetLayer.transform = CATransform3DIdentity
+            overSheetLayer.liftLayer.opacity = 0
+            overSheetLayer.shadeLayer.opacity = 0
+        }
+        positionSpinnerIfActive()
+        CATransaction.commit()
+    }
+
+    func hideSlideLayers() {
+        slideLayersActive = false
+        currentPaperLiftMax = 0
+        underTranslateX = 0
+        overTranslateX = 0
+        shadowTranslateX = 0
+        spinnerFollowsOverSheet = nil
+        spinnerView.stopAnimation(nil)
+        spinnerView.isHidden = true
+        let scale = effectiveBackingScale
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        underSheetLayer.isHidden = true
+        underSheetLayer.transform = CATransform3DIdentity
+        underSheetLayer.configure(image: nil, paperColor: .clear, liftAlpha: 0, shadeAlpha: 0, backingScale: scale)
+        overSheetLayer.isHidden = true
+        overSheetLayer.transform = CATransform3DIdentity
+        overSheetLayer.configure(image: nil, paperColor: .clear, liftAlpha: 0, shadeAlpha: 0, backingScale: scale)
+        edgeShadowLayer.opacity = 0
+        edgeShadowLayer.isHidden = true
+        CATransaction.commit()
+        if curtainLayer.isHidden {
+            isHidden = true
+        }
+    }
+
+    func resetAndHide() {
+        currentCurtainImage = nil
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        curtainLayer.isHidden = true
+        curtainLayer.contents = nil
+        CATransaction.commit()
+        hideSlideLayers()
+        isHidden = true
+    }
+}
+#endif
+
+@MainActor
+final class EBookNativeSlideCoordinator {
+    private struct PendingFinishRequest {
+        let commit: Bool
+        let velocity: Double?
+    }
+
+    private struct ActiveSession {
+        enum Phase: Equatable {
+            case awaitingCurrentSnapshot
+            case dragging
+            case settling(shouldCommit: Bool)
+            case covering(isCrossChapter: Bool)
+        }
+
+        let seq: Int
+        let sectionIndex: Int
+        let page: Int
+        let targetPage: Int
+        let totalPages: Int
+        let direction: Int
+        let reading: EBookSlideReadingDirection
+        let kind: EBookSlideKind
+        let startX: CGFloat
+        let width: CGFloat
+        let baseProgress: Double
+        var progress: Double
+        var isTouchDriven: Bool
+        var phase: Phase = .dragging
+        var pendingFinish: PendingFinishRequest? = nil
+        var preemptRequested: Bool = false
+        var dragPoseDirty: Bool = false
+        var isCommitting: Bool = false
+        var displayLinkCompleted: Bool = false
+        var jsCommitCompleted: Bool = false
+        var jsCommitDispatched: Bool = false
+        var settleStartMediaTime: CFTimeInterval = 0
+        var settleStartProgress: Double = 0
+        var settleEndProgress: Double = 0
+        var settleVelocity: Double? = nil
+        var settleDurationMs: Double = 513
+        var commitContext: EBookSlideSnapshotContext?
+
+        var awaitingCurrentSnapshot: Bool {
+            if case .awaitingCurrentSnapshot = phase { return true }
+            return false
+        }
+
+        var isSettling: Bool {
+            if case .settling = phase { return true }
+            return false
+        }
+
+        var shouldCommit: Bool {
+            switch phase {
+            case .settling(let commit): return commit
+            case .covering: return true
+            case .awaitingCurrentSnapshot, .dragging: return false
+            }
+        }
+
+        var covering: Bool {
+            if case .covering = phase { return true }
+            return false
+        }
+
+        /// True once the turn has entered an irreversible commit or covering phase
+        /// and must not be cancelled or superseded by a later gesture/message.
+        var isProtectedFromCancellation: Bool {
+            covering || jsCommitDispatched || isCommitting
+        }
+
+        mutating func markAwaitingCurrentSnapshot() {
+            guard !isSettling, !isProtectedFromCancellation else { return }
+            phase = .awaitingCurrentSnapshot
+        }
+
+        mutating func markSnapshotReady() {
+            guard awaitingCurrentSnapshot else { return }
+            phase = .dragging
+        }
+
+        mutating func enterSettling(shouldCommit: Bool) {
+            guard !isSettling, !isProtectedFromCancellation else { return }
+            phase = .settling(shouldCommit: shouldCommit)
+        }
+
+        mutating func enterCovering(isCrossChapter: Bool) {
+            phase = .covering(isCrossChapter: isCrossChapter)
+            isCommitting = true
+        }
+    }
+
+    private struct KnownState {
+        let context: EBookSlideSnapshotContext
+        let pageIndex: Int
+        let liveNavHidden: Bool
+        let trackingSignature: String
+        let themeBackground: String
+        let enabled: Bool
+    }
+
+    private static let idleHarvestDelayNanoseconds: UInt64 = 90_000_000
+    private static let postTurnHarvestDelayNanoseconds: UInt64 = 20_000_000
+    private static let commitSafetyTimeoutNanoseconds: UInt64 = 4_000_000_000
+    private static let crossChapterCoverSafetyTimeoutNanoseconds: UInt64 = 65_000_000_000
+#if DEBUG
+    private static let debugLogger = Logger(subsystem: "io.manabi.SwiftUIWebView", category: "EBookSlide")
+#endif
+
+    private weak var host: (any EBookNativeSlideHost)?
+    private let overlayView: any EBookSlideOverlayControlling
+#if os(iOS)
+    private weak var touchTracker: PassiveSlideTouchTrackerGestureRecognizer?
+#endif
+    private var ringBuffer = EBookSlideSnapshotRingBuffer<WebViewSnapshotPlatformImage>()
+    private var harvestGate = EBookSlideHarvestGate()
+    private var activeSession: ActiveSession?
+    private var knownState: KnownState?
+    nonisolated(unsafe) private var displayLink: CADisplayLink?
+    private var idleHarvestTask: Task<Void, Never>?
+    private var activeHarvestTask: Task<Void, Never>?
+    private var pendingPeekRestoreTask: Task<Void, Never>?
+    private var pendingBeginSnapshotTask: Task<Void, Never>?
+    private var safetyTimeoutTask: Task<Void, Never>?
+    private var pendingReharvestAfterCurrent = false
+    private var pendingPurgeAfterActiveSession = false
+    private var pendingRescheduleAfterActiveSession = false
+    nonisolated(unsafe) private var notificationTokens: [NSObjectProtocol] = []
+
+    var shouldSuppressUnhandledTap: Bool {
+        if activeSession != nil { return true }
+#if os(iOS)
+        return touchTracker?.recentEndedTouch(
+            withinMs: 80,
+            minimumHorizontalTravel: 6.0,
+            includeConsumed: true
+        ) != nil
+#else
+        return false
+#endif
+    }
+
+#if os(iOS)
+    init(
+        host: any EBookNativeSlideHost,
+        overlayView: any EBookSlideOverlayControlling,
+        touchTracker: PassiveSlideTouchTrackerGestureRecognizer
+    ) {
+        self.host = host
+        self.overlayView = overlayView
+        self.touchTracker = touchTracker
+
+        touchTracker.onTouchesBegan = { [weak self] in
+            self?.handleTouchesBegan()
+        }
+        touchTracker.onTouchMoved = { [weak self] x, _ in
+            self?.handleTouchMoved(x: x)
+        }
+        touchTracker.onTouchEnded = { [weak self] x, timeMs, cancelled in
+            self?.handleTouchEnded(x: x, timeMs: timeMs, cancelled: cancelled)
+        }
+        touchTracker.onMultiTouch = { [weak self] in
+            self?.handleMultiTouchCancel()
+        }
+
+        let center = NotificationCenter.default
+        notificationTokens.append(
+            center.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    if let session = self.activeSession, !session.covering {
+                        self.cancelSessionAndNotifyJS(seq: session.seq, notifyJS: true)
+                    }
+                    self.invalidateAndPurge(reason: "didEnterBackground", rescheduleHarvest: false)
+                }
+            }
+        )
+        notificationTokens.append(
+            center.addObserver(
+                forName: UIApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.handleViewDidAppear()
+                }
+            }
+        )
+        notificationTokens.append(
+            center.addObserver(
+                forName: UIApplication.didReceiveMemoryWarningNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.invalidateAndPurge(reason: "memoryWarning", rescheduleHarvest: false)
+                }
+            }
+        )
+    }
+#elseif os(macOS)
+    init(
+        host: any EBookNativeSlideHost,
+        overlayView: any EBookSlideOverlayControlling
+    ) {
+        self.host = host
+        self.overlayView = overlayView
+
+        let center = NotificationCenter.default
+        notificationTokens.append(
+            center.addObserver(
+                forName: NSApplication.didHideNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    if let session = self.activeSession, !session.covering {
+                        self.cancelSessionAndNotifyJS(seq: session.seq, notifyJS: true)
+                    }
+                    self.invalidateAndPurge(reason: "didHide", rescheduleHarvest: false)
+                }
+            }
+        )
+        notificationTokens.append(
+            center.addObserver(
+                forName: NSApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.handleViewDidAppear()
+                }
+            }
+        )
+    }
+#endif
+
+    deinit {
+        displayLink?.invalidate()
+        for token in notificationTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    func teardown() {
+        stopDisplayLink()
+        idleHarvestTask?.cancel()
+        idleHarvestTask = nil
+        activeHarvestTask?.cancel()
+        activeHarvestTask = nil
+        pendingPeekRestoreTask?.cancel()
+        pendingPeekRestoreTask = nil
+        pendingBeginSnapshotTask?.cancel()
+        pendingBeginSnapshotTask = nil
+        safetyTimeoutTask?.cancel()
+        safetyTimeoutTask = nil
+        pendingReharvestAfterCurrent = false
+        pendingPurgeAfterActiveSession = false
+        pendingRescheduleAfterActiveSession = false
+        _ = harvestGate.cancelForInvalidation()
+        harvestGate.markPeekRestored()
+        activeSession = nil
+        knownState = nil
+        ringBuffer.purgeAll()
+        overlayView.resetAndHide()
+        for token in notificationTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+        notificationTokens.removeAll()
+    }
+
+    func resetForWebViewChange(reason: String) {
+        stopDisplayLink()
+        idleHarvestTask?.cancel()
+        idleHarvestTask = nil
+        activeHarvestTask?.cancel()
+        activeHarvestTask = nil
+        pendingPeekRestoreTask?.cancel()
+        pendingPeekRestoreTask = nil
+        pendingBeginSnapshotTask?.cancel()
+        pendingBeginSnapshotTask = nil
+        safetyTimeoutTask?.cancel()
+        safetyTimeoutTask = nil
+        pendingReharvestAfterCurrent = false
+        pendingPurgeAfterActiveSession = false
+        pendingRescheduleAfterActiveSession = false
+        _ = harvestGate.cancelForInvalidation()
+        harvestGate.markPeekRestored()
+        activeSession = nil
+        knownState = nil
+        ringBuffer.purgeAll()
+        overlayView.resetAndHide()
+    }
+
+    func handleViewportResize(newSize _: CGSize) {
+        if let session = activeSession, !session.covering {
+            cancelSessionAndNotifyJS(seq: session.seq, notifyJS: true)
+        }
+        invalidateAndPurge(reason: "viewportResize", rescheduleHarvest: knownState?.enabled == true)
+    }
+
+#if os(macOS)
+    func handleBackingScaleChanged() {
+        invalidateAndPurge(reason: "backingScaleChanged", rescheduleHarvest: knownState?.enabled == true)
+    }
+#endif
+
+    func handleViewDidAppear() {
+        if activeSession == nil, knownState?.enabled == true, needsHarvestForKnownState() {
+            scheduleIdleHarvest()
+        }
+    }
+
+    func handleViewDidDisappear() {
+        if let session = activeSession, !session.covering {
+            cancelSessionAndNotifyJS(seq: session.seq, notifyJS: true)
+        }
+        cancelHarvest(restorePeekIfNeeded: true)
+        ringBuffer.purgeAll()
+    }
+
+    func invalidateAndPurge(reason: String, rescheduleHarvest: Bool) {
+        let isDestructiveInvalidation = reason == "viewportResize"
+            || reason == "pageTurnStyleInstant"
+            || reason == "close"
+            || reason == "destroy"
+            || reason == "disabled"
+        if activeSession != nil && !isDestructiveInvalidation {
+            pendingPurgeAfterActiveSession = true
+            if rescheduleHarvest {
+                pendingRescheduleAfterActiveSession = true
+            }
+            return
+        }
+        let hasActiveWork = harvestGate.isHarvesting || harvestGate.isPeekActive || pendingPeekRestoreTask != nil
+        if ringBuffer.isEmpty && !hasActiveWork {
+            if !rescheduleHarvest {
+                idleHarvestTask?.cancel()
+                idleHarvestTask = nil
+                pendingReharvestAfterCurrent = false
+            } else if activeSession == nil, knownState?.enabled == true, idleHarvestTask == nil {
+                scheduleIdleHarvest()
+            }
+            return
+        }
+#if DEBUG
+        Self.debugLogger.debug("invalidate reason=\(reason, privacy: .public) reschedule=\(rescheduleHarvest)")
+#endif
+        cancelHarvest(restorePeekIfNeeded: true)
+        ringBuffer.purgeAll()
+        if rescheduleHarvest, knownState?.enabled == true {
+            scheduleIdleHarvest()
+        }
+    }
+
+    func handleMessage(_ body: [String: Any], webView: EnhancedWKWebView) {
+        guard let action = body["action"] as? String else { return }
+        switch action {
+        case "begin":
+            handleBegin(body, webView: webView)
+        case "update":
+            handleJSUpdate(body)
+        case "finish":
+            handleJSFinish(body)
+        case "preempt":
+            handleJSPreempt(body)
+        case "cancel":
+            let seq = (body["seq"] as? NSNumber)?.intValue
+            let force = (body["force"] as? Bool) ?? false
+            if let session = activeSession,
+               (seq == nil || seq == session.seq),
+               (seq == nil || !session.isProtectedFromCancellation) {
+                endActiveSession(hideOverlay: true)
+                if knownState?.enabled == true {
+                    scheduleIdleHarvest()
+                }
+            }
+            _ = force
+        case "coverSettled":
+            let seq = (body["seq"] as? NSNumber)?.intValue
+            if let session = activeSession, (seq == nil || seq == session.seq) {
+                endActiveSession(hideOverlay: true)
+                if knownState?.enabled == true {
+                    scheduleIdleHarvest()
+                }
+            }
+        case "stateReady":
+            handleStateReady(body, webView: webView)
+        case "invalidate":
+            let reschedule = (body["reschedule"] as? Bool) ?? false
+            let reason = (body["reason"] as? String) ?? "jsInvalidate"
+            if reason == "pageTurnStyleInstant" || reason == "close" || reason == "destroy" {
+                knownState = nil
+                if activeSession != nil {
+                    endActiveSession(hideOverlay: true)
+                }
+            }
+            invalidateAndPurge(reason: reason, rescheduleHarvest: reschedule)
+        default:
+            break
+        }
+    }
+
+    private func handleStateReady(_ body: [String: Any], webView: EnhancedWKWebView) {
+        let enabled = (body["enabled"] as? Bool) ?? true
+        guard enabled else {
+            knownState = nil
+            invalidateAndPurge(reason: "disabled", rescheduleHarvest: false)
+            return
+        }
+        let packageURL = (body["packageURL"] as? String) ?? ""
+        let sectionIndex = (body["sectionIndex"] as? NSNumber)?.intValue ?? 0
+        let pageIndex = (body["pageIndex"] as? NSNumber)?.intValue ?? 1
+        let totalPages = (body["totalPages"] as? NSNumber)?.intValue ?? 0
+        let liveNavHidden = (body["liveNavHidden"] as? Bool) ?? false
+        let presentationSignature = (body["presentationSignature"] as? String) ?? ""
+        let trackingSignature = (body["trackingSignature"] as? String) ?? ""
+        let themeBackground = (body["themeBackground"] as? String) ?? ""
+        let context = EBookSlideSnapshotContext(
+            packageURL: packageURL,
+            sectionIndex: sectionIndex,
+            totalPages: totalPages,
+            presentationSignature: presentationSignature,
+            viewportSize: webView.bounds.size
+        )
+        ringBuffer.invalidateIfContextChanged(context)
+        knownState = KnownState(
+            context: context,
+            pageIndex: pageIndex,
+            liveNavHidden: liveNavHidden,
+            trackingSignature: trackingSignature,
+            themeBackground: themeBackground,
+            enabled: true
+        )
+        let needsCurrent = ringBuffer.matchingEntry(
+            in: .current,
+            context: context,
+            pageIndex: pageIndex,
+            requiredNavHidden: liveNavHidden,
+            requiredTrackingSignature: trackingSignature
+        ) == nil
+        let needsNeighbor = !ringBuffer.missingNeighborTargets(
+            currentPage: pageIndex,
+            context: context,
+            requiredTrackingSignature: trackingSignature
+        ).isEmpty
+        if activeSession == nil && (needsCurrent || needsNeighbor) {
+            scheduleIdleHarvest()
+        }
+    }
+
+    private func handleBegin(_ body: [String: Any], webView: EnhancedWKWebView) {
+        guard let seq = (body["seq"] as? NSNumber)?.intValue,
+              let direction = (body["direction"] as? NSNumber)?.intValue,
+              direction == 1 || direction == -1,
+              let readingRaw = body["reading"] as? String,
+              let reading = EBookSlideReadingDirection(rawValue: readingRaw),
+              let kindRaw = body["kind"] as? String,
+              let kind = EBookSlideKind(rawValue: kindRaw) else {
+            return
+        }
+        let sectionIndex = (body["sectionIndex"] as? NSNumber)?.intValue ?? knownState?.context.sectionIndex ?? 0
+        let page = (body["page"] as? NSNumber)?.intValue ?? knownState?.pageIndex ?? 1
+        let targetPage = (body["targetPage"] as? NSNumber)?.intValue ?? (page + direction)
+        let totalPages = (body["totalPages"] as? NSNumber)?.intValue ?? knownState?.context.totalPages ?? 0
+        let themeBackground = (body["themeBackground"] as? String) ?? knownState?.themeBackground
+        let isTouchHint = (body["isTouch"] as? Bool) ?? true
+        let initialProgress = (body["progress"] as? NSNumber)?.doubleValue ?? 0
+
+        // Stop any pending idle harvest; if a peek was mid-flight keep restoring behind the overlay.
+        idleHarvestTask?.cancel()
+        idleHarvestTask = nil
+        if harvestGate.isHarvesting || harvestGate.isPeekActive {
+            let needsRestore = harvestGate.cancelForTouchBegan()
+            activeHarvestTask?.cancel()
+            activeHarvestTask = nil
+            if needsRestore {
+                triggerPeekRestoreIfNeeded()
+            } else {
+                overlayView.hideCurtain()
+            }
+        }
+
+        // Immediately cancel native lookup recognizer and clear any pressed segment outline on Frame 0.
+        host?.cancelNativeLookupForSlidePageTurn()
+
+        if let previousSession = activeSession,
+           previousSession.seq != seq {
+            if previousSession.isProtectedFromCancellation {
+                dispatchJSCancelOnly(seq: seq)
+                return
+            }
+            dispatchJSCancelOnly(seq: previousSession.seq)
+            activeSession = nil
+            stopDisplayLink()
+            overlayView.hideSlideLayers()
+        } else {
+            stopDisplayLink()
+        }
+        pendingBeginSnapshotTask?.cancel()
+        pendingBeginSnapshotTask = nil
+        safetyTimeoutTask?.cancel()
+        safetyTimeoutTask = nil
+
+        let width = max(1, webView.bounds.width)
+        let resolvedPaperRGBA: EBookSlideRGBA = {
+            if let parsed = EBookSlideGeometry.parseCSSColor(themeBackground) {
+                return parsed
+            }
+#if os(iOS)
+            let luma = UIColor.systemBackground.manabiResolvedPaperLuma(traitCollection: webView.traitCollection)
+            return EBookSlideRGBA(r: luma, g: luma, b: luma, a: 1)
+#elseif os(macOS)
+            let luma = NSColor.windowBackgroundColor.manabiResolvedPaperLuma(appearance: webView.effectiveAppearance)
+            return EBookSlideRGBA(r: luma, g: luma, b: luma, a: 1)
+#endif
+        }()
+        let paperLuma = resolvedPaperRGBA.luma
+        let paperLiftMax = EBookSlideGeometry.paperLiftStrength(luma: paperLuma)
+        let isNearBlackPaper = EBookSlideGeometry.isNearBlackPaper(luma: paperLuma)
+
+        let lookupContext: EBookSlideSnapshotContext?
+        if let state = knownState,
+           state.context.sectionIndex == sectionIndex,
+           state.context.totalPages == totalPages {
+            lookupContext = state.context
+        } else {
+            lookupContext = nil
+        }
+
+        var currentMatchesExactTracking = false
+        let currentImage: WebViewSnapshotPlatformImage? = {
+            if let ctx = lookupContext {
+                // Prefer exact navHidden + tracking match, then navHidden match, then same-layout page
+                // snapshot rather than flashing blank paper while a soft tracking re-harvest is pending.
+                if let exact = ringBuffer.matchingEntry(
+                    in: .current,
+                    context: ctx,
+                    pageIndex: page,
+                    requiredNavHidden: knownState?.liveNavHidden,
+                    requiredTrackingSignature: knownState?.trackingSignature
+                )?.image {
+                    currentMatchesExactTracking = true
+                    return exact
+                }
+                if let navMatch = ringBuffer.matchingEntry(
+                    in: .current,
+                    context: ctx,
+                    pageIndex: page,
+                    requiredNavHidden: knownState?.liveNavHidden
+                )?.image {
+                    return navMatch
+                }
+                if let any = ringBuffer.matchingEntry(in: .current, context: ctx, pageIndex: page)?.image {
+                    return any
+                }
+            }
+            return overlayView.curtainImage
+        }()
+#if os(iOS)
+        // When `current` is missing (e.g., immediate swipe after settle or cross-chapter turn)
+        // or its tracking signature is stale, synchronously snapshot the live composited WebView
+        // framebuffer (<1ms) so the settled page never blanks out or loses live highlights.
+        let currentFallbackView: AnyObject? = {
+            guard currentImage == nil || !currentMatchesExactTracking else { return nil }
+            guard !harvestGate.isPeekActive,
+                  pendingPeekRestoreTask == nil,
+                  overlayView.isCurtainHidden,
+                  webView.window != nil,
+                  webView.bounds.width >= 2,
+                  webView.bounds.height >= 2 else {
+                return nil
+            }
+            return webView.snapshotView(afterScreenUpdates: false)
+        }()
+#else
+        let currentFallbackView: AnyObject? = nil
+#endif
+
+        let neighborImage: WebViewSnapshotPlatformImage? = {
+            guard kind == .sameSection, let ctx = lookupContext else { return nil }
+            let slot: EBookSlideSnapshotRingBuffer<WebViewSnapshotPlatformImage>.Slot = direction > 0 ? .next : .prev
+            return ringBuffer.matchingEntry(in: slot, context: ctx, pageIndex: targetPage)?.image
+        }()
+
+#if os(iOS)
+        let tracker = touchTracker
+        let endedFlick = isTouchHint && tracker?.hasActiveTouch != true
+            ? tracker?.recentEndedTouch(withinMs: 400)
+            : nil
+        let touchOwned = isTouchHint && (tracker?.hasActiveTouch == true || endedFlick != nil)
+        if isTouchHint && !touchOwned {
+            // JS won't send `finish` for touch-originated drags, so if UIKit does not own an
+            // active or recently-ended touch, cancel immediately rather than deadlocking the overlay.
+#if DEBUG
+            Self.debugLogger.debug(
+                "begin aborted (touch not owned) seq=\(seq) s=\(sectionIndex) p=\(page)->\(targetPage)/\(totalPages) kind=\(kind.rawValue, privacy: .public)"
+            )
+#endif
+            endActiveSession(hideOverlay: true)
+            dispatchJSCancelOnly(seq: seq)
+            if knownState?.enabled == true {
+                scheduleIdleHarvest()
+            }
+            return
+        }
+        let startX: CGFloat = {
+            if let tracker, tracker.hasActiveTouch { return tracker.startX }
+            if let endedFlick { return endedFlick.startX }
+            return 0
+        }()
+        let liveProgress: Double = {
+            let sign: Double = reading == .rtl ? 1 : -1
+            if let tracker, tracker.hasActiveTouch {
+                let signed = sign * Double(tracker.latestX - tracker.startX) / Double(width)
+                return max(0, min(1, signed * Double(direction)))
+            }
+            if let endedFlick {
+                let signed = sign * Double(endedFlick.endX - endedFlick.startX) / Double(width)
+                return max(0, min(1, signed * Double(direction)))
+            }
+            return max(0, min(1, initialProgress))
+        }()
+#else
+        let touchOwned = false
+        let startX: CGFloat = 0
+        let liveProgress = max(0, min(1, initialProgress))
+#endif
+
+        var session = ActiveSession(
+            seq: seq,
+            sectionIndex: sectionIndex,
+            page: page,
+            targetPage: targetPage,
+            totalPages: totalPages,
+            direction: direction,
+            reading: reading,
+            kind: kind,
+            startX: startX,
+            width: width,
+            baseProgress: 0,
+            progress: liveProgress,
+            isTouchDriven: touchOwned,
+            commitContext: lookupContext
+        )
+
+        let needsOnDemandCurrent: Bool = {
+#if os(macOS)
+            return currentImage == nil
+#else
+            return false
+#endif
+        }()
+        let needsOnDemandNeighbor: Bool = !touchOwned
+            && initialProgress <= 0.01
+            && kind == .sameSection
+            && neighborImage == nil
+            && EBookSlideSnapshotRingBuffer<WebViewSnapshotPlatformImage>.isValidReadablePage(targetPage, totalPages: totalPages)
+
+        if (needsOnDemandCurrent || needsOnDemandNeighbor),
+           !harvestGate.isPeekActive,
+           pendingPeekRestoreTask == nil,
+           webView.window != nil,
+           webView.bounds.width >= 2,
+           webView.bounds.height >= 2 {
+            session.markAwaitingCurrentSnapshot()
+            activeSession = session
+            scheduleSafetyTimeout(seq: seq, nanoseconds: Self.commitSafetyTimeoutNanoseconds * 3)
+            pendingBeginSnapshotTask = Task { @MainActor [weak self, weak webView] in
+                guard let self, let webView else { return }
+                var resolvedCurrent = currentImage
+                if resolvedCurrent == nil {
+                    resolvedCurrent = await self.takeFullBoundsSnapshot(of: webView)
+                    guard !Task.isCancelled,
+                          self.activeSession?.seq == seq,
+                          self.activeSession?.awaitingCurrentSnapshot == true else {
+                        return
+                    }
+                    if let resolvedCurrent, let ctx = lookupContext {
+                        let key = EBookSlideSnapshotCacheKey(
+                            context: ctx,
+                            pageIndex: page,
+                            capturedNavHidden: self.knownState?.liveNavHidden ?? false,
+                            trackingSignature: self.knownState?.trackingSignature ?? ""
+                        )
+                        self.ringBuffer.store(resolvedCurrent, for: key, in: .current)
+                    }
+                }
+                var resolvedNeighbor = neighborImage
+                var startedOnDemandPeek = false
+                if needsOnDemandNeighbor,
+                   resolvedNeighbor == nil,
+                   let curtain = resolvedCurrent,
+                   !self.harvestGate.isHarvesting,
+                   !self.harvestGate.isPeekActive,
+                   self.pendingPeekRestoreTask == nil,
+                   let peekToken = self.harvestGate.tryBeginHarvest() {
+                    if self.harvestGate.markPeekEntered(for: peekToken) {
+                        startedOnDemandPeek = true
+                        self.overlayView.showCurtain(curtain)
+                        CATransaction.flush()
+                        let peekResult = await self.callAsyncJS(
+                            """
+                            if (typeof window.reader?.beginSilentSnapshotPeek !== 'function') {
+                                return { ok: false };
+                            }
+                            return await window.reader.beginSilentSnapshotPeek({
+                                page: page,
+                                simulatedNavHidden: simulatedNavHidden
+                            });
+                            """,
+                            arguments: [
+                                "page": targetPage,
+                                "simulatedNavHidden": direction > 0,
+                            ],
+                            in: webView
+                        ) as? [String: Any]
+                        if !Task.isCancelled,
+                           self.activeSession?.seq == seq,
+                           self.harvestGate.isCurrent(peekToken),
+                           (peekResult?["ok"] as? Bool) == true {
+#if os(iOS)
+                            webView.layoutIfNeeded()
+#elseif os(macOS)
+                            webView.layoutSubtreeIfNeeded()
+#endif
+                            if let snapped = await self.takeFullBoundsSnapshot(of: webView),
+                               !Task.isCancelled,
+                               self.activeSession?.seq == seq {
+                                resolvedNeighbor = snapped
+                                if let ctx = lookupContext {
+                                    let slot: EBookSlideSnapshotRingBuffer<WebViewSnapshotPlatformImage>.Slot = direction > 0 ? .next : .prev
+                                    let key = EBookSlideSnapshotCacheKey(
+                                        context: ctx,
+                                        pageIndex: targetPage,
+                                        capturedNavHidden: direction > 0,
+                                        trackingSignature: self.knownState?.trackingSignature ?? ""
+                                    )
+                                    self.ringBuffer.store(snapped, for: key, in: slot)
+                                }
+                            }
+                        }
+                    }
+                    self.harvestGate.finishHarvest(for: peekToken)
+                    if startedOnDemandPeek {
+                        // Restore the live DOM asynchronously behind the opaque slide layers;
+                        // dispatchJSCompletion awaits pendingPeekRestoreTask before committing.
+                        self.triggerPeekRestoreIfNeeded()
+                    }
+                }
+                guard !Task.isCancelled,
+                      var currentSession = self.activeSession,
+                      currentSession.seq == seq,
+                      currentSession.awaitingCurrentSnapshot else {
+                    return
+                }
+                self.pendingBeginSnapshotTask = nil
+                currentSession.markSnapshotReady()
+                let deferredFinish = currentSession.pendingFinish
+                let wasPreempted = currentSession.preemptRequested
+                currentSession.pendingFinish = nil
+                self.activeSession = currentSession
+                self.overlayView.beginSlide(
+                    direction: direction,
+                    reading: reading,
+                    kind: kind,
+                    currentImage: currentFallbackView == nil ? resolvedCurrent : nil,
+                    currentFallbackView: currentFallbackView,
+                    neighborImage: resolvedNeighbor,
+                    paperColor: resolvedPaperRGBA,
+                    paperLiftMax: paperLiftMax,
+                    isNearBlackPaper: isNearBlackPaper
+                )
+                self.overlayView.updatePose(
+                    progress: currentSession.progress,
+                    direction: direction,
+                    reading: reading,
+                    kind: kind
+                )
+                if let deferredFinish {
+                    self.beginSettle(
+                        commit: deferredFinish.commit && currentSession.kind != .rubberBand,
+                        velocity: deferredFinish.velocity,
+                        skipAnimationOverride: wasPreempted
+                    )
+                }
+            }
+            return
+        }
+
+        overlayView.beginSlide(
+            direction: direction,
+            reading: reading,
+            kind: kind,
+            currentImage: currentFallbackView == nil ? currentImage : nil,
+            currentFallbackView: currentFallbackView,
+            neighborImage: neighborImage,
+            paperColor: resolvedPaperRGBA,
+            paperLiftMax: paperLiftMax,
+            isNearBlackPaper: isNearBlackPaper
+        )
+#if DEBUG
+        Self.debugLogger.debug(
+            "begin seq=\(seq) s=\(sectionIndex) p=\(page)->\(targetPage)/\(totalPages) kind=\(kind.rawValue, privacy: .public) dir=\(direction) cur=\(currentImage != nil) nbr=\(neighborImage != nil) known=\(self.knownState != nil) touchOwned=\(touchOwned) bg=\(themeBackground ?? "", privacy: .public)"
+        )
+#endif
+        overlayView.updatePose(progress: liveProgress, direction: direction, reading: reading, kind: kind)
+        activeSession = session
+#if os(iOS)
+        if touchOwned && endedFlick == nil {
+            startHighFrameRateDisplayLink()
+        }
+
+        // If a fast flick already ended in UIKit before JS's `begin` arrived over IPC,
+        // compute its real velocity immediately and run the 120Hz CADisplayLink settle.
+        if let endedFlick {
+            tracker?.consumeEndedTouch()
+            if endedFlick.cancelled {
+                session.isTouchDriven = false
+                activeSession = session
+                beginSettle(commit: false, velocity: 0)
+            } else {
+                let sign: Double = reading == .rtl ? 1 : -1
+                let velSamples = endedFlick.samples.map { sample in
+                    EBookSlideGeometry.VelocitySample(
+                        signed: sign * Double(sample.x - endedFlick.startX) / Double(width),
+                        timeMs: sample.timeMs
+                    )
+                }
+                let velocity = EBookSlideGeometry.releaseVelocity(
+                    samples: velSamples,
+                    releaseTimeMs: endedFlick.endTimeMs,
+                    direction: direction
+                )
+                let commit = kind != .rubberBand
+                    && EBookSlideGeometry.shouldCommitSlideDrag(progress: session.progress, velocity: velocity)
+                session.isTouchDriven = false
+                activeSession = session
+                beginSettle(commit: commit, velocity: velocity)
+            }
+        } else if !session.isTouchDriven {
+            scheduleSafetyTimeout(seq: seq, nanoseconds: Self.commitSafetyTimeoutNanoseconds * 3)
+        }
+#else
+        scheduleSafetyTimeout(seq: seq, nanoseconds: Self.commitSafetyTimeoutNanoseconds * 3)
+#endif
+    }
+
+    private func handleJSUpdate(_ body: [String: Any]) {
+        guard var session = activeSession,
+              !session.isTouchDriven,
+              !session.isSettling,
+              !session.covering,
+              let seq = (body["seq"] as? NSNumber)?.intValue,
+              seq == session.seq,
+              let progress = (body["progress"] as? NSNumber)?.doubleValue else {
+            return
+        }
+        let clamped = progress.isFinite ? max(0, min(1, progress)) : 0
+        session.progress = clamped
+        activeSession = session
+        guard !session.awaitingCurrentSnapshot else { return }
+        overlayView.updatePose(
+            progress: clamped,
+            direction: session.direction,
+            reading: session.reading,
+            kind: session.kind
+        )
+    }
+
+    private func handleJSFinish(_ body: [String: Any]) {
+        let force = (body["force"] as? Bool) ?? false
+        guard var session = activeSession,
+              (!session.isTouchDriven || force),
+              !session.isSettling,
+              !session.covering,
+              let seq = (body["seq"] as? NSNumber)?.intValue,
+              seq == session.seq else {
+            return
+        }
+        if force && session.isTouchDriven {
+            session.isTouchDriven = false
+            activeSession = session
+        }
+        let commit = (body["commit"] as? Bool) ?? false
+        let velocity = (body["velocity"] as? NSNumber)?.doubleValue
+        if session.awaitingCurrentSnapshot {
+            session.pendingFinish = PendingFinishRequest(commit: commit, velocity: velocity)
+            activeSession = session
+            return
+        }
+        beginSettle(commit: commit && session.kind != .rubberBand, velocity: velocity)
+    }
+
+    private func handleJSPreempt(_ body: [String: Any]) {
+        guard var session = activeSession,
+              !session.displayLinkCompleted,
+              !session.covering,
+              !session.jsCommitDispatched else {
+            return
+        }
+        let seq = (body["seq"] as? NSNumber)?.intValue
+        guard seq == nil || seq == session.seq else { return }
+        if session.awaitingCurrentSnapshot {
+            session.preemptRequested = true
+            activeSession = session
+            return
+        }
+        guard session.isSettling else { return }
+        session.progress = session.settleEndProgress
+        activeSession = session
+        overlayView.updatePose(
+            progress: session.settleEndProgress,
+            direction: session.direction,
+            reading: session.reading,
+            kind: session.kind
+        )
+        stopDisplayLink()
+        finishDisplayLinkSettle()
+    }
+
+#if os(iOS)
+    private func handleTouchesBegan() {
+        idleHarvestTask?.cancel()
+        idleHarvestTask = nil
+        if var session = activeSession,
+           session.isSettling,
+           !session.covering,
+           !session.jsCommitDispatched {
+            if !session.shouldCommit {
+                cancelSessionAndNotifyJS(seq: session.seq, notifyJS: true)
+            } else if abs(session.settleEndProgress - session.progress) <= 0.08 {
+                session.progress = session.settleEndProgress
+                activeSession = session
+                overlayView.updatePose(
+                    progress: session.settleEndProgress,
+                    direction: session.direction,
+                    reading: session.reading,
+                    kind: session.kind
+                )
+                stopDisplayLink()
+                finishDisplayLinkSettle()
+            }
+        }
+        if harvestGate.isHarvesting || harvestGate.isPeekActive {
+            let needsRestore = harvestGate.cancelForTouchBegan()
+            activeHarvestTask?.cancel()
+            activeHarvestTask = nil
+            if needsRestore {
+                triggerPeekRestoreIfNeeded()
+            } else {
+                overlayView.hideCurtain()
+            }
+        }
+    }
+
+    private func handleTouchMoved(x: CGFloat) {
+        guard var session = activeSession,
+              session.isTouchDriven,
+              !session.isSettling,
+              !session.covering else {
+            return
+        }
+        let sign: Double = session.reading == .rtl ? 1 : -1
+        let signed = session.baseProgress + sign * Double(x - session.startX) / Double(max(1, session.width))
+        let progress = max(0, min(1, signed * Double(session.direction)))
+        session.progress = progress
+        if displayLink != nil {
+            session.dragPoseDirty = true
+            activeSession = session
+        } else {
+            activeSession = session
+            overlayView.updatePose(
+                progress: progress,
+                direction: session.direction,
+                reading: session.reading,
+                kind: session.kind
+            )
+        }
+    }
+
+    private func handleTouchEnded(x: CGFloat, timeMs: Double, cancelled: Bool) {
+        guard var session = activeSession,
+              session.isTouchDriven,
+              !session.isSettling,
+              !session.covering else {
+            return
+        }
+        touchTracker?.consumeEndedTouch()
+        let sign: Double = session.reading == .rtl ? 1 : -1
+        let signed = session.baseProgress + sign * Double(x - session.startX) / Double(max(1, session.width))
+        session.progress = max(0, min(1, signed * Double(session.direction)))
+        session.isTouchDriven = false
+        activeSession = session
+
+        if cancelled {
+            beginSettle(commit: false, velocity: 0)
+            return
+        }
+        let rawSamples = touchTracker?.samples ?? []
+        let velSamples = rawSamples.map { sample in
+            EBookSlideGeometry.VelocitySample(
+                signed: session.baseProgress + sign * Double(sample.x - session.startX) / Double(max(1, session.width)),
+                timeMs: sample.timeMs
+            )
+        }
+        let velocity = EBookSlideGeometry.releaseVelocity(
+            samples: velSamples,
+            releaseTimeMs: timeMs,
+            direction: session.direction
+        )
+        let shouldCommit = session.kind != .rubberBand
+            && EBookSlideGeometry.shouldCommitSlideDrag(progress: session.progress, velocity: velocity)
+        beginSettle(commit: shouldCommit, velocity: velocity)
+    }
+
+    private func handleMultiTouchCancel() {
+        guard let session = activeSession, !session.isProtectedFromCancellation else { return }
+        cancelSessionAndNotifyJS(seq: session.seq, notifyJS: true)
+    }
+#endif
+
+    private static var isReduceMotionEnabled: Bool {
+#if os(iOS)
+        UIAccessibility.isReduceMotionEnabled
+#elseif os(macOS)
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+#endif
+    }
+
+    private func beginSettle(commit: Bool, velocity: Double?, skipAnimationOverride: Bool = false) {
+        guard var session = activeSession, !session.isSettling else { return }
+        let shouldCommit = commit && session.kind != .rubberBand
+        let end: Double = shouldCommit ? 1.0 : 0.0
+        let start = session.progress
+        let durationMs = EBookSlideGeometry.settleDurationMs(
+            start: start,
+            end: end,
+            velocity: velocity ?? 0
+        )
+        let skipAnimation = skipAnimationOverride
+            || Self.isReduceMotionEnabled
+            || abs(end - start) <= EBookSlideGeometry.springSettleEpsilon
+            || (session.kind == .rubberBand && start <= 0.01)
+
+        session.enterSettling(shouldCommit: shouldCommit)
+        // Anchored to `CADisplayLink.targetTimestamp` on the first settle tick for
+        // jitter-free 120Hz ProMotion frame pacing.
+        session.settleStartMediaTime = 0
+        session.settleStartProgress = start
+        session.settleEndProgress = end
+        session.settleVelocity = velocity
+        session.settleDurationMs = skipAnimation ? 0 : durationMs
+        activeSession = session
+
+        if skipAnimation || durationMs <= 0 {
+            stopDisplayLink()
+            overlayView.updatePose(
+                progress: end,
+                direction: session.direction,
+                reading: session.reading,
+                kind: session.kind
+            )
+            finishDisplayLinkSettle()
+            return
+        }
+
+        // Keep the main thread 100% free of WebKit JS commit / SwiftUI HUD updates
+        // during the 120Hz settle animation; `finishDisplayLinkSettle()` dispatches
+        // the commit right after the final settle frame while the opaque cover holds.
+        if !startHighFrameRateDisplayLink() {
+            overlayView.updatePose(
+                progress: end,
+                direction: session.direction,
+                reading: session.reading,
+                kind: session.kind
+            )
+            finishDisplayLinkSettle()
+        }
+    }
+
+    @discardableResult
+    private func startHighFrameRateDisplayLink() -> Bool {
+        if displayLink != nil { return true }
+        let proxy = WeakSlideDisplayLinkProxy(target: self)
+        guard let link = host?.makeSlideDisplayLink(target: proxy, selector: #selector(WeakSlideDisplayLinkProxy.tick(_:))) else {
+            return false
+        }
+#if os(iOS)
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+#elseif os(macOS)
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+#endif
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+        return true
+    }
+
+    fileprivate func handleDisplayLinkTick(_ link: CADisplayLink) {
+        guard var session = activeSession else {
+            stopDisplayLink()
+            return
+        }
+        if !session.isSettling {
+            guard session.isTouchDriven, !session.covering else {
+                stopDisplayLink()
+                return
+            }
+            if session.dragPoseDirty {
+                session.dragPoseDirty = false
+                activeSession = session
+                overlayView.updatePose(
+                    progress: session.progress,
+                    direction: session.direction,
+                    reading: session.reading,
+                    kind: session.kind
+                )
+            }
+            return
+        }
+        guard !session.displayLinkCompleted else {
+            stopDisplayLink()
+            return
+        }
+        let frameTargetTime = link.targetTimestamp
+        if session.settleStartMediaTime <= 0 {
+            let frameStep = max(1.0 / 120.0, min(1.0 / 30.0, link.targetTimestamp - link.timestamp))
+            session.settleStartMediaTime = frameTargetTime - frameStep
+        }
+        let elapsedMs = (frameTargetTime - session.settleStartMediaTime) * 1000.0
+        let t = session.settleDurationMs > 0 ? min(1.0, max(0.0, elapsedMs / session.settleDurationMs)) : 1.0
+        let progress = EBookSlideGeometry.settleProgress(
+            t: t,
+            start: session.settleStartProgress,
+            end: session.settleEndProgress,
+            velocity: session.settleVelocity,
+            duration: session.settleDurationMs
+        )
+        session.progress = progress
+        activeSession = session
+        overlayView.updatePose(
+            progress: progress,
+            direction: session.direction,
+            reading: session.reading,
+            kind: session.kind
+        )
+        if t >= 1.0 {
+            stopDisplayLink()
+            finishDisplayLinkSettle()
+        }
+    }
+
+    private func finishDisplayLinkSettle() {
+        guard var session = activeSession else { return }
+        session.displayLinkCompleted = true
+        activeSession = session
+
+        if !session.shouldCommit {
+            let seq = session.seq
+            endActiveSession(hideOverlay: true)
+            dispatchJSCancelOnly(seq: seq)
+            if knownState?.enabled == true {
+                scheduleIdleHarvest()
+            }
+            return
+        }
+
+        if session.kind == .sameSection {
+            if session.jsCommitCompleted {
+                endActiveSession(hideOverlay: true)
+                scheduleIdleHarvest()
+            } else {
+                session.enterCovering(isCrossChapter: false)
+                activeSession = session
+                overlayView.lockCommittedCover(direction: session.direction)
+                if !session.jsCommitDispatched {
+                    dispatchJSCompletion(for: session, committed: true)
+                }
+                scheduleSafetyTimeout(seq: session.seq, nanoseconds: Self.commitSafetyTimeoutNanoseconds)
+            }
+            return
+        }
+
+        // Cross-chapter commit: keep native spinner card covering webView while chapter loads & settles.
+        session.enterCovering(isCrossChapter: true)
+        activeSession = session
+        overlayView.lockCommittedCover(direction: session.direction)
+        ringBuffer.purgeAll()
+        dispatchJSCompletion(for: session, committed: true)
+        scheduleSafetyTimeout(seq: session.seq, nanoseconds: Self.crossChapterCoverSafetyTimeoutNanoseconds)
+    }
+
+    private func dispatchJSCompletion(for snapshot: ActiveSession, committed: Bool) {
+        guard var session = activeSession, session.seq == snapshot.seq, !session.jsCommitDispatched else { return }
+        session.jsCommitDispatched = true
+        session.isCommitting = committed || session.covering
+        activeSession = session
+        let seq = snapshot.seq
+        let kind = snapshot.kind
+        let direction = snapshot.direction
+        let expectedTargetPage = snapshot.targetPage
+        let commitContext = snapshot.commitContext
+        let pendingRestore = pendingPeekRestoreTask
+
+        Task { @MainActor [weak self] in
+            if let pendingRestore {
+                await pendingRestore.value
+            }
+            guard let self, let webView = self.host?.webView,
+                  self.host?.isWebViewUnloaded == false else {
+                self?.endActiveSessionIfMatching(seq: seq)
+                return
+            }
+            let result = await self.callAsyncJS(
+                """
+                if (typeof window.manabiCompleteNativeSlideTurn !== 'function') {
+                    return { ok: false, moved: false };
+                }
+                return await window.manabiCompleteNativeSlideTurn(seq, committed);
+                """,
+                arguments: ["seq": seq, "committed": committed],
+                in: webView
+            ) as? [String: Any]
+
+            guard var current = self.activeSession, current.seq == seq else { return }
+            let moved = (result?["moved"] as? Bool) ?? false
+            if committed, kind == .sameSection, moved {
+                let landedPage = (result?["pageIndex"] as? NSNumber)?.intValue ?? expectedTargetPage
+                let liveNavHidden = (result?["liveNavHidden"] as? Bool) ?? (direction > 0)
+                if let ctx = commitContext {
+                    if direction > 0 {
+                        self.ringBuffer.promoteAfterForwardTurn(
+                            context: ctx,
+                            newPage: landedPage,
+                            liveNavHidden: liveNavHidden
+                        )
+                    } else {
+                        self.ringBuffer.promoteAfterBackwardTurn(
+                            context: ctx,
+                            newPage: landedPage,
+                            liveNavHidden: liveNavHidden
+                        )
+                    }
+                    self.knownState = KnownState(
+                        context: ctx,
+                        pageIndex: landedPage,
+                        liveNavHidden: liveNavHidden,
+                        trackingSignature: self.knownState?.trackingSignature ?? "",
+                        themeBackground: self.knownState?.themeBackground ?? "",
+                        enabled: true
+                    )
+                }
+            } else if committed, kind == .sameSection, !moved {
+                self.ringBuffer.purgeAll()
+            }
+
+            current.jsCommitCompleted = true
+            self.activeSession = current
+            if kind == .crossChapter || current.displayLinkCompleted {
+                self.endActiveSession(hideOverlay: true)
+                self.scheduleIdleHarvest(delayNanoseconds: Self.postTurnHarvestDelayNanoseconds)
+            }
+        }
+    }
+
+    private func dispatchJSCancelOnly(seq: Int) {
+        guard let webView = host?.webView, host?.isWebViewUnloaded == false else { return }
+        Task { @MainActor [weak self] in
+            _ = await self?.callAsyncJS(
+                """
+                if (typeof window.manabiCompleteNativeSlideTurn === 'function') {
+                    return await window.manabiCompleteNativeSlideTurn(seq, false);
+                }
+                return null;
+                """,
+                arguments: ["seq": seq],
+                in: webView
+            )
+        }
+    }
+
+    private func cancelSessionAndNotifyJS(seq: Int, notifyJS: Bool) {
+        endActiveSession(hideOverlay: true)
+        if notifyJS {
+            dispatchJSCancelOnly(seq: seq)
+        }
+        if knownState?.enabled == true {
+            scheduleIdleHarvest()
+        }
+    }
+
+    private func endActiveSessionIfMatching(seq: Int) {
+        guard activeSession?.seq == seq else { return }
+        endActiveSession(hideOverlay: true)
+    }
+
+    private func endActiveSession(hideOverlay: Bool) {
+        stopDisplayLink()
+        pendingBeginSnapshotTask?.cancel()
+        pendingBeginSnapshotTask = nil
+        safetyTimeoutTask?.cancel()
+        safetyTimeoutTask = nil
+        activeSession = nil
+        if hideOverlay {
+            // If a rapid drag ended/cancelled while an aborted silent peek is still restoring
+            // in WebContent, restore the curtain over the WebView until the restore finishes.
+            if pendingPeekRestoreTask != nil, overlayView.curtainImage != nil {
+                overlayView.restoreCurtainOverSlideLayers()
+            }
+            overlayView.hideSlideLayers()
+        }
+        if pendingPurgeAfterActiveSession {
+            let shouldReschedule = pendingRescheduleAfterActiveSession
+            pendingPurgeAfterActiveSession = false
+            pendingRescheduleAfterActiveSession = false
+            ringBuffer.purgeAll()
+            if shouldReschedule, knownState?.enabled == true {
+                scheduleIdleHarvest()
+            }
+        }
+    }
+
+    private func stopDisplayLink() {
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    private func scheduleSafetyTimeout(seq: Int, nanoseconds: UInt64) {
+        safetyTimeoutTask?.cancel()
+        safetyTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: nanoseconds)
+            guard let self, !Task.isCancelled, self.activeSession?.seq == seq else { return }
+            self.cancelSessionAndNotifyJS(seq: seq, notifyJS: true)
+        }
+    }
+
+    // MARK: - Behind-the-Curtain 3-Slot Harvest
+
+    private func needsHarvestForKnownState() -> Bool {
+        guard let state = knownState, state.enabled else { return false }
+        let needsCurrent = ringBuffer.matchingEntry(
+            in: .current,
+            context: state.context,
+            pageIndex: state.pageIndex,
+            requiredNavHidden: state.liveNavHidden,
+            requiredTrackingSignature: state.trackingSignature
+        ) == nil
+        if needsCurrent { return true }
+        return !ringBuffer.missingNeighborTargets(
+            currentPage: state.pageIndex,
+            context: state.context,
+            requiredTrackingSignature: state.trackingSignature
+        ).isEmpty
+    }
+
+    private func consumePendingReharvestIfReady() {
+        guard pendingReharvestAfterCurrent,
+              !harvestGate.isHarvesting,
+              !harvestGate.isPeekActive,
+              pendingPeekRestoreTask == nil else {
+            return
+        }
+        pendingReharvestAfterCurrent = false
+        if activeSession == nil, needsHarvestForKnownState() {
+            scheduleIdleHarvest()
+        }
+    }
+
+    private func scheduleIdleHarvest(delayNanoseconds: UInt64 = EBookNativeSlideCoordinator.idleHarvestDelayNanoseconds) {
+        if let state = knownState, !state.enabled {
+            idleHarvestTask?.cancel()
+            idleHarvestTask = nil
+            pendingReharvestAfterCurrent = false
+            return
+        }
+        if harvestGate.isHarvesting || harvestGate.isPeekActive || pendingPeekRestoreTask != nil {
+            pendingReharvestAfterCurrent = true
+            return
+        }
+        idleHarvestTask?.cancel()
+        idleHarvestTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delayNanoseconds)
+            guard let self, !Task.isCancelled else { return }
+            self.idleHarvestTask = nil
+            self.startIdleHarvest()
+        }
+    }
+
+    private func cancelHarvest(restorePeekIfNeeded: Bool) {
+        idleHarvestTask?.cancel()
+        idleHarvestTask = nil
+        pendingReharvestAfterCurrent = false
+        let needsRestore = harvestGate.cancelForInvalidation()
+        activeHarvestTask?.cancel()
+        activeHarvestTask = nil
+        if restorePeekIfNeeded && needsRestore {
+            triggerPeekRestoreIfNeeded()
+        } else if !needsRestore {
+            overlayView.hideCurtain()
+        }
+    }
+
+    private func triggerPeekRestoreIfNeeded() {
+        guard pendingPeekRestoreTask == nil else { return }
+        pendingPeekRestoreTask = Task { @MainActor [weak self] in
+            defer {
+                self?.pendingPeekRestoreTask = nil
+                self?.consumePendingReharvestIfReady()
+            }
+            guard let self, let webView = self.host?.webView,
+                  self.host?.isWebViewUnloaded == false else {
+                self?.harvestGate.markPeekRestored()
+                self?.overlayView.hideCurtain()
+                return
+            }
+            _ = await self.callAsyncJS(
+                """
+                if (typeof window.reader?.endSilentSnapshotPeek === 'function') {
+                    return await window.reader.endSilentSnapshotPeek();
+                }
+                return null;
+                """,
+                arguments: [:],
+                in: webView
+            )
+            self.harvestGate.markPeekRestored()
+            self.overlayView.hideCurtain()
+        }
+    }
+
+    private func isEnvironmentHarvestable(in webView: EnhancedWKWebView) -> Bool {
+        guard let host,
+              !host.isWebViewUnloaded,
+              !host.hasSnapshotOverlay,
+              webView.window != nil,
+              webView.bounds.width >= 2,
+              webView.bounds.height >= 2,
+              activeSession == nil,
+              pendingPeekRestoreTask == nil else {
+            return false
+        }
+#if os(iOS)
+        guard UIApplication.shared.applicationState == .active,
+              touchTracker?.hasActiveTouch != true else {
+            return false
+        }
+#elseif os(macOS)
+        guard webView.window?.isVisible == true,
+              !NSApplication.shared.isHidden else {
+            return false
+        }
+#endif
+        return true
+    }
+
+    private func canBeginHarvest(in webView: EnhancedWKWebView) -> Bool {
+        isEnvironmentHarvestable(in: webView)
+    }
+
+    private func startIdleHarvest() {
+        guard let webView = host?.webView, isEnvironmentHarvestable(in: webView) else { return }
+        guard let token = harvestGate.tryBeginHarvest() else {
+            pendingReharvestAfterCurrent = true
+            return
+        }
+        activeHarvestTask = Task { @MainActor [weak self] in
+            await self?.runHarvest(token: token, webView: webView)
+        }
+    }
+
+    private func takeFullBoundsSnapshot(of webView: EnhancedWKWebView) async -> WebViewSnapshotPlatformImage? {
+        guard webView.window != nil,
+              webView.bounds.width >= 2,
+              webView.bounds.height >= 2 else { return nil }
+        let configuration = WKSnapshotConfiguration()
+        configuration.rect = webView.bounds
+        configuration.afterScreenUpdates = true
+        let rawImage: WebViewSnapshotPlatformImage? = await withCheckedContinuation { continuation in
+            webView.takeSnapshot(with: configuration) { image, error in
+#if DEBUG
+                if let error {
+                    Self.debugLogger.debug("takeSnapshot failed: \(error.localizedDescription, privacy: .public)")
+                } else if let image {
+                    Self.debugLogger.debug("takeSnapshot ok size=\(Int(image.size.width))x\(Int(image.size.height))")
+                } else {
+                    Self.debugLogger.debug("takeSnapshot returned nil image")
+                }
+#endif
+                continuation.resume(returning: image)
+            }
+        }
+        guard let rawImage else { return nil }
+#if os(iOS)
+        return await rawImage.byPreparingForDisplay() ?? rawImage
+#else
+        return rawImage
+#endif
+    }
+
+    private func runHarvest(token: UInt64, webView: EnhancedWKWebView) async {
+        defer {
+            if harvestGate.generation == token {
+                activeHarvestTask = nil
+            }
+            harvestGate.finishHarvest(for: token)
+            consumePendingReharvestIfReady()
+        }
+        guard harvestGate.isCurrent(token), canBeginHarvest(in: webView) else { return }
+
+        let rawPreflight = await callAsyncJS(
+            """
+            if (typeof window.reader?.canRunSilentSnapshotHarvest !== 'function') {
+                return { ok: false, reason: 'missingReaderMethod' };
+            }
+            return window.reader.canRunSilentSnapshotHarvest();
+            """,
+            arguments: [:],
+            in: webView
+        ) as? [String: Any]
+        guard let preflight = rawPreflight, (preflight["ok"] as? Bool) == true else {
+#if DEBUG
+            let reason = (rawPreflight?["reason"] as? String) ?? "nilResult"
+            Self.debugLogger.debug("harvest preflight blocked: \(reason, privacy: .public)")
+#endif
+            return
+        }
+        guard harvestGate.isCurrent(token), canBeginHarvest(in: webView) else { return }
+
+        let packageURL = (preflight["packageURL"] as? String) ?? ""
+        let sectionIndex = (preflight["sectionIndex"] as? NSNumber)?.intValue ?? 0
+        let currentPage = (preflight["pageIndex"] as? NSNumber)?.intValue ?? 0
+        let totalPages = (preflight["totalPages"] as? NSNumber)?.intValue ?? 0
+        let liveNavHidden = (preflight["liveNavHidden"] as? Bool) ?? false
+        let presentationSignature = (preflight["presentationSignature"] as? String) ?? ""
+        let trackingSignature = (preflight["trackingSignature"] as? String) ?? ""
+        let themeBackground = (preflight["themeBackground"] as? String) ?? ""
+        guard EBookSlideSnapshotRingBuffer<WebViewSnapshotPlatformImage>.isValidReadablePage(currentPage, totalPages: totalPages) else {
+            return
+        }
+
+        let context = EBookSlideSnapshotContext(
+            packageURL: packageURL,
+            sectionIndex: sectionIndex,
+            totalPages: totalPages,
+            presentationSignature: presentationSignature,
+            viewportSize: webView.bounds.size
+        )
+        ringBuffer.invalidateIfContextChanged(context)
+        knownState = KnownState(
+            context: context,
+            pageIndex: currentPage,
+            liveNavHidden: liveNavHidden,
+            trackingSignature: trackingSignature,
+            themeBackground: themeBackground,
+            enabled: true
+        )
+
+        // Step A: Capture stationary `current` if missing or stale for liveNavHidden/trackingSignature.
+        var currentImage = ringBuffer.matchingEntry(
+            in: .current,
+            context: context,
+            pageIndex: currentPage,
+            requiredNavHidden: liveNavHidden,
+            requiredTrackingSignature: trackingSignature
+        )?.image
+
+        if currentImage == nil {
+            guard let captured = await takeFullBoundsSnapshot(of: webView) else { return }
+            guard harvestGate.isCurrent(token), canBeginHarvest(in: webView) else { return }
+            // Verify JS is still stationary on the same page before caching `current`.
+            guard let verify = await callAsyncJS(
+                """
+                if (typeof window.reader?.canRunSilentSnapshotHarvest !== 'function') return { ok: false };
+                return window.reader.canRunSilentSnapshotHarvest();
+                """,
+                arguments: [:],
+                in: webView
+            ) as? [String: Any],
+                  (verify["ok"] as? Bool) == true,
+                  (verify["packageURL"] as? String) == packageURL,
+                  (verify["sectionIndex"] as? NSNumber)?.intValue == sectionIndex,
+                  (verify["pageIndex"] as? NSNumber)?.intValue == currentPage,
+                  (verify["totalPages"] as? NSNumber)?.intValue == totalPages,
+                  (verify["liveNavHidden"] as? Bool) == liveNavHidden,
+                  (verify["presentationSignature"] as? String) == presentationSignature,
+                  (verify["trackingSignature"] as? String) == trackingSignature else {
+                if harvestGate.isCurrent(token), activeSession == nil, knownState?.enabled == true {
+                    scheduleIdleHarvest()
+                }
+                return
+            }
+            guard harvestGate.isCurrent(token) else { return }
+            let verifiedTrackingSignature = (verify["trackingSignature"] as? String) ?? trackingSignature
+            let key = EBookSlideSnapshotCacheKey(
+                context: context,
+                pageIndex: currentPage,
+                capturedNavHidden: liveNavHidden,
+                trackingSignature: verifiedTrackingSignature
+            )
+            ringBuffer.store(captured, for: key, in: .current)
+            currentImage = captured
+        }
+
+        // Step B: Raise opaque `current` curtain only when a same-section neighbor is missing.
+        let missing = ringBuffer.missingNeighborTargets(
+            currentPage: currentPage,
+            context: context,
+            requiredTrackingSignature: trackingSignature
+        )
+        guard !missing.isEmpty, let curtain = currentImage else { return }
+        guard harvestGate.isCurrent(token), canBeginHarvest(in: webView) else { return }
+
+        overlayView.showCurtain(curtain)
+        CATransaction.flush()
+
+        var enteredPeek = false
+        for target in missing {
+            guard harvestGate.isCurrent(token), canBeginHarvest(in: webView) else { break }
+            guard harvestGate.markPeekEntered(for: token) else { break }
+            enteredPeek = true
+            let peekResult = await callAsyncJS(
+                """
+                if (typeof window.reader?.beginSilentSnapshotPeek !== 'function') {
+                    return { ok: false };
+                }
+                return await window.reader.beginSilentSnapshotPeek({
+                    page: page,
+                    simulatedNavHidden: simulatedNavHidden
+                });
+                """,
+                arguments: [
+                    "page": target.pageIndex,
+                    "simulatedNavHidden": target.simulatedNavHidden,
+                ],
+                in: webView
+            ) as? [String: Any]
+            guard (peekResult?["ok"] as? Bool) == true,
+                  harvestGate.isCurrent(token),
+                  canBeginHarvest(in: webView) else {
+                break
+            }
+#if os(iOS)
+            webView.layoutIfNeeded()
+#elseif os(macOS)
+            webView.layoutSubtreeIfNeeded()
+#endif
+            guard let neighborImage = await takeFullBoundsSnapshot(of: webView) else { break }
+            guard harvestGate.isCurrent(token), canBeginHarvest(in: webView) else { break }
+            let key = EBookSlideSnapshotCacheKey(
+                context: context,
+                pageIndex: target.pageIndex,
+                capturedNavHidden: target.simulatedNavHidden,
+                trackingSignature: trackingSignature
+            )
+            ringBuffer.store(neighborImage, for: key, in: target.slot)
+#if DEBUG
+            Self.debugLogger.debug("harvest stored neighbor p=\(target.pageIndex) navHidden=\(target.simulatedNavHidden)")
+#endif
+        }
+
+        // Step D: Always restore Page k + wait 2 rAFs before lowering the curtain.
+        if enteredPeek {
+            if let existingRestore = pendingPeekRestoreTask {
+                await existingRestore.value
+            } else if harvestGate.isPeekActive {
+                triggerPeekRestoreIfNeeded()
+                if let restoreTask = pendingPeekRestoreTask {
+                    await restoreTask.value
+                }
+            } else {
+                overlayView.hideCurtain()
+            }
+        } else {
+            overlayView.hideCurtain()
+        }
+    }
+
+    private func callAsyncJS(
+        _ body: String,
+        arguments: [String: Any],
+        in webView: EnhancedWKWebView
+    ) async -> Any? {
+        try? await webView.callAsyncJavaScriptUsingCompletionHandler(
+            body,
+            arguments: arguments,
+            in: nil,
+            contentWorld: .page
+        )
+    }
+}
+
+
