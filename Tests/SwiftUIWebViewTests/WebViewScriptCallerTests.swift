@@ -3657,6 +3657,41 @@ final class WebViewScriptCallerTests: XCTestCase {
         withExtendedLifetime(host) {}
     }
 
+    func testDisablingShouldLoadFallbackOnAttachCancelsScheduledAttachFallback() async throws {
+        let navigator = WebViewNavigator()
+        let fallbackURL = try XCTUnwrap(URL(
+            string: "https://fallback.invalid/blank"
+        ))
+        navigator.attachFallbackURL = fallbackURL
+        navigator.attachFallbackDelayNanoseconds = 30_000_000
+        let webViewModel = WebView(
+            navigator: navigator,
+            state: .constant(.empty)
+        )
+        let coordinator = webViewModel.makeCoordinatorForTesting()
+        let webView = RecordingLoadWebView(
+            frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+            configuration: WKWebViewConfiguration()
+        )
+#if os(macOS)
+        let host = NSView(frame: webView.frame)
+        host.addSubview(webView)
+#elseif os(iOS)
+        let host = UIView(frame: webView.frame)
+        host.addSubview(webView)
+#endif
+
+        coordinator.setWebView(webView)
+        navigator.shouldLoadFallbackOnAttach = false
+        try await Task.sleep(nanoseconds: 80_000_000)
+
+        XCTAssertTrue(
+            webView.loadedRequests.allSatisfy { $0.url != fallbackURL },
+            "Disabling shouldLoadFallbackOnAttach must cancel an already-scheduled attach fallback load."
+        )
+        withExtendedLifetime(host) {}
+    }
+
     func testStartedAttachFallbackClearsPendingPooledContentIdentity() async throws {
         let navigator = WebViewNavigator()
         let fallbackURL = try XCTUnwrap(URL(

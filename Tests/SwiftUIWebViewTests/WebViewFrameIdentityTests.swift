@@ -162,4 +162,54 @@ final class WebViewFrameIdentityTests: XCTestCase {
         XCTAssertNil(caller.exactFrame(for: URL(string: "relative/chapter.xhtml")))
         XCTAssertNil(caller.exactFrame(for: URL(string: "https://example.invalid/relative/chapter.xhtml")))
     }
+
+    func testAddMultiTargetFramePreservesTrackedWordTargetOnSameDocumentWrapperRefresh() async throws {
+        let ready = expectation(description: "two child frame messages")
+        ready.expectedFulfillmentCount = 2
+        var childWrappers: [WKFrameInfo] = []
+        let probe = IdentityFrameProbe()
+        probe.onMessage = { message in
+            guard !message.frameInfo.isMainFrame else { return }
+            childWrappers.append(message.frameInfo)
+            ready.fulfill()
+        }
+        let configuration = WKWebViewConfiguration()
+        configuration.userContentController.add(probe, name: "identityProbe")
+        let webView = WKWebView(
+            frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+            configuration: configuration
+        )
+        defer {
+            configuration.userContentController.removeScriptMessageHandler(forName: "identityProbe")
+            withExtendedLifetime(webView) {}
+        }
+        webView.loadHTMLString("""
+            <iframe srcdoc="<script>
+                window.webkit.messageHandlers.identityProbe.postMessage('first');
+                window.webkit.messageHandlers.identityProbe.postMessage('second');
+            </script>"></iframe>
+            """, baseURL: URL(string: "https://example.invalid/fixture"))
+        await fulfillment(of: [ready], timeout: 10)
+        XCTAssertEqual(childWrappers.count, 2)
+        let firstWrapper = childWrappers[0]
+        let secondWrapper = childWrappers[1]
+        let chapterURL = try XCTUnwrap(URL(string: "ebook://book/chapter1.xhtml"))
+        let nextChapterURL = try XCTUnwrap(URL(string: "ebook://book/chapter2.xhtml"))
+        let caller = WebViewScriptCaller()
+
+        caller.addTrackedWordTargetFrame(firstWrapper, uuid: "ebook-child", canonicalURL: chapterURL)
+        XCTAssertEqual(caller.registeredTrackedWordFrameIdentities().map(\.uuid), ["ebook-child"])
+
+        // Routine message from the same iframe delivers a refreshed WKFrameInfo wrapper
+        // with the same canonical URL; tracked-word target membership must be preserved.
+        _ = caller.addMultiTargetFrame(secondWrapper, uuid: "ebook-child", canonicalURL: chapterURL)
+        let retained = caller.registeredTrackedWordFrameIdentities()
+        XCTAssertEqual(retained.map(\.uuid), ["ebook-child"])
+        XCTAssertTrue(retained.first?.frame === secondWrapper)
+
+        // Navigating the same UUID to a different canonical document via non-tracked registration
+        // must still clear tracked-word target membership.
+        _ = caller.addMultiTargetFrame(secondWrapper, uuid: "ebook-child", canonicalURL: nextChapterURL)
+        XCTAssertTrue(caller.registeredTrackedWordFrameIdentities().isEmpty)
+    }
 }

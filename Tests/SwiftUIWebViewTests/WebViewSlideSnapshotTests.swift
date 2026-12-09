@@ -579,6 +579,68 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertGreaterThan(overlay.spinnerView.layer?.zPosition ?? 0, overlay.overSheetLayer.zPosition)
         XCTAssertLessThan(overlay.spinnerView.layer?.zPosition ?? 999, overlay.edgeShadowLayer.zPosition)
         XCTAssertEqual(overlay.spinnerView.appearance?.name, .aqua)
+
+        // Verify hot-swapping neighbor image updates the correct sheet layer without clearing slide pose.
+        overlay.beginSlide(
+            direction: 1,
+            reading: .rtl,
+            kind: .sameSection,
+            currentImage: image,
+            neighborImage: nil,
+            paperColor: EBookSlideRGBA(r: 1, g: 1, b: 1, a: 1),
+            paperLiftMax: 0.0,
+            isNearBlackPaper: false
+        )
+        XCTAssertTrue(overlay.underSheetLayer.imageLayer.isHidden)
+        overlay.updateNeighborImage(image, direction: 1)
+        XCTAssertFalse(overlay.underSheetLayer.imageLayer.isHidden)
+
+        overlay.beginSlide(
+            direction: -1,
+            reading: .rtl,
+            kind: .sameSection,
+            currentImage: image,
+            neighborImage: nil,
+            paperColor: EBookSlideRGBA(r: 1, g: 1, b: 1, a: 1),
+            paperLiftMax: 0.0,
+            isNearBlackPaper: false
+        )
+        XCTAssertTrue(overlay.overSheetLayer.imageLayer.isHidden)
+        overlay.updateNeighborImage(image, direction: -1)
+        XCTAssertFalse(overlay.overSheetLayer.imageLayer.isHidden)
     }
 #endif
+
+    @MainActor
+    func testTransientHarvestPreflightFailureClassification() {
+        for transient in [
+            "busy",
+            "loading",
+            "pendingNavTransition",
+            "navTransitionInFlight",
+            "pendingTrackingRefresh",
+            "hydrationInFlight",
+            "unsettledMetrics",
+            "noDocument",
+        ] {
+            XCTAssertTrue(
+                EBookNativeSlideCoordinator.isTransientHarvestPreflightFailure(reason: transient),
+                "Expected \(transient) to retry idle harvest"
+            )
+        }
+        for nonTransient in [
+            "closed",
+            "noRenderer",
+            "notSlidePaginated",
+            "lookupPresented",
+            "sidebarOpen",
+            "endcapVisible",
+            "selectionActive",
+        ] {
+            XCTAssertFalse(
+                EBookNativeSlideCoordinator.isTransientHarvestPreflightFailure(reason: nonTransient),
+                "Expected \(nonTransient) not to trigger retry loop"
+            )
+        }
+    }
 }
