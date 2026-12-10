@@ -564,6 +564,10 @@ public struct EBookSlideSnapshotRingBuffer<Image> {
         entriesByPage.isEmpty
     }
 
+    public var cachedContext: EBookSlideSnapshotContext? {
+        entriesByPage.values.first?.key.context
+    }
+
     public init() {}
 
     public static func isValidReadablePage(_ pageIndex: Int, totalPages: Int) -> Bool {
@@ -609,10 +613,24 @@ public struct EBookSlideSnapshotRingBuffer<Image> {
         nextEntryID &+= 1
         entriesByPage[key.pageIndex] = Entry(key: key, image: image, entryID: entryID)
         lastStoredEntryID = entryID
+        let targetAnchor: Int
         if let explicitAnchor {
-            anchorPage = explicitAnchor
-        } else if anchorPage == nil {
-            anchorPage = key.pageIndex
+            targetAnchor = explicitAnchor
+        } else if let existingAnchor = anchorPage,
+                  abs(key.pageIndex - existingAnchor) <= Self.forwardLookaheadRadius {
+            targetAnchor = existingAnchor
+        } else {
+            targetAnchor = key.pageIndex
+        }
+        anchorPage = targetAnchor
+        // Bound memory on intra-chapter jumps (TOC/search/bookmark) even when store()
+        // is called directly without an explicit promote* transition.
+        let minBound = targetAnchor - Self.forwardLookaheadRadius
+        let maxBound = targetAnchor + Self.forwardLookaheadRadius
+        if entriesByPage.keys.contains(where: { $0 < minBound || $0 > maxBound }) {
+            entriesByPage = entriesByPage.filter { page, _ in
+                page >= minBound && page <= maxBound
+            }
         }
         return true
     }
@@ -629,36 +647,18 @@ public struct EBookSlideSnapshotRingBuffer<Image> {
     }
 
     public func matchingEntry(
-        in slot: Slot,
+        in _: Slot,
         context: EBookSlideSnapshotContext,
         pageIndex: Int,
         requiredNavHidden: Bool? = nil,
         requiredTrackingSignature: String? = nil
     ) -> Entry? {
-        guard Self.isValidReadablePage(pageIndex, totalPages: context.totalPages) else { return nil }
-        let candidate: Entry?
-        switch slot {
-        case .prev: candidate = prev ?? entriesByPage[pageIndex]
-        case .current: candidate = current ?? entriesByPage[pageIndex]
-        case .next: candidate = next ?? entriesByPage[pageIndex]
-        }
-        guard let candidate,
-              candidate.key.context == context,
-              candidate.key.pageIndex == pageIndex else {
-            return matchingEntry(
-                forPage: pageIndex,
-                context: context,
-                requiredNavHidden: requiredNavHidden,
-                requiredTrackingSignature: requiredTrackingSignature
-            )
-        }
-        if let requiredNavHidden, candidate.key.capturedNavHidden != requiredNavHidden {
-            return nil
-        }
-        if let requiredTrackingSignature, candidate.key.trackingSignature != requiredTrackingSignature {
-            return nil
-        }
-        return candidate
+        matchingEntry(
+            forPage: pageIndex,
+            context: context,
+            requiredNavHidden: requiredNavHidden,
+            requiredTrackingSignature: requiredTrackingSignature
+        )
     }
 
     public func matchingEntry(
@@ -682,6 +682,65 @@ public struct EBookSlideSnapshotRingBuffer<Image> {
         return candidate
     }
 
+    private static func windowBounds(
+        around page: Int,
+        preferredDirection: Int
+    ) -> (minPage: Int, maxPage: Int) {
+        let minPage = preferredDirection >= 0
+            ? page - backwardLookbehindRadius
+            : page - forwardLookaheadRadius
+        let maxPage = preferredDirection >= 0
+            ? page + forwardLookaheadRadius
+            : page + backwardLookbehindRadius
+        return (minPage, maxPage)
+    }
+
+    @discardableResult
+    private mutating func pruneEntries(
+        context: EBookSlideSnapshotContext,
+        minPage: Int,
+        maxPage: Int,
+        newAnchorPage: Int
+    ) -> [UInt64] {
+        invalidateIfContextChanged(context)
+        var evictedIDs: [UInt64] = []
+        var kept: [Int: Entry] = [:]
+        kept.reserveCapacity(entriesByPage.count)
+        for (page, entry) in entriesByPage {
+            if page >= minPage
+                && page <= maxPage
+                && entry.key.context == context
+                && Self.isValidReadablePage(page, totalPages: context.totalPages) {
+                kept[page] = entry
+            } else {
+                evictedIDs.append(entry.entryID)
+            }
+        }
+        entriesByPage = kept
+        anchorPage = Self.isValidReadablePage(newAnchorPage, totalPages: context.totalPages) ? newAnchorPage : nil
+        return evictedIDs
+    }
+
+    /// Evicts entries outside the sliding window around `newAnchorPage` for `context`,
+    /// returning the evicted `entryID`s so callers can cancel stale background display decodes.
+    @discardableResult
+    public mutating func pruneToWindow(
+        around newAnchorPage: Int,
+        context: EBookSlideSnapshotContext,
+        preferredDirection: Int = 1
+    ) -> [UInt64] {
+        let bounds = Self.windowBounds(
+            around: newAnchorPage,
+            preferredDirection: preferredDirection
+        )
+        return pruneEntries(
+            context: context,
+            minPage: bounds.minPage,
+            maxPage: bounds.maxPage,
+            newAnchorPage: newAnchorPage
+        )
+    }
+
     /// Promotes `next -> current` and `current -> prev` after a committed forward turn (`k -> k + 1`).
     /// Preserves any pre-buffered lookahead pages (`newPage + 1 ... newPage + forwardLookaheadRadius`)
     /// while evicting pages behind `newPage - 1`.
@@ -692,16 +751,12 @@ public struct EBookSlideSnapshotRingBuffer<Image> {
         newPage: Int,
         liveNavHidden: Bool
     ) -> Bool {
-        invalidateIfContextChanged(context)
-        let minPage = newPage - 1
-        let maxPage = newPage + Self.forwardLookaheadRadius
-        entriesByPage = entriesByPage.filter { page, entry in
-            page >= minPage
-                && page <= maxPage
-                && entry.key.context == context
-                && Self.isValidReadablePage(page, totalPages: context.totalPages)
-        }
-        anchorPage = Self.isValidReadablePage(newPage, totalPages: context.totalPages) ? newPage : nil
+        _ = pruneEntries(
+            context: context,
+            minPage: newPage - 1,
+            maxPage: newPage + Self.forwardLookaheadRadius,
+            newAnchorPage: newPage
+        )
         return current?.key.capturedNavHidden != liveNavHidden
     }
 
@@ -715,16 +770,12 @@ public struct EBookSlideSnapshotRingBuffer<Image> {
         newPage: Int,
         liveNavHidden: Bool
     ) -> Bool {
-        invalidateIfContextChanged(context)
-        let minPage = newPage - Self.forwardLookaheadRadius
-        let maxPage = newPage + 1
-        entriesByPage = entriesByPage.filter { page, entry in
-            page >= minPage
-                && page <= maxPage
-                && entry.key.context == context
-                && Self.isValidReadablePage(page, totalPages: context.totalPages)
-        }
-        anchorPage = Self.isValidReadablePage(newPage, totalPages: context.totalPages) ? newPage : nil
+        _ = pruneEntries(
+            context: context,
+            minPage: newPage - Self.forwardLookaheadRadius,
+            maxPage: newPage + 1,
+            newAnchorPage: newPage
+        )
         return current?.key.capturedNavHidden != liveNavHidden
     }
 
@@ -738,20 +789,11 @@ public struct EBookSlideSnapshotRingBuffer<Image> {
         liveNavHidden: Bool,
         preferredDirection: Int = 1
     ) -> Bool {
-        invalidateIfContextChanged(context)
-        let minPage = preferredDirection >= 0
-            ? newPage - Self.backwardLookbehindRadius
-            : newPage - Self.forwardLookaheadRadius
-        let maxPage = preferredDirection >= 0
-            ? newPage + Self.forwardLookaheadRadius
-            : newPage + Self.backwardLookbehindRadius
-        entriesByPage = entriesByPage.filter { page, entry in
-            page >= minPage
-                && page <= maxPage
-                && entry.key.context == context
-                && Self.isValidReadablePage(page, totalPages: context.totalPages)
-        }
-        anchorPage = Self.isValidReadablePage(newPage, totalPages: context.totalPages) ? newPage : nil
+        _ = pruneToWindow(
+            around: newPage,
+            context: context,
+            preferredDirection: preferredDirection
+        )
         return current?.key.capturedNavHidden != liveNavHidden
     }
 
@@ -1536,6 +1578,7 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         let endTimeMs: Double
         let samples: [RawSample]
         let cancelled: Bool
+        let rejectedAsVerticalOrDelayed: Bool
         var consumedForBegin: Bool = false
     }
 
@@ -1597,13 +1640,96 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
 
     internal func evaluateHorizontalClaimLatch(dx: CGFloat, dy: CGFloat, nowUptime: CFTimeInterval) {
         guard !touchRejectedAsVerticalOrDelayed, !touchClaimedAsHorizontal else { return }
-        guard hypot(dx, dy) >= 8 else { return }
         let elapsed = nowUptime - touchStartUptime
-        if abs(dy) >= abs(dx) || elapsed > Self.maxTouchClaimDelaySeconds {
+        if elapsed > Self.maxTouchClaimDelaySeconds {
+            touchRejectedAsVerticalOrDelayed = true
+            return
+        }
+        guard hypot(dx, dy) >= 8 else { return }
+        if abs(dy) >= abs(dx) {
             touchRejectedAsVerticalOrDelayed = true
         } else {
             touchClaimedAsHorizontal = true
         }
+    }
+
+    private func beginTrackedTouch(
+        id: ObjectIdentifier,
+        x: CGFloat,
+        y: CGFloat,
+        timeMs: Double,
+        startUptime: CFTimeInterval,
+        startEpochMs: Double
+    ) {
+        trackedTouchID = id
+        startX = x
+        latestX = x
+        startY = y
+        latestY = y
+        maxAbsDeltaX = 0
+        maxAbsDeltaY = 0
+        startTimeMs = timeMs
+        touchStartUptime = startUptime
+        touchStartEpochMs = startEpochMs
+        touchRejectedAsVerticalOrDelayed = false
+        touchClaimedAsHorizontal = false
+        lastEndedTouch = nil
+        samples = [RawSample(x: x, timeMs: timeMs)]
+        onTouchesBegan?()
+    }
+
+    private func updateTrackedTouch(
+        x: CGFloat,
+        y: CGFloat,
+        timeMs: Double,
+        nowUptime: CFTimeInterval
+    ) {
+        latestX = x
+        latestY = y
+        maxAbsDeltaX = max(maxAbsDeltaX, abs(x - startX))
+        maxAbsDeltaY = max(maxAbsDeltaY, abs(y - startY))
+        evaluateHorizontalClaimLatch(dx: x - startX, dy: y - startY, nowUptime: nowUptime)
+        recordSample(x: x, timeMs: timeMs)
+        onTouchMoved?(x, timeMs)
+    }
+
+    private func finishTrackedTouch(
+        x: CGFloat,
+        y: CGFloat,
+        timeMs: Double,
+        nowUptime: CFTimeInterval,
+        cancelled: Bool
+    ) {
+        defer {
+            touchStartUptime = 0
+            touchStartEpochMs = 0
+            touchRejectedAsVerticalOrDelayed = false
+            touchClaimedAsHorizontal = false
+        }
+        latestX = x
+        latestY = y
+        maxAbsDeltaX = max(maxAbsDeltaX, abs(x - startX))
+        maxAbsDeltaY = max(maxAbsDeltaY, abs(y - startY))
+        evaluateHorizontalClaimLatch(dx: x - startX, dy: y - startY, nowUptime: nowUptime)
+        if let last = samples.last, abs(x - last.x) > 1.5 {
+            recordSample(x: x, timeMs: timeMs)
+        }
+        lastEndedTouch = EndedTouchSnapshot(
+            startX: startX,
+            endX: x,
+            startY: startY,
+            endY: y,
+            maxAbsDeltaX: maxAbsDeltaX,
+            maxAbsDeltaY: maxAbsDeltaY,
+            endTimeMs: timeMs,
+            samples: samples,
+            cancelled: cancelled,
+            rejectedAsVerticalOrDelayed: touchRejectedAsVerticalOrDelayed
+        )
+        trackedTouchID = nil
+        maxAbsDeltaX = 0
+        maxAbsDeltaY = 0
+        onTouchEnded?(x, timeMs, cancelled)
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
@@ -1629,24 +1755,14 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         }
         guard !suppressUntilAllTouchesEnd, trackedTouchID == nil, let touch = touches.first, let view else { return }
         let location = touch.location(in: view)
-        let x = location.x
-        let y = location.y
-        let timeMs = event.timestamp * 1000.0
-        trackedTouchID = ObjectIdentifier(touch)
-        startX = x
-        latestX = x
-        startY = y
-        latestY = y
-        maxAbsDeltaX = 0
-        maxAbsDeltaY = 0
-        startTimeMs = timeMs
-        touchStartUptime = CACurrentMediaTime()
-        touchStartEpochMs = Date().timeIntervalSince1970 * 1000.0
-        touchRejectedAsVerticalOrDelayed = false
-        touchClaimedAsHorizontal = false
-        lastEndedTouch = nil
-        samples = [RawSample(x: x, timeMs: timeMs)]
-        onTouchesBegan?()
+        beginTrackedTouch(
+            id: ObjectIdentifier(touch),
+            x: location.x,
+            y: location.y,
+            timeMs: event.timestamp * 1000.0,
+            startUptime: CACurrentMediaTime(),
+            startEpochMs: Date().timeIntervalSince1970 * 1000.0
+        )
     }
 
     private func adoptSingleRemainingTouchIfNeeded(from event: UIEvent) {
@@ -1660,24 +1776,14 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         guard !suppressUntilAllTouchesEnd, trackedTouchID == nil, let view else { return }
         guard remaining.count == 1, let touch = remaining.first else { return }
         let location = touch.location(in: view)
-        let x = location.x
-        let y = location.y
-        let timeMs = event.timestamp * 1000.0
-        trackedTouchID = ObjectIdentifier(touch)
-        startX = x
-        latestX = x
-        startY = y
-        latestY = y
-        maxAbsDeltaX = 0
-        maxAbsDeltaY = 0
-        startTimeMs = timeMs
-        touchStartUptime = CACurrentMediaTime()
-        touchStartEpochMs = Date().timeIntervalSince1970 * 1000.0
-        touchRejectedAsVerticalOrDelayed = false
-        touchClaimedAsHorizontal = false
-        lastEndedTouch = nil
-        samples = [RawSample(x: x, timeMs: timeMs)]
-        onTouchesBegan?()
+        beginTrackedTouch(
+            id: ObjectIdentifier(touch),
+            x: location.x,
+            y: location.y,
+            timeMs: event.timestamp * 1000.0,
+            startUptime: CACurrentMediaTime(),
+            startEpochMs: Date().timeIntervalSince1970 * 1000.0
+        )
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
@@ -1688,16 +1794,12 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         guard let trackedTouchID, let view,
               let touch = touches.first(where: { ObjectIdentifier($0) == trackedTouchID }) else { return }
         let location = touch.location(in: view)
-        let x = location.x
-        let y = location.y
-        let timeMs = event.timestamp * 1000.0
-        latestX = x
-        latestY = y
-        maxAbsDeltaX = max(maxAbsDeltaX, abs(x - startX))
-        maxAbsDeltaY = max(maxAbsDeltaY, abs(y - startY))
-        evaluateHorizontalClaimLatch(dx: x - startX, dy: y - startY, nowUptime: CACurrentMediaTime())
-        recordSample(x: x, timeMs: timeMs)
-        onTouchMoved?(x, timeMs)
+        updateTrackedTouch(
+            x: location.x,
+            y: location.y,
+            timeMs: event.timestamp * 1000.0,
+            nowUptime: CACurrentMediaTime()
+        )
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
@@ -1733,48 +1835,29 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
     private func finishTouch(_ touches: Set<UITouch>, event: UIEvent, cancelled: Bool) {
         guard let trackedTouchID,
               let touch = touches.first(where: { ObjectIdentifier($0) == trackedTouchID }) else { return }
-        defer {
-            touchStartUptime = 0
-            touchStartEpochMs = 0
-            touchRejectedAsVerticalOrDelayed = false
-            touchClaimedAsHorizontal = false
-        }
         let timeMs = event.timestamp * 1000.0
         guard let view else {
             self.trackedTouchID = nil
             self.maxAbsDeltaX = 0
             self.maxAbsDeltaY = 0
+            self.touchStartUptime = 0
+            self.touchStartEpochMs = 0
+            self.touchRejectedAsVerticalOrDelayed = false
+            self.touchClaimedAsHorizontal = false
             onTouchEnded?(latestX, timeMs, true)
             return
         }
         let location = touch.location(in: view)
-        let x = location.x
-        let y = location.y
-        latestX = x
-        latestY = y
-        maxAbsDeltaX = max(maxAbsDeltaX, abs(x - startX))
-        maxAbsDeltaY = max(maxAbsDeltaY, abs(y - startY))
-        evaluateHorizontalClaimLatch(dx: x - startX, dy: y - startY, nowUptime: CACurrentMediaTime())
-        if let last = samples.last, abs(x - last.x) > 1.5 {
-            recordSample(x: x, timeMs: timeMs)
-        }
-        lastEndedTouch = EndedTouchSnapshot(
-            startX: startX,
-            endX: x,
-            startY: startY,
-            endY: y,
-            maxAbsDeltaX: maxAbsDeltaX,
-            maxAbsDeltaY: maxAbsDeltaY,
-            endTimeMs: timeMs,
-            samples: samples,
+        finishTrackedTouch(
+            x: location.x,
+            y: location.y,
+            timeMs: timeMs,
+            nowUptime: CACurrentMediaTime(),
             cancelled: cancelled
         )
-        self.trackedTouchID = nil
-        self.maxAbsDeltaX = 0
-        self.maxAbsDeltaY = 0
-        onTouchEnded?(x, timeMs, cancelled)
     }
 
+#if DEBUG
     internal func beginSyntheticTouchForTesting(
         x: CGFloat,
         y: CGFloat,
@@ -1783,21 +1866,14 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         startEpochMs: Double = Date().timeIntervalSince1970 * 1000.0
     ) {
         suppressUntilAllTouchesEnd = false
-        trackedTouchID = ObjectIdentifier(self)
-        startX = x
-        latestX = x
-        startY = y
-        latestY = y
-        maxAbsDeltaX = 0
-        maxAbsDeltaY = 0
-        startTimeMs = timeMs
-        touchStartUptime = startUptime
-        touchStartEpochMs = startEpochMs
-        touchRejectedAsVerticalOrDelayed = false
-        touchClaimedAsHorizontal = false
-        lastEndedTouch = nil
-        samples = [RawSample(x: x, timeMs: timeMs)]
-        onTouchesBegan?()
+        beginTrackedTouch(
+            id: ObjectIdentifier(self),
+            x: x,
+            y: y,
+            timeMs: timeMs,
+            startUptime: startUptime,
+            startEpochMs: startEpochMs
+        )
     }
 
     internal func moveSyntheticTouchForTesting(
@@ -1807,13 +1883,7 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         nowUptime: CFTimeInterval = CACurrentMediaTime()
     ) {
         guard trackedTouchID != nil else { return }
-        latestX = x
-        latestY = y
-        maxAbsDeltaX = max(maxAbsDeltaX, abs(x - startX))
-        maxAbsDeltaY = max(maxAbsDeltaY, abs(y - startY))
-        evaluateHorizontalClaimLatch(dx: x - startX, dy: y - startY, nowUptime: nowUptime)
-        recordSample(x: x, timeMs: timeMs)
-        onTouchMoved?(x, timeMs)
+        updateTrackedTouch(x: x, y: y, timeMs: timeMs, nowUptime: nowUptime)
     }
 
     internal func endSyntheticTouchForTesting(
@@ -1824,36 +1894,15 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         cancelled: Bool = false
     ) {
         guard trackedTouchID != nil else { return }
-        defer {
-            touchStartUptime = 0
-            touchStartEpochMs = 0
-            touchRejectedAsVerticalOrDelayed = false
-            touchClaimedAsHorizontal = false
-        }
-        latestX = x
-        latestY = y
-        maxAbsDeltaX = max(maxAbsDeltaX, abs(x - startX))
-        maxAbsDeltaY = max(maxAbsDeltaY, abs(y - startY))
-        evaluateHorizontalClaimLatch(dx: x - startX, dy: y - startY, nowUptime: nowUptime)
-        if let last = samples.last, abs(x - last.x) > 1.5 {
-            recordSample(x: x, timeMs: timeMs)
-        }
-        lastEndedTouch = EndedTouchSnapshot(
-            startX: startX,
-            endX: x,
-            startY: startY,
-            endY: y,
-            maxAbsDeltaX: maxAbsDeltaX,
-            maxAbsDeltaY: maxAbsDeltaY,
-            endTimeMs: timeMs,
-            samples: samples,
+        finishTrackedTouch(
+            x: x,
+            y: y,
+            timeMs: timeMs,
+            nowUptime: nowUptime,
             cancelled: cancelled
         )
-        trackedTouchID = nil
-        maxAbsDeltaX = 0
-        maxAbsDeltaY = 0
-        onTouchEnded?(x, timeMs, cancelled)
     }
+#endif
 
     func recentEndedTouch(
         withinMs maxAgeMs: Double = 250,
@@ -1861,6 +1910,7 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         includeConsumed: Bool = false
     ) -> EndedTouchSnapshot? {
         guard let snapshot = lastEndedTouch,
+              !snapshot.rejectedAsVerticalOrDelayed,
               (includeConsumed || !snapshot.consumedForBegin),
               snapshot.maxAbsDeltaX >= minimumHorizontalTravel else { return nil }
         let nowMs = CACurrentMediaTime() * 1000.0
@@ -2624,10 +2674,16 @@ final class EBookNativeSlideCoordinator {
     nonisolated(unsafe) private var displayLink: CADisplayLink?
     private var idleHarvestTask: Task<Void, Never>?
     private var activeHarvestTask: Task<Void, Never>?
+    private struct PendingClearJSDeferredSwipe {
+        let maxTouchStartEpochMs: Double?
+        let suppressActivePointer: Bool
+    }
+
     private var pendingPeekRestoreTask: Task<Void, Never>?
     private var pendingBeginSnapshotTask: Task<Void, Never>?
     private var pendingTouchNeighborSnapshotTask: Task<Void, Never>?
     private var clearJSDeferredSwipeTask: Task<Void, Never>?
+    private var pendingClearJSDeferredSwipe: PendingClearJSDeferredSwipe?
     private var displayPreparationTasks: [UInt64: Task<Void, Never>] = [:]
     private var activeTouchPeekCurtainImage: WebViewSnapshotPlatformImage?
     private var pendingBeginAfterProtectedCommit: PendingBeginRequest?
@@ -2736,9 +2792,7 @@ final class EBookNativeSlideCoordinator {
             ) { [weak self] _ in
                 Task { @MainActor in
                     guard let self else { return }
-                    if let session = self.activeSession, !session.isProtectedFromCancellation {
-                        self.cancelSessionAndNotifyJS(seq: session.seq, notifyJS: true)
-                    }
+                    self.cancelOrRestoreActiveSessionForInterruption()
                     self.invalidateAndPurge(reason: "didHide", rescheduleHarvest: false)
                 }
             }
@@ -2792,6 +2846,40 @@ final class EBookNativeSlideCoordinator {
         displayPreparationTasks.removeAll()
     }
 
+    private func cancelDisplayPreparationTasks(for entryIDs: [UInt64]) {
+        for entryID in entryIDs {
+            displayPreparationTasks.removeValue(forKey: entryID)?.cancel()
+        }
+    }
+
+    private func markDeferredPurgeForActiveSession() {
+        if !pendingPurgeAfterActiveSession {
+            pendingRescheduleAfterActiveSession = true
+        }
+        pendingPurgeAfterActiveSession = true
+    }
+
+    private func resolvedSectionEdges(
+        from payload: [String: Any]?,
+        sectionIndex: Int?,
+        totalPages: Int? = nil
+    ) -> (hasPrevSection: Bool, hasNextSection: Bool) {
+        let matchingState: KnownState? = {
+            guard let state = knownState,
+                  let sectionIndex,
+                  state.context.sectionIndex == sectionIndex else {
+                return nil
+            }
+            if let totalPages, state.context.totalPages != totalPages {
+                return nil
+            }
+            return state
+        }()
+        let hasPrev = (payload?["hasPrevSection"] as? Bool) ?? matchingState?.hasPrevSection ?? false
+        let hasNext = (payload?["hasNextSection"] as? Bool) ?? matchingState?.hasNextSection ?? false
+        return (hasPrev, hasNext)
+    }
+
     private func purgeRingBuffer() {
         cancelDisplayPreparationTasks()
         ringBuffer.purgeAll()
@@ -2819,6 +2907,7 @@ final class EBookNativeSlideCoordinator {
         pendingTouchNeighborSnapshotTask = nil
         clearJSDeferredSwipeTask?.cancel()
         clearJSDeferredSwipeTask = nil
+        pendingClearJSDeferredSwipe = nil
         activeTouchPeekCurtainImage = nil
         safetyTimeoutTask?.cancel()
         safetyTimeoutTask = nil
@@ -2939,19 +3028,25 @@ final class EBookNativeSlideCoordinator {
                (seq == nil || seq == pending.seq) {
                 pendingBeginAfterProtectedCommit = nil
             }
+            if seq == nil && force {
+                clearCommitPipelineState()
+            }
             if let session = activeSession,
                (seq == nil || seq == session.seq) {
                 let canCancelUntargeted = seq == nil
                     && (force || (!session.isNativeChained && inFlightJSCommitTask == nil && pendingChainedCommit == nil))
                 let canCancelTargeted = seq != nil && !session.isProtectedFromCancellation
                 if canCancelUntargeted || canCancelTargeted {
-                    if canCancelUntargeted && force {
-                        clearCommitPipelineState()
-                    }
                     let allowHarvest = endActiveSession(hideOverlay: true)
                     if allowHarvest, knownState?.enabled == true {
                         scheduleIdleHarvest()
                     }
+                }
+            } else if seq == nil && force {
+                overlayView.hideSlideLayers()
+                let allowHarvest = drainPendingPurgeIfIdle()
+                if allowHarvest, knownState?.enabled == true {
+                    scheduleIdleHarvest()
                 }
             }
         case "coverSettled":
@@ -2995,8 +3090,9 @@ final class EBookNativeSlideCoordinator {
         let themeBackground = (body["themeBackground"] as? String) ?? ""
         let reading = (body["reading"] as? String).flatMap(EBookSlideReadingDirection.init(rawValue:))
             ?? knownState?.reading ?? .ltr
-        let hasPrevSection = (body["hasPrevSection"] as? Bool) ?? knownState?.hasPrevSection ?? false
-        let hasNextSection = (body["hasNextSection"] as? Bool) ?? knownState?.hasNextSection ?? false
+        let sectionEdges = resolvedSectionEdges(from: body, sectionIndex: sectionIndex)
+        let hasPrevSection = sectionEdges.hasPrevSection
+        let hasNextSection = sectionEdges.hasNextSection
         let context = EBookSlideSnapshotContext(
             packageURL: packageURL,
             sectionIndex: sectionIndex,
@@ -3004,42 +3100,57 @@ final class EBookNativeSlideCoordinator {
             presentationSignature: presentationSignature,
             viewportSize: webView.bounds.size
         )
-        ringBuffer.invalidateIfContextChanged(context)
-        if ringBuffer.isEmpty {
-            cancelDisplayPreparationTasks()
-        }
-        knownState = KnownState(
-            context: context,
-            pageIndex: pageIndex,
-            liveNavHidden: liveNavHidden,
-            trackingSignature: trackingSignature,
-            themeBackground: themeBackground,
-            enabled: true,
-            reading: reading,
-            hasPrevSection: hasPrevSection,
-            hasNextSection: hasNextSection
-        )
-        let needsCurrent = ringBuffer.matchingEntry(
-            forPage: pageIndex,
-            context: context,
-            requiredNavHidden: liveNavHidden,
-            requiredTrackingSignature: trackingSignature
-        ) == nil
-        let missingTargets = ringBuffer.missingWindowTargets(
-            currentPage: pageIndex,
-            context: context,
-            preferredDirection: preferredHarvestDirection,
-            requiredTrackingSignature: trackingSignature
-        )
-        if activeSession == nil && inFlightJSCommitTask == nil && pendingChainedCommit == nil && (needsCurrent || !missingTargets.isEmpty) {
-            harvestPreflightRetryCount = 0
-            let useLookaheadDelay = !needsCurrent
-                && knownState.map(hasImmediatePreferredTargetCached(for:)) == true
-            scheduleIdleHarvest(
-                delayNanoseconds: useLookaheadDelay
-                    ? Self.postTurnLookaheadHarvestDelayNanoseconds
-                    : Self.idleHarvestDelayNanoseconds
+        let isIdle = activeSession == nil && inFlightJSCommitTask == nil && pendingChainedCommit == nil
+        if isIdle {
+            let evictedEntryIDs = ringBuffer.pruneToWindow(
+                around: pageIndex,
+                context: context,
+                preferredDirection: preferredHarvestDirection
             )
+            if ringBuffer.isEmpty {
+                cancelDisplayPreparationTasks()
+            } else if !evictedEntryIDs.isEmpty {
+                cancelDisplayPreparationTasks(for: evictedEntryIDs)
+            }
+            knownState = KnownState(
+                context: context,
+                pageIndex: pageIndex,
+                liveNavHidden: liveNavHidden,
+                trackingSignature: trackingSignature,
+                themeBackground: themeBackground,
+                enabled: true,
+                reading: reading,
+                hasPrevSection: hasPrevSection,
+                hasNextSection: hasNextSection
+            )
+            let needsCurrent = ringBuffer.matchingEntry(
+                forPage: pageIndex,
+                context: context,
+                requiredNavHidden: liveNavHidden,
+                requiredTrackingSignature: trackingSignature
+            ) == nil
+            let missingTargets = ringBuffer.missingWindowTargets(
+                currentPage: pageIndex,
+                context: context,
+                preferredDirection: preferredHarvestDirection,
+                requiredTrackingSignature: trackingSignature
+            )
+            if needsCurrent || !missingTargets.isEmpty {
+                harvestPreflightRetryCount = 0
+                let useLookaheadDelay = !needsCurrent
+                    && knownState.map(hasImmediatePreferredTargetCached(for:)) == true
+                scheduleIdleHarvest(
+                    delayNanoseconds: useLookaheadDelay
+                        ? Self.postTurnLookaheadHarvestDelayNanoseconds
+                        : Self.idleHarvestDelayNanoseconds
+                )
+            }
+        } else {
+            let knownContextDiffers = knownState.map { $0.context != context } ?? false
+            let ringBufferContextDiffers = ringBuffer.cachedContext.map { $0 != context } ?? false
+            if knownContextDiffers || ringBufferContextDiffers {
+                markDeferredPurgeForActiveSession()
+            }
         }
     }
 
@@ -3066,8 +3177,13 @@ final class EBookNativeSlideCoordinator {
             }
             return state
         }()
-        let hasPrevSection = (body["hasPrevSection"] as? Bool) ?? matchingKnownState?.hasPrevSection ?? false
-        let hasNextSection = (body["hasNextSection"] as? Bool) ?? matchingKnownState?.hasNextSection ?? false
+        let sectionEdges = resolvedSectionEdges(
+            from: body,
+            sectionIndex: sectionIndex,
+            totalPages: totalPages
+        )
+        let hasPrevSection = sectionEdges.hasPrevSection
+        let hasNextSection = sectionEdges.hasNextSection
         let isTouchHint = (body["isTouch"] as? Bool) ?? true
         let isDeferredTouchFlick = (body["deferredTouchFlick"] as? Bool) ?? false
         let initialProgress = (body["progress"] as? NSNumber)?.doubleValue ?? 0
@@ -3739,18 +3855,26 @@ final class EBookNativeSlideCoordinator {
 
     private func fireClearJSDeferredSwipe(
         in webView: EnhancedWKWebView,
-        maxTouchStartEpochMs: Double?
+        maxTouchStartEpochMs: Double?,
+        suppressActivePointer: Bool = true
     ) {
         clearJSDeferredSwipeTask?.cancel()
         clearJSDeferredSwipeTask = nil
+        pendingClearJSDeferredSwipe = nil
         guard host?.isWebViewUnloaded == false else { return }
+        let pending = PendingClearJSDeferredSwipe(
+            maxTouchStartEpochMs: maxTouchStartEpochMs,
+            suppressActivePointer: suppressActivePointer
+        )
+        pendingClearJSDeferredSwipe = pending
         let epochArg: Any = (maxTouchStartEpochMs?.isFinite == true) ? maxTouchStartEpochMs! : NSNull()
         clearJSDeferredSwipeTask = Task { @MainActor [weak self, weak webView] in
             guard let self, let webView, !Task.isCancelled, self.host?.isWebViewUnloaded == false else { return }
+            self.pendingClearJSDeferredSwipe = nil
             _ = await self.callAsyncJS(
                 """
                 if (typeof window.reader?.view?.renderer?.clearDeferredSlideSwipe === 'function') {
-                    const opts = { suppressActivePointer: true };
+                    const opts = { suppressActivePointer: suppressActivePointer };
                     if (typeof maxTouchStartEpochMs === 'number') {
                         opts.maxTouchStartEpochMs = maxTouchStartEpochMs;
                     }
@@ -3758,7 +3882,10 @@ final class EBookNativeSlideCoordinator {
                 }
                 return null;
                 """,
-                arguments: ["maxTouchStartEpochMs": epochArg],
+                arguments: [
+                    "maxTouchStartEpochMs": epochArg,
+                    "suppressActivePointer": suppressActivePointer,
+                ],
                 in: webView
             )
         }
@@ -3766,8 +3893,21 @@ final class EBookNativeSlideCoordinator {
 
     private func handleTouchesBegan() {
         currentTouchOwnedByNativeChain = false
-        clearJSDeferredSwipeTask?.cancel()
-        clearJSDeferredSwipeTask = nil
+        if let pending = pendingClearJSDeferredSwipe, pending.suppressActivePointer {
+            // Downgrade any unsent clear for a previous touch so it still clears JS's stale
+            // deferred flick (bounded by maxTouchStartEpochMs) without suppressing this new touch.
+            if let webView = host?.webView {
+                fireClearJSDeferredSwipe(
+                    in: webView,
+                    maxTouchStartEpochMs: pending.maxTouchStartEpochMs,
+                    suppressActivePointer: false
+                )
+            } else {
+                clearJSDeferredSwipeTask?.cancel()
+                clearJSDeferredSwipeTask = nil
+                pendingClearJSDeferredSwipe = nil
+            }
+        }
         idleHarvestTask?.cancel()
         idleHarvestTask = nil
         if let session = activeSession,
@@ -3911,6 +4051,9 @@ final class EBookNativeSlideCoordinator {
             activeHarvestTask?.cancel()
             activeHarvestTask = nil
             if needsRestore {
+                if overlayView.curtainImage == nil, let touchPeekCurtain = activeTouchPeekCurtainImage {
+                    overlayView.showCurtain(touchPeekCurtain)
+                }
                 triggerPeekRestoreIfNeeded()
             }
         }
@@ -3918,7 +4061,9 @@ final class EBookNativeSlideCoordinator {
         pendingBeginSnapshotTask = nil
         pendingTouchNeighborSnapshotTask?.cancel()
         pendingTouchNeighborSnapshotTask = nil
-        activeTouchPeekCurtainImage = nil
+        if pendingPeekRestoreTask == nil {
+            activeTouchPeekCurtainImage = nil
+        }
         safetyTimeoutTask?.cancel()
         safetyTimeoutTask = nil
         stopDisplayLink()
@@ -4580,18 +4725,24 @@ final class EBookNativeSlideCoordinator {
         let moved = (result?["moved"] as? Bool) ?? false
         let reading = (result?["reading"] as? String).flatMap(EBookSlideReadingDirection.init(rawValue:))
             ?? knownState?.reading ?? .ltr
-        let hasPrevSection = (result?["hasPrevSection"] as? Bool) ?? knownState?.hasPrevSection ?? false
-        let hasNextSection = (result?["hasNextSection"] as? Bool) ?? knownState?.hasNextSection ?? false
         let liveNavHidden = (result?["liveNavHidden"] as? Bool) ?? (direction > 0)
         let reportedSection = (result?["sectionIndex"] as? NSNumber)?.intValue
         let reportedPage = (result?["pageIndex"] as? NSNumber)?.intValue
         let reportedTotalPages = (result?["totalPages"] as? NSNumber)?.intValue
+        let sectionEdges = resolvedSectionEdges(
+            from: result,
+            sectionIndex: reportedSection ?? commitContext?.sectionIndex
+        )
+        let hasPrevSection = sectionEdges.hasPrevSection
+        let hasNextSection = sectionEdges.hasNextSection
 
         guard committed else { return }
 
         if kind == .crossChapter {
             if shouldUpdateRingBuffer {
                 purgeRingBuffer()
+            } else {
+                markDeferredPurgeForActiveSession()
             }
             if let existing = knownState,
                let sectionIndex = reportedSection,
@@ -4626,6 +4777,8 @@ final class EBookNativeSlideCoordinator {
             if !sectionMatchesContext {
                 if shouldUpdateRingBuffer {
                     purgeRingBuffer()
+                } else {
+                    markDeferredPurgeForActiveSession()
                 }
                 if let existing = knownState,
                    let sectionIndex = reportedSection,
@@ -4672,16 +4825,20 @@ final class EBookNativeSlideCoordinator {
                     hasPrevSection: hasPrevSection,
                     hasNextSection: hasNextSection
                 )
-            } else if !moved, shouldUpdateRingBuffer {
+            } else if !moved {
                 if ok,
                    let actualPage = reportedPage,
                    let ctx = commitContext {
-                    ringBuffer.promoteToPage(
-                        actualPage,
-                        context: ctx,
-                        liveNavHidden: liveNavHidden,
-                        preferredDirection: direction
-                    )
+                    if shouldUpdateRingBuffer {
+                        ringBuffer.promoteToPage(
+                            actualPage,
+                            context: ctx,
+                            liveNavHidden: liveNavHidden,
+                            preferredDirection: direction
+                        )
+                    } else if actualPage != expectedTargetPage {
+                        markDeferredPurgeForActiveSession()
+                    }
                     knownState = KnownState(
                         context: ctx,
                         pageIndex: actualPage,
@@ -4693,8 +4850,10 @@ final class EBookNativeSlideCoordinator {
                         hasPrevSection: hasPrevSection,
                         hasNextSection: hasNextSection
                     )
-                } else {
+                } else if shouldUpdateRingBuffer {
                     purgeRingBuffer()
+                } else {
+                    markDeferredPurgeForActiveSession()
                 }
             }
         }
@@ -5130,8 +5289,9 @@ final class EBookNativeSlideCoordinator {
         let themeBackground = (preflight["themeBackground"] as? String) ?? ""
         let reading = (preflight["reading"] as? String).flatMap(EBookSlideReadingDirection.init(rawValue:))
             ?? knownState?.reading ?? .ltr
-        let hasPrevSection = (preflight["hasPrevSection"] as? Bool) ?? knownState?.hasPrevSection ?? false
-        let hasNextSection = (preflight["hasNextSection"] as? Bool) ?? knownState?.hasNextSection ?? false
+        let sectionEdges = resolvedSectionEdges(from: preflight, sectionIndex: sectionIndex)
+        let hasPrevSection = sectionEdges.hasPrevSection
+        let hasNextSection = sectionEdges.hasNextSection
         guard EBookSlideSnapshotRingBuffer<WebViewSnapshotPlatformImage>.isValidReadablePage(currentPage, totalPages: totalPages) else {
             return
         }
@@ -5143,9 +5303,15 @@ final class EBookNativeSlideCoordinator {
             presentationSignature: presentationSignature,
             viewportSize: webView.bounds.size
         )
-        ringBuffer.invalidateIfContextChanged(context)
+        let evictedEntryIDs = ringBuffer.pruneToWindow(
+            around: currentPage,
+            context: context,
+            preferredDirection: preferredHarvestDirection
+        )
         if ringBuffer.isEmpty {
             cancelDisplayPreparationTasks()
+        } else if !evictedEntryIDs.isEmpty {
+            cancelDisplayPreparationTasks(for: evictedEntryIDs)
         }
         knownState = KnownState(
             context: context,
@@ -5299,12 +5465,20 @@ final class EBookNativeSlideCoordinator {
         )
     }
 
+#if DEBUG
     internal var activeSessionSeqForTesting: Int? { activeSession?.seq }
     internal var activeSessionKindForTesting: EBookSlideKind? { activeSession?.kind }
     internal var activeSessionIsNativeChainedForTesting: Bool { activeSession?.isNativeChained ?? false }
     internal var activeSessionHasPrevSectionForTesting: Bool? { activeSession?.hasPrevSection }
     internal var activeSessionHasNextSectionForTesting: Bool? { activeSession?.hasNextSection }
+    internal var knownStatePageIndexForTesting: Int? { knownState?.pageIndex }
+    internal var knownStateHasPrevSectionForTesting: Bool? { knownState?.hasPrevSection }
+    internal var knownStateHasNextSectionForTesting: Bool? { knownState?.hasNextSection }
+    internal var ringBufferCachedPageCountForTesting: Int { ringBuffer.cachedPageCount }
     internal var isPendingPurgeAfterActiveSessionForTesting: Bool { pendingPurgeAfterActiveSession }
+    internal var hasCommitPipelineWorkForTesting: Bool {
+        inFlightJSCommitTask != nil || pendingChainedCommit != nil
+    }
 
     internal func storeSnapshotForTesting(
         _ image: WebViewSnapshotPlatformImage,
@@ -5323,6 +5497,50 @@ final class EBookNativeSlideCoordinator {
             _ = harvestGate.markPeekEntered(for: token)
         }
     }
+
+    internal func seedPendingChainedCommitForTesting(
+        sessionSeq: Int = -99,
+        sectionIndex: Int = 0,
+        targetPage: Int = 2,
+        direction: Int = 1,
+        kind: EBookSlideKind = .sameSection
+    ) {
+        pendingChainedCommit = PendingChainedCommit(
+            sessionSeq: sessionSeq,
+            sectionIndex: sectionIndex,
+            targetPage: targetPage,
+            direction: direction,
+            kind: kind,
+            context: knownState?.context
+        )
+    }
+
+    internal func finishInFlightCommitTaskForTesting() {
+        inFlightJSCommitTask?.cancel()
+        inFlightJSCommitTask = nil
+        inFlightJSCommitID = nil
+    }
+
+    internal func applyJSCommitResultForTesting(
+        _ result: [String: Any]?,
+        committed: Bool,
+        kind: EBookSlideKind,
+        direction: Int,
+        expectedTargetPage: Int,
+        commitContext: EBookSlideSnapshotContext?,
+        shouldUpdateRingBuffer: Bool
+    ) {
+        applyJSCommitResult(
+            result,
+            committed: committed,
+            kind: kind,
+            direction: direction,
+            expectedTargetPage: expectedTargetPage,
+            commitContext: commitContext,
+            shouldUpdateRingBuffer: shouldUpdateRingBuffer
+        )
+    }
+#endif
 }
 
 

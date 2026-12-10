@@ -772,6 +772,48 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertEqual(buffer.matchingEntry(forPage: 4, context: ctx)?.image, "decoded-p4-v3")
     }
 
+    func testIntraChapterJumpEvictsOutOfWindowPagesInRingBufferAndPruneToWindow() throws {
+        var buffer = EBookSlideSnapshotRingBuffer<String>()
+        // totalPages = 40 => readable pages 1...38.
+        let ctx = makeContext(totalPages: 40)
+        var initialEntryIDs: [UInt64] = []
+        for page in 1...6 {
+            XCTAssertTrue(buffer.store(
+                "p\(page)",
+                for: .init(context: ctx, pageIndex: page, capturedNavHidden: page > 3),
+                anchorPage: 3
+            ))
+            initialEntryIDs.append(try XCTUnwrap(buffer.lastStoredEntryID))
+        }
+        XCTAssertEqual(buffer.cachedPageCount, 6)
+
+        // Intra-chapter jump to page 25 via pruneToWindow must evict all far-away pages
+        // and return their entryIDs for background display-preparation cancellation.
+        let evictedIDs = buffer.pruneToWindow(around: 25, context: ctx, preferredDirection: 1)
+        XCTAssertEqual(Set(evictedIDs), Set(initialEntryIDs))
+        XCTAssertEqual(buffer.cachedPageCount, 0)
+
+        // Storing around page 25, then jumping directly to page 35 via store(..., anchorPage: 35),
+        // must also evict the old window so cachedPageCount stays bounded.
+        for page in 23...28 {
+            XCTAssertTrue(buffer.store(
+                "p\(page)",
+                for: .init(context: ctx, pageIndex: page, capturedNavHidden: true),
+                anchorPage: 25
+            ))
+        }
+        XCTAssertEqual(buffer.cachedPageCount, 6)
+
+        XCTAssertTrue(buffer.store(
+            "p35",
+            for: .init(context: ctx, pageIndex: 35, capturedNavHidden: false),
+            anchorPage: 35
+        ))
+        XCTAssertEqual(buffer.cachedPageCount, 1)
+        XCTAssertEqual(buffer.current?.image, "p35")
+        XCTAssertNil(buffer.matchingEntry(forPage: 25, context: ctx))
+    }
+
     @MainActor
     func testCoverLockDirectionForCurrentPageHandlesRubberBandAndBothSlideDirections() {
         XCTAssertEqual(
@@ -901,6 +943,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
     }
 
 #if os(iOS)
+#if DEBUG
     private final class StubZoomScrollView: UIScrollView {
         var stubZoomScale: CGFloat = 1.0
         override var zoomScale: CGFloat {
@@ -1221,5 +1264,398 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertEqual(coordinator.activeSessionSeqForTesting, 10, "Stale touch begin must not tear down existing active session")
         XCTAssertEqual(host.cancelLookupCount, 0, "Stale touch begin must not cancel native lookup")
     }
+
+    @MainActor
+    func testSectionChangeInStateReadyAndApplyJSCommitResultDoesNotInheritOldSectionEdges() {
+        let host = MockSlideHost()
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(
+            host: host,
+            overlayView: overlay,
+            touchTracker: tracker
+        )
+        defer { coordinator.teardown() }
+
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": true,
+            "packageURL": "ebook://book-edges",
+            "sectionIndex": 1,
+            "pageIndex": 2,
+            "totalPages": 6,
+            "liveNavHidden": false,
+            "presentationSignature": "light",
+            "trackingSignature": "sig-1",
+            "themeBackground": "#ffffff",
+            "reading": "ltr",
+            "hasPrevSection": true,
+            "hasNextSection": true,
+        ], webView: host.webView)
+        XCTAssertEqual(coordinator.knownStateHasPrevSectionForTesting, true)
+        XCTAssertEqual(coordinator.knownStateHasNextSectionForTesting, true)
+
+        // Section 2 stateReady omits hasPrevSection/hasNextSection: must NOT inherit section 1's true flags.
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": true,
+            "packageURL": "ebook://book-edges",
+            "sectionIndex": 2,
+            "pageIndex": 1,
+            "totalPages": 6,
+            "liveNavHidden": false,
+            "presentationSignature": "light",
+            "trackingSignature": "sig-1",
+            "themeBackground": "#ffffff",
+            "reading": "ltr",
+        ], webView: host.webView)
+        XCTAssertEqual(coordinator.knownStateHasPrevSectionForTesting, false)
+        XCTAssertEqual(coordinator.knownStateHasNextSectionForTesting, false)
+
+        // Re-seed section 2 with hasNextSection: true, then crossChapter commit into section 3 omitting edges.
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": true,
+            "packageURL": "ebook://book-edges",
+            "sectionIndex": 2,
+            "pageIndex": 4,
+            "totalPages": 6,
+            "liveNavHidden": false,
+            "presentationSignature": "light",
+            "trackingSignature": "sig-1",
+            "themeBackground": "#ffffff",
+            "reading": "ltr",
+            "hasPrevSection": true,
+            "hasNextSection": true,
+        ], webView: host.webView)
+        coordinator.applyJSCommitResultForTesting(
+            [
+                "ok": true,
+                "moved": true,
+                "sectionIndex": 3,
+                "pageIndex": 1,
+                "totalPages": 5,
+                "liveNavHidden": false,
+                "reading": "ltr",
+            ],
+            committed: true,
+            kind: .crossChapter,
+            direction: 1,
+            expectedTargetPage: 1,
+            commitContext: nil,
+            shouldUpdateRingBuffer: true
+        )
+        XCTAssertEqual(coordinator.knownStateHasPrevSectionForTesting, false)
+        XCTAssertEqual(coordinator.knownStateHasNextSectionForTesting, false)
+    }
+
+    @MainActor
+    func testFailedTurnOneFollowedByCancelledChainedDragPurgesStaleRingBufferAndUpdatesKnownState() {
+        let host = MockSlideHost()
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(
+            host: host,
+            overlayView: overlay,
+            touchTracker: tracker
+        )
+        defer { coordinator.teardown() }
+
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": true,
+            "packageURL": "ebook://book-chain-recover",
+            "sectionIndex": 1,
+            "pageIndex": 1,
+            "totalPages": 6,
+            "liveNavHidden": false,
+            "presentationSignature": "light",
+            "trackingSignature": "sig-1",
+            "themeBackground": "#ffffff",
+            "reading": "ltr",
+            "hasPrevSection": true,
+            "hasNextSection": true,
+        ], webView: host.webView)
+        let ctx = EBookSlideSnapshotContext(
+            packageURL: "ebook://book-chain-recover",
+            sectionIndex: 1,
+            totalPages: 6,
+            presentationSignature: "light",
+            viewportSize: host.webView.bounds.size
+        )
+        let img = makeTestImage()
+        for page in 1...4 {
+            coordinator.storeSnapshotForTesting(img, for: .init(context: ctx, pageIndex: page, capturedNavHidden: false, trackingSignature: "sig-1"), anchorPage: 1)
+        }
+
+        // Start Turn 1 (page 1 -> 2) and settle into covering.
+        coordinator.handleMessage([
+            "action": "begin",
+            "seq": 1,
+            "direction": 1,
+            "reading": "ltr",
+            "kind": "sameSection",
+            "sectionIndex": 1,
+            "page": 1,
+            "targetPage": 2,
+            "totalPages": 6,
+            "isTouch": false,
+            "hasPrevSection": true,
+            "hasNextSection": true,
+        ], webView: host.webView)
+        coordinator.handleMessage([
+            "action": "finish",
+            "seq": 1,
+            "commit": true,
+        ], webView: host.webView)
+
+        // Start chained drag Turn 2 (page 2 -> 3), which optimistically promotes ringBuffer to page 2.
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 0, startUptime: 600.0)
+        tracker.moveSyntheticTouchForTesting(x: 280, y: 200, timeMs: 16, nowUptime: 600.016)
+        XCTAssertTrue(coordinator.activeSessionIsNativeChainedForTesting)
+
+        // Simulate Turn 1 resolving with moved == false (remained on page 1) while Turn 2 is dragging.
+        coordinator.finishInFlightCommitTaskForTesting()
+        coordinator.applyJSCommitResultForTesting(
+            [
+                "ok": true,
+                "moved": false,
+                "sectionIndex": 1,
+                "pageIndex": 1,
+                "totalPages": 6,
+                "liveNavHidden": false,
+                "reading": "ltr",
+                "hasPrevSection": true,
+                "hasNextSection": true,
+            ],
+            committed: true,
+            kind: .sameSection,
+            direction: 1,
+            expectedTargetPage: 2,
+            commitContext: ctx,
+            shouldUpdateRingBuffer: false
+        )
+        XCTAssertEqual(coordinator.knownStatePageIndexForTesting, 1)
+        XCTAssertTrue(coordinator.isPendingPurgeAfterActiveSessionForTesting)
+
+        // Cancel Turn 2 (release back near start): deferred purge must clear stale promoted ringBuffer.
+        tracker.endSyntheticTouchForTesting(x: 298, y: 200, timeMs: 40, nowUptime: 600.040, cancelled: true)
+        XCTAssertEqual(coordinator.ringBufferCachedPageCountForTesting, 0)
+        XCTAssertFalse(coordinator.isPendingPurgeAfterActiveSessionForTesting)
+    }
+
+    @MainActor
+    func testForcedUntargetedCancelClearsCommitPipelineWhenActiveSessionIsNil() {
+        let host = MockSlideHost()
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(
+            host: host,
+            overlayView: overlay,
+            touchTracker: tracker
+        )
+        defer { coordinator.teardown() }
+
+        XCTAssertNil(coordinator.activeSessionSeqForTesting)
+        coordinator.seedPendingChainedCommitForTesting()
+        XCTAssertTrue(coordinator.hasCommitPipelineWorkForTesting)
+
+        coordinator.handleMessage([
+            "action": "cancel",
+            "force": true,
+        ], webView: host.webView)
+        XCTAssertFalse(
+            coordinator.hasCommitPipelineWorkForTesting,
+            "Forced untargeted cancel must clear pending commit pipeline even when activeSession is nil"
+        )
+    }
+
+    @MainActor
+    func testVerticalAndDelayedEndedTouchesAreFilteredFromRecentEndedTouchAndSmallDriftLongPressRejects() {
+        let host = MockSlideHost()
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(
+            host: host,
+            overlayView: overlay,
+            touchTracker: tracker
+        )
+        defer { coordinator.teardown() }
+
+        let nowMs = CACurrentMediaTime() * 1000.0
+
+        // Vertical drag with >= 6pt horizontal drift must mark rejectedAsVerticalOrDelayed and be ignored.
+        tracker.beginSyntheticTouchForTesting(x: 200, y: 200, timeMs: nowMs - 40, startUptime: 700.0)
+        tracker.moveSyntheticTouchForTesting(x: 202, y: 220, timeMs: nowMs - 20, nowUptime: 700.020)
+        XCTAssertTrue(tracker.touchRejectedAsVerticalOrDelayed)
+        tracker.endSyntheticTouchForTesting(x: 215, y: 250, timeMs: nowMs, nowUptime: 700.040)
+        XCTAssertEqual(tracker.lastEndedTouch?.rejectedAsVerticalOrDelayed, true)
+        XCTAssertNil(tracker.recentEndedTouch(withinMs: 400), "Vertical-latched ended touch must not qualify as a horizontal flick")
+        XCTAssertFalse(coordinator.shouldSuppressUnhandledTap)
+
+        // Delayed long-press (> 0.45s) with tiny drift (< 8pt) must latch rejected immediately.
+        tracker.beginSyntheticTouchForTesting(x: 200, y: 200, timeMs: nowMs - 600, startUptime: 800.0)
+        tracker.moveSyntheticTouchForTesting(x: 203, y: 200, timeMs: nowMs - 50, nowUptime: 800.55)
+        XCTAssertTrue(tracker.touchRejectedAsVerticalOrDelayed, "Delayed long-press must reject even below 8pt movement")
+        tracker.endSyntheticTouchForTesting(x: 215, y: 200, timeMs: nowMs, nowUptime: 800.60)
+        XCTAssertEqual(tracker.lastEndedTouch?.rejectedAsVerticalOrDelayed, true)
+        XCTAssertNil(tracker.recentEndedTouch(withinMs: 400), "Delayed ended touch must not qualify as a horizontal flick")
+    }
+
+    @MainActor
+    func testStateReadyWhileBusyDoesNotEvictLookaheadOrPurgeImmediatelyAndDefersPurgeOnContextMismatch() {
+        let host = MockSlideHost()
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(
+            host: host,
+            overlayView: overlay,
+            touchTracker: tracker
+        )
+        defer { coordinator.teardown() }
+
+        // Seed idle state on page 2 of an 8-page chapter and cache pages 1..5 (including lookahead page 5).
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": true,
+            "packageURL": "ebook://book-busy-ready",
+            "sectionIndex": 1,
+            "pageIndex": 2,
+            "totalPages": 8,
+            "liveNavHidden": false,
+            "presentationSignature": "light",
+            "trackingSignature": "sig-1",
+            "themeBackground": "#ffffff",
+            "reading": "ltr",
+            "hasPrevSection": true,
+            "hasNextSection": true,
+        ], webView: host.webView)
+        let ctx = EBookSlideSnapshotContext(
+            packageURL: "ebook://book-busy-ready",
+            sectionIndex: 1,
+            totalPages: 8,
+            presentationSignature: "light",
+            viewportSize: host.webView.bounds.size
+        )
+        let img = makeTestImage()
+        for page in 1...5 {
+            coordinator.storeSnapshotForTesting(
+                img,
+                for: .init(context: ctx, pageIndex: page, capturedNavHidden: false, trackingSignature: "sig-1"),
+                anchorPage: 2
+            )
+        }
+        XCTAssertEqual(coordinator.ringBufferCachedPageCountForTesting, 5)
+        XCTAssertEqual(coordinator.knownStatePageIndexForTesting, 2)
+
+        // Start an active session (page 2 -> 3).
+        coordinator.handleMessage([
+            "action": "begin",
+            "seq": 1,
+            "direction": 1,
+            "reading": "ltr",
+            "kind": "sameSection",
+            "sectionIndex": 1,
+            "page": 2,
+            "targetPage": 3,
+            "totalPages": 8,
+            "isTouch": false,
+            "hasPrevSection": true,
+            "hasNextSection": true,
+        ], webView: host.webView)
+        XCTAssertEqual(coordinator.activeSessionSeqForTesting, 1)
+
+        // A late same-context stateReady for page 1 while active must NOT prune lookahead page 5
+        // (window around page 1 is max 4) and must NOT rewind knownState or flag deferred purge.
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": true,
+            "packageURL": "ebook://book-busy-ready",
+            "sectionIndex": 1,
+            "pageIndex": 1,
+            "totalPages": 8,
+            "liveNavHidden": false,
+            "presentationSignature": "light",
+            "trackingSignature": "sig-1",
+            "themeBackground": "#ffffff",
+            "reading": "ltr",
+            "hasPrevSection": true,
+            "hasNextSection": true,
+        ], webView: host.webView)
+        XCTAssertEqual(coordinator.ringBufferCachedPageCountForTesting, 5)
+        XCTAssertEqual(coordinator.knownStatePageIndexForTesting, 2)
+        XCTAssertFalse(coordinator.isPendingPurgeAfterActiveSessionForTesting)
+
+        // A mismatched-context stateReady while active must NOT purge immediately or rewind knownState;
+        // instead it must mark a deferred purge to run once the active session settles.
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": true,
+            "packageURL": "ebook://book-busy-ready",
+            "sectionIndex": 1,
+            "pageIndex": 2,
+            "totalPages": 8,
+            "liveNavHidden": false,
+            "presentationSignature": "dark",
+            "trackingSignature": "sig-1",
+            "themeBackground": "#000000",
+            "reading": "ltr",
+            "hasPrevSection": true,
+            "hasNextSection": true,
+        ], webView: host.webView)
+        XCTAssertEqual(coordinator.ringBufferCachedPageCountForTesting, 5)
+        XCTAssertEqual(coordinator.knownStatePageIndexForTesting, 2)
+        XCTAssertTrue(coordinator.isPendingPurgeAfterActiveSessionForTesting)
+
+        // Ending the active session drains the deferred purge cleanly.
+        coordinator.handleMessage([
+            "action": "cancel",
+            "seq": 1,
+        ], webView: host.webView)
+        XCTAssertEqual(coordinator.ringBufferCachedPageCountForTesting, 0)
+        XCTAssertFalse(coordinator.isPendingPurgeAfterActiveSessionForTesting)
+
+        // Also verify pendingChainedCommit (with activeSession == nil) keeps busy protection intact.
+        for page in 1...5 {
+            coordinator.storeSnapshotForTesting(
+                img,
+                for: .init(context: ctx, pageIndex: page, capturedNavHidden: false, trackingSignature: "sig-1"),
+                anchorPage: 2
+            )
+        }
+        coordinator.seedPendingChainedCommitForTesting(sectionIndex: 1, targetPage: 3, direction: 1)
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": true,
+            "packageURL": "ebook://book-busy-ready",
+            "sectionIndex": 1,
+            "pageIndex": 1,
+            "totalPages": 8,
+            "liveNavHidden": false,
+            "presentationSignature": "light",
+            "trackingSignature": "sig-1",
+            "themeBackground": "#ffffff",
+            "reading": "ltr",
+        ], webView: host.webView)
+        XCTAssertEqual(coordinator.ringBufferCachedPageCountForTesting, 5)
+        XCTAssertFalse(coordinator.isPendingPurgeAfterActiveSessionForTesting)
+
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": true,
+            "packageURL": "ebook://book-busy-ready",
+            "sectionIndex": 2,
+            "pageIndex": 1,
+            "totalPages": 8,
+            "liveNavHidden": false,
+            "presentationSignature": "light",
+            "trackingSignature": "sig-1",
+            "themeBackground": "#ffffff",
+            "reading": "ltr",
+        ], webView: host.webView)
+        XCTAssertEqual(coordinator.ringBufferCachedPageCountForTesting, 5)
+        XCTAssertTrue(coordinator.isPendingPurgeAfterActiveSessionForTesting)
+    }
+#endif
 #endif
 }
