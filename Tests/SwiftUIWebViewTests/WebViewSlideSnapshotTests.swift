@@ -2661,6 +2661,107 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertEqual(coordinator.knownStateTrackingSignatureForTesting, "sig-3")
         XCTAssertTrue(coordinator.isPendingForceStateSyncHarvestForTesting)
     }
+
+    @MainActor
+    func testSupersededByChainedJumpCommitResultDoesNotPurgeRingBuffer() {
+        let host = MockSlideHost()
+        let overlay = RecordingSlideOverlay()
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
+        defer { coordinator.teardown() }
+        let ctx = EBookSlideSnapshotContext(
+            packageURL: "ebook://book",
+            sectionIndex: 0,
+            totalPages: 12,
+            presentationSignature: "light",
+            viewportSize: host.webView.bounds.size
+        )
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": true,
+            "packageURL": "ebook://book",
+            "sectionIndex": 0,
+            "pageIndex": 2,
+            "totalPages": 12,
+            "liveNavHidden": true,
+            "presentationSignature": "light",
+            "trackingSignature": "sig-1",
+            "themeBackground": "#ffffff",
+            "reading": "rtl",
+            "hasPrevSection": false,
+            "hasNextSection": true,
+        ], webView: host.webView)
+        let img = makeTestImage()
+        coordinator.storeSnapshotForTesting(
+            img,
+            for: .init(context: ctx, pageIndex: 2, capturedNavHidden: true, trackingSignature: "sig-1"),
+            anchorPage: 2
+        )
+        coordinator.storeSnapshotForTesting(
+            img,
+            for: .init(context: ctx, pageIndex: 4, capturedNavHidden: true, trackingSignature: "sig-1"),
+            anchorPage: 2
+        )
+        XCTAssertEqual(coordinator.ringBufferCachedPageCountForTesting, 2)
+
+        // When an intermediate commit returns supersededByChainedJump=true with pageIndex != expectedTargetPage,
+        // applyJSCommitResult must not mark a deferred purge or wipe cached entries.
+        coordinator.applyJSCommitResultForTesting(
+            [
+                "ok": true,
+                "committed": true,
+                "moved": false,
+                "supersededByChainedJump": true,
+                "sectionIndex": 0,
+                "pageIndex": 5,
+                "totalPages": 12,
+                "liveNavHidden": true,
+                "trackingSignature": "sig-1",
+                "reading": "rtl",
+                "hasPrevSection": false,
+                "hasNextSection": true,
+            ],
+            committed: true,
+            kind: .sameSection,
+            direction: 1,
+            expectedTargetPage: 3,
+            commitContext: ctx,
+            shouldUpdateRingBuffer: false
+        )
+        XCTAssertFalse(coordinator.isPendingPurgeAfterActiveSessionForTesting)
+        XCTAssertEqual(coordinator.ringBufferCachedPageCountForTesting, 2)
+    }
+
+    @MainActor
+    func testSlideTransitionOverlayRevealLiveWebViewUnderneathMakesUnderSheetTransparent() {
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let img = makeTestImage()
+        overlay.beginSlide(
+            direction: 1,
+            reading: .rtl,
+            kind: .sameSection,
+            currentImage: img,
+            neighborImage: nil,
+            paperColor: EBookSlideRGBA(r: 1, g: 1, b: 1, a: 1),
+            paperLiftMax: 0.05,
+            isNearBlackPaper: false
+        )
+        XCTAssertFalse(overlay.underSheetView.paperView.isHidden)
+
+        // Backward direction must not reveal live WebView underneath.
+        overlay.revealLiveWebViewUnderneath(direction: -1)
+        XCTAssertFalse(overlay.underSheetView.paperView.isHidden)
+
+        // Forward direction makes underSheetView transparent so live WebView shows underneath.
+        overlay.revealLiveWebViewUnderneath(direction: 1)
+        XCTAssertTrue(overlay.underSheetView.paperView.isHidden)
+        XCTAssertTrue(overlay.underSheetView.imageView.isHidden)
+
+        // Updating image or starting a new slide restores opaque paperView.
+        overlay.updateNeighborImage(img, direction: 1)
+        XCTAssertFalse(overlay.underSheetView.paperView.isHidden)
+        XCTAssertFalse(overlay.underSheetView.imageView.isHidden)
+    }
 #endif
 
     func testRecommendedMaxNeighborSnapshotsAndScaledDirectionalRadii() {
