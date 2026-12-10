@@ -2073,12 +2073,22 @@ final class EBookNativeSlideCoordinator {
     private struct PendingFinishRequest {
         let commit: Bool
         let velocity: Double?
+        let force: Bool
+
+        init(commit: Bool, velocity: Double?, force: Bool = false) {
+            self.commit = commit
+            self.velocity = velocity
+            self.force = force
+        }
     }
 
     private struct PendingBeginRequest {
         let seq: Int
         let body: [String: Any]
         weak var webView: EnhancedWKWebView?
+        var latestProgress: Double? = nil
+        var pendingFinish: PendingFinishRequest? = nil
+        var preemptRequested: Bool = false
     }
 
     private struct ActiveSession {
@@ -2356,11 +2366,16 @@ final class EBookNativeSlideCoordinator {
         pendingPeekRestoreTask = nil
         pendingBeginSnapshotTask?.cancel()
         pendingBeginSnapshotTask = nil
+        pendingTouchNeighborSnapshotTask?.cancel()
+        pendingTouchNeighborSnapshotTask = nil
+        activeTouchPeekCurtainImage = nil
         safetyTimeoutTask?.cancel()
         safetyTimeoutTask = nil
         pendingReharvestAfterCurrent = false
         pendingPurgeAfterActiveSession = false
         pendingRescheduleAfterActiveSession = false
+        pendingBeginAfterProtectedCommit = nil
+        harvestPreflightRetryCount = 0
         _ = harvestGate.cancelForInvalidation()
         harvestGate.markPeekRestored()
         activeSession = nil
@@ -2383,11 +2398,16 @@ final class EBookNativeSlideCoordinator {
         pendingPeekRestoreTask = nil
         pendingBeginSnapshotTask?.cancel()
         pendingBeginSnapshotTask = nil
+        pendingTouchNeighborSnapshotTask?.cancel()
+        pendingTouchNeighborSnapshotTask = nil
+        activeTouchPeekCurtainImage = nil
         safetyTimeoutTask?.cancel()
         safetyTimeoutTask = nil
         pendingReharvestAfterCurrent = false
         pendingPurgeAfterActiveSession = false
         pendingRescheduleAfterActiveSession = false
+        pendingBeginAfterProtectedCommit = nil
+        harvestPreflightRetryCount = 0
         _ = harvestGate.cancelForInvalidation()
         harvestGate.markPeekRestored()
         activeSession = nil
@@ -2588,7 +2608,12 @@ final class EBookNativeSlideCoordinator {
             let needsRestore = harvestGate.cancelForTouchBegan()
             activeHarvestTask?.cancel()
             activeHarvestTask = nil
+            pendingTouchNeighborSnapshotTask?.cancel()
+            pendingTouchNeighborSnapshotTask = nil
             if needsRestore {
+                if overlayView.curtainImage == nil, let touchPeekCurtain = activeTouchPeekCurtainImage {
+                    overlayView.showCurtain(touchPeekCurtain)
+                }
                 triggerPeekRestoreIfNeeded()
             } else {
                 overlayView.hideCurtain()
@@ -2617,6 +2642,21 @@ final class EBookNativeSlideCoordinator {
                 return
             }
             dispatchJSCancelOnly(seq: previousSession.seq)
+            pendingTouchNeighborSnapshotTask?.cancel()
+            pendingTouchNeighborSnapshotTask = nil
+            if pendingPeekRestoreTask != nil,
+               overlayView.curtainImage == nil,
+               let touchPeekCurtain = activeTouchPeekCurtainImage {
+                overlayView.showCurtain(touchPeekCurtain)
+            }
+            activeTouchPeekCurtainImage = nil
+            if let stalePending = pendingBeginAfterProtectedCommit {
+                pendingBeginAfterProtectedCommit = nil
+                if stalePending.seq != seq {
+                    dispatchJSCancelOnly(seq: stalePending.seq)
+                }
+            }
+            harvestPreflightRetryCount = 0
             activeSession = nil
             stopDisplayLink()
             overlayView.hideSlideLayers()
@@ -2625,6 +2665,9 @@ final class EBookNativeSlideCoordinator {
         }
         pendingBeginSnapshotTask?.cancel()
         pendingBeginSnapshotTask = nil
+        pendingTouchNeighborSnapshotTask?.cancel()
+        pendingTouchNeighborSnapshotTask = nil
+        activeTouchPeekCurtainImage = nil
         safetyTimeoutTask?.cancel()
         safetyTimeoutTask = nil
 
@@ -2939,7 +2982,7 @@ final class EBookNativeSlideCoordinator {
         if touchOwned,
            kind == .sameSection,
            neighborImage == nil,
-           (currentImage != nil || currentFallbackView != nil),
+           let curtainImage = currentImage,
            !harvestGate.isHarvesting,
            !harvestGate.isPeekActive,
            pendingPeekRestoreTask == nil,
@@ -2952,7 +2995,7 @@ final class EBookNativeSlideCoordinator {
                 direction: direction,
                 targetPage: targetPage,
                 lookupContext: lookupContext,
-                curtainFallback: currentImage,
+                curtainFallback: curtainImage,
                 webView: webView
             )
         }
@@ -2996,16 +3039,25 @@ final class EBookNativeSlideCoordinator {
     }
 
     private func handleJSUpdate(_ body: [String: Any]) {
-        guard var session = activeSession,
-              !session.isTouchDriven,
-              !session.isSettling,
-              !session.covering,
-              let seq = (body["seq"] as? NSNumber)?.intValue,
-              seq == session.seq,
+        guard let seq = (body["seq"] as? NSNumber)?.intValue,
               let progress = (body["progress"] as? NSNumber)?.doubleValue else {
             return
         }
         let clamped = progress.isFinite ? max(0, min(1, progress)) : 0
+        if var pending = pendingBeginAfterProtectedCommit, pending.seq == seq {
+            if pending.pendingFinish == nil {
+                pending.latestProgress = clamped
+                pendingBeginAfterProtectedCommit = pending
+            }
+            return
+        }
+        guard var session = activeSession,
+              !session.isTouchDriven,
+              !session.isSettling,
+              !session.covering,
+              seq == session.seq else {
+            return
+        }
         session.progress = clamped
         activeSession = session
         guard !session.awaitingCurrentSnapshot else { return }
@@ -3019,11 +3071,22 @@ final class EBookNativeSlideCoordinator {
 
     private func handleJSFinish(_ body: [String: Any]) {
         let force = (body["force"] as? Bool) ?? false
+        guard let seq = (body["seq"] as? NSNumber)?.intValue else {
+            return
+        }
+        let commit = (body["commit"] as? Bool) ?? false
+        let velocity = (body["velocity"] as? NSNumber)?.doubleValue
+        if var pending = pendingBeginAfterProtectedCommit, pending.seq == seq {
+            if pending.pendingFinish == nil || force {
+                pending.pendingFinish = PendingFinishRequest(commit: commit, velocity: velocity, force: force)
+                pendingBeginAfterProtectedCommit = pending
+            }
+            return
+        }
         guard var session = activeSession,
               (!session.isTouchDriven || force),
               !session.isSettling,
               !session.covering,
-              let seq = (body["seq"] as? NSNumber)?.intValue,
               seq == session.seq else {
             return
         }
@@ -3031,10 +3094,8 @@ final class EBookNativeSlideCoordinator {
             session.isTouchDriven = false
             activeSession = session
         }
-        let commit = (body["commit"] as? Bool) ?? false
-        let velocity = (body["velocity"] as? NSNumber)?.doubleValue
         if session.awaitingCurrentSnapshot {
-            session.pendingFinish = PendingFinishRequest(commit: commit, velocity: velocity)
+            session.pendingFinish = PendingFinishRequest(commit: commit, velocity: velocity, force: force)
             activeSession = session
             return
         }
@@ -3042,13 +3103,20 @@ final class EBookNativeSlideCoordinator {
     }
 
     private func handleJSPreempt(_ body: [String: Any]) {
+        let seq = (body["seq"] as? NSNumber)?.intValue
+        if var pending = pendingBeginAfterProtectedCommit,
+           let seq,
+           pending.seq == seq {
+            pending.preemptRequested = true
+            pendingBeginAfterProtectedCommit = pending
+            return
+        }
         guard var session = activeSession,
               !session.displayLinkCompleted,
               !session.covering,
               !session.jsCommitDispatched else {
             return
         }
-        let seq = (body["seq"] as? NSNumber)?.intValue
         guard seq == nil || seq == session.seq else { return }
         if session.awaitingCurrentSnapshot {
             session.preemptRequested = true
@@ -3074,7 +3142,7 @@ final class EBookNativeSlideCoordinator {
         direction: Int,
         targetPage: Int,
         lookupContext: EBookSlideSnapshotContext?,
-        curtainFallback: WebViewSnapshotPlatformImage?,
+        curtainFallback: WebViewSnapshotPlatformImage,
         webView: EnhancedWKWebView
     ) {
         guard let peekToken = harvestGate.tryBeginHarvest() else { return }
@@ -3086,11 +3154,13 @@ final class EBookNativeSlideCoordinator {
         pendingTouchNeighborSnapshotTask = Task { @MainActor [weak self, weak webView] in
             defer {
                 if let self {
-                    if self.pendingTouchNeighborSnapshotTask != nil {
+                    if self.harvestGate.isCurrent(peekToken) {
                         self.pendingTouchNeighborSnapshotTask = nil
                     }
                     self.harvestGate.finishHarvest(for: peekToken)
-                    self.triggerPeekRestoreIfNeeded()
+                    if self.harvestGate.isPeekActive {
+                        self.triggerPeekRestoreIfNeeded()
+                    }
                 }
             }
             guard let self, let webView else { return }
@@ -3175,6 +3245,8 @@ final class EBookNativeSlideCoordinator {
             let needsRestore = harvestGate.cancelForTouchBegan()
             activeHarvestTask?.cancel()
             activeHarvestTask = nil
+            pendingTouchNeighborSnapshotTask?.cancel()
+            pendingTouchNeighborSnapshotTask = nil
             if needsRestore {
                 triggerPeekRestoreIfNeeded()
             } else {
@@ -3555,6 +3627,29 @@ final class EBookNativeSlideCoordinator {
             return false
         }
         handleBegin(pending.body, webView: webView)
+        guard activeSession?.seq == pending.seq else {
+            return activeSession != nil
+        }
+        if let latestProgress = pending.latestProgress {
+            handleJSUpdate([
+                "seq": pending.seq,
+                "progress": latestProgress,
+            ])
+        }
+        if let pendingFinish = pending.pendingFinish {
+            var finishBody: [String: Any] = [
+                "seq": pending.seq,
+                "commit": pendingFinish.commit,
+                "force": pendingFinish.force,
+            ]
+            if let velocity = pendingFinish.velocity {
+                finishBody["velocity"] = velocity
+            }
+            handleJSFinish(finishBody)
+        }
+        if pending.preemptRequested {
+            handleJSPreempt(["seq": pending.seq])
+        }
         return activeSession != nil
     }
 
