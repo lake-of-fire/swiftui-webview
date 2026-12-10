@@ -1,5 +1,11 @@
 import CoreGraphics
+import WebKit
 import XCTest
+#if os(iOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 @testable import SwiftUIWebView
 
 final class WebViewSlideSnapshotTests: XCTestCase {
@@ -643,4 +649,577 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             )
         }
     }
+
+    func testMultiPageWindowBufferingPrioritizesImmediateThenLookaheadAndSurvivesRapidTurns() {
+        var buffer = EBookSlideSnapshotRingBuffer<String>()
+        // totalPages = 12 => readable pages 1...10.
+        let ctx = makeContext(totalPages: 12)
+        XCTAssertTrue(buffer.store("p3", for: .init(context: ctx, pageIndex: 3, capturedNavHidden: true), anchorPage: 3))
+
+        // Forward priority order at page 3: +1 (4), -1 (2), +2 (5), +3 (6), -2 (1).
+        let forwardTargets = buffer.missingWindowTargets(currentPage: 3, context: ctx, preferredDirection: 1)
+        XCTAssertEqual(forwardTargets, [
+            .init(pageIndex: 4, simulatedNavHidden: true, isImmediateNeighbor: true),
+            .init(pageIndex: 2, simulatedNavHidden: false, isImmediateNeighbor: true),
+            .init(pageIndex: 5, simulatedNavHidden: true, isImmediateNeighbor: false),
+            .init(pageIndex: 6, simulatedNavHidden: true, isImmediateNeighbor: false),
+            .init(pageIndex: 1, simulatedNavHidden: false, isImmediateNeighbor: false),
+        ])
+
+        for target in forwardTargets {
+            XCTAssertTrue(buffer.store(
+                "p\(target.pageIndex)",
+                for: .init(context: ctx, pageIndex: target.pageIndex, capturedNavHidden: target.simulatedNavHidden),
+                anchorPage: 3
+            ))
+        }
+        XCTAssertEqual(buffer.cachedPageCount, 6)
+        XCTAssertTrue(buffer.missingWindowTargets(currentPage: 3, context: ctx, preferredDirection: 1).isEmpty)
+
+        // Rapid forward turns 3 -> 4 -> 5 -> 6 all hit pre-buffered snapshots without a single miss!
+        _ = buffer.promoteToPage(4, context: ctx, liveNavHidden: true, preferredDirection: 1)
+        XCTAssertEqual(buffer.current?.image, "p4")
+        XCTAssertEqual(buffer.matchingEntry(forPage: 5, context: ctx)?.image, "p5")
+        XCTAssertEqual(buffer.matchingEntry(forPage: 6, context: ctx)?.image, "p6")
+        // Page 1 is now distance -3 (outside forward window [-2...+3]) so it is evicted to bound memory.
+        XCTAssertNil(buffer.matchingEntry(forPage: 1, context: ctx))
+        XCTAssertEqual(buffer.matchingEntry(forPage: 2, context: ctx)?.image, "p2")
+
+        // Next forward harvest at page 4 prioritizes truly missing +3 (page 7) ahead of
+        // page 3 (-1), which already has a valid same-layout snapshot and only needs a navHidden refresh.
+        let missingAt4 = buffer.missingWindowTargets(currentPage: 4, context: ctx, preferredDirection: 1)
+        XCTAssertEqual(missingAt4, [
+            .init(pageIndex: 7, simulatedNavHidden: true, isImmediateNeighbor: false),
+            .init(pageIndex: 3, simulatedNavHidden: false, isImmediateNeighbor: true),
+        ])
+
+        // Reversing direction biases the window backward: [-3...+2], still prioritizing truly missing
+        // pages ahead of navHidden-only refreshes, and immediate -1 ahead of -2 among refreshes.
+        _ = buffer.promoteToPage(5, context: ctx, liveNavHidden: false, preferredDirection: -1)
+        let backwardTargets = buffer.missingWindowTargets(currentPage: 5, context: ctx, preferredDirection: -1)
+        XCTAssertEqual(backwardTargets, [
+            .init(pageIndex: 7, simulatedNavHidden: true, isImmediateNeighbor: false),
+            .init(pageIndex: 4, simulatedNavHidden: false, isImmediateNeighbor: true),
+            .init(pageIndex: 3, simulatedNavHidden: false, isImmediateNeighbor: false),
+        ])
+    }
+
+    func testReplaceImageIfExactKeyMatchesSwapsOnlyExactCachedKey() {
+        var buffer = EBookSlideSnapshotRingBuffer<String>()
+        let ctx = makeContext(totalPages: 10)
+        let key = EBookSlideSnapshotCacheKey(
+            context: ctx,
+            pageIndex: 4,
+            capturedNavHidden: true,
+            trackingSignature: "sig-1"
+        )
+        XCTAssertFalse(buffer.replaceImageIfExactKeyMatches("decoded-p4", for: key))
+
+        XCTAssertTrue(buffer.store("raw-p4", for: key, anchorPage: 3))
+        XCTAssertFalse(buffer.replaceImageIfExactKeyMatches(
+            "wrong-nav",
+            for: .init(context: ctx, pageIndex: 4, capturedNavHidden: false, trackingSignature: "sig-1")
+        ))
+        XCTAssertFalse(buffer.replaceImageIfExactKeyMatches(
+            "wrong-sig",
+            for: .init(context: ctx, pageIndex: 4, capturedNavHidden: true, trackingSignature: "sig-2")
+        ))
+        XCTAssertEqual(buffer.matchingEntry(forPage: 4, context: ctx)?.image, "raw-p4")
+
+        XCTAssertTrue(buffer.replaceImageIfExactKeyMatches("decoded-p4", for: key))
+        XCTAssertEqual(buffer.matchingEntry(forPage: 4, context: ctx)?.image, "decoded-p4")
+
+        buffer.purgeAll()
+        XCTAssertFalse(buffer.replaceImageIfExactKeyMatches("decoded-p4-late", for: key))
+        XCTAssertNil(buffer.matchingEntry(forPage: 4, context: ctx))
+    }
+
+    func testReplaceImageIfExactKeyMatchesRejectsStaleEntryIDAfterPurgeAndOverwrite() throws {
+        var buffer = EBookSlideSnapshotRingBuffer<String>()
+        let ctx = makeContext(totalPages: 10)
+        let key = EBookSlideSnapshotCacheKey(
+            context: ctx,
+            pageIndex: 4,
+            capturedNavHidden: true,
+            trackingSignature: "sig-1"
+        )
+
+        XCTAssertTrue(buffer.store("raw-p4-v1", for: key, anchorPage: 3))
+        let firstEntryID = try XCTUnwrap(buffer.lastStoredEntryID)
+        XCTAssertEqual(buffer.matchingEntry(forPage: 4, context: ctx)?.entryID, firstEntryID)
+
+        XCTAssertTrue(buffer.replaceImageIfExactKeyMatches("decoded-p4-v1", for: key, expectedEntryID: firstEntryID))
+        XCTAssertEqual(buffer.matchingEntry(forPage: 4, context: ctx)?.image, "decoded-p4-v1")
+        XCTAssertEqual(buffer.matchingEntry(forPage: 4, context: ctx)?.entryID, firstEntryID)
+
+        // Purge and re-store the exact same key; monotonic entryID must reject the pre-purge decode.
+        buffer.purgeAll()
+        XCTAssertTrue(buffer.store("raw-p4-v2", for: key, anchorPage: 3))
+        let secondEntryID = try XCTUnwrap(buffer.lastStoredEntryID)
+        XCTAssertGreaterThan(secondEntryID, firstEntryID)
+        XCTAssertFalse(buffer.replaceImageIfExactKeyMatches("stale-decoded-v1", for: key, expectedEntryID: firstEntryID))
+        XCTAssertEqual(buffer.matchingEntry(forPage: 4, context: ctx)?.image, "raw-p4-v2")
+        XCTAssertTrue(buffer.replaceImageIfExactKeyMatches("decoded-p4-v2", for: key, expectedEntryID: secondEntryID))
+        XCTAssertEqual(buffer.matchingEntry(forPage: 4, context: ctx)?.image, "decoded-p4-v2")
+
+        // In-place overwrite without purge also bumps entryID and rejects stale decode from v2.
+        XCTAssertTrue(buffer.store("raw-p4-v3", for: key, anchorPage: 3))
+        let thirdEntryID = try XCTUnwrap(buffer.lastStoredEntryID)
+        XCTAssertGreaterThan(thirdEntryID, secondEntryID)
+        XCTAssertFalse(buffer.replaceImageIfExactKeyMatches("stale-decoded-v2", for: key, expectedEntryID: secondEntryID))
+        XCTAssertEqual(buffer.matchingEntry(forPage: 4, context: ctx)?.image, "raw-p4-v3")
+        XCTAssertTrue(buffer.replaceImageIfExactKeyMatches("decoded-p4-v3", for: key, expectedEntryID: thirdEntryID))
+        XCTAssertEqual(buffer.matchingEntry(forPage: 4, context: ctx)?.image, "decoded-p4-v3")
+    }
+
+    @MainActor
+    func testCoverLockDirectionForCurrentPageHandlesRubberBandAndBothSlideDirections() {
+        XCTAssertEqual(
+            EBookNativeSlideCoordinator.coverLockDirectionForCurrentPage(direction: -1, kind: .rubberBand),
+            -1,
+            "Rubber-band always places currentImage on overSheet regardless of direction"
+        )
+        XCTAssertEqual(
+            EBookNativeSlideCoordinator.coverLockDirectionForCurrentPage(direction: 1, kind: .rubberBand),
+            -1
+        )
+        XCTAssertEqual(
+            EBookNativeSlideCoordinator.coverLockDirectionForCurrentPage(direction: 1, kind: .sameSection),
+            -1
+        )
+        XCTAssertEqual(
+            EBookNativeSlideCoordinator.coverLockDirectionForCurrentPage(direction: -1, kind: .sameSection),
+            1
+        )
+        XCTAssertEqual(
+            EBookNativeSlideCoordinator.coverLockDirectionForCurrentPage(direction: 1, kind: .crossChapter),
+            -1
+        )
+        XCTAssertEqual(
+            EBookNativeSlideCoordinator.coverLockDirectionForCurrentPage(direction: -1, kind: .crossChapter),
+            1
+        )
+
+#if os(iOS)
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 20, height: 20))
+        let currentImage = renderer.image { ctx in
+            UIColor.systemBlue.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 20, height: 20))
+        }
+        overlay.beginSlide(
+            direction: -1,
+            reading: .ltr,
+            kind: .rubberBand,
+            currentImage: currentImage,
+            neighborImage: nil,
+            paperColor: EBookSlideRGBA(r: 1, g: 1, b: 1, a: 1),
+            paperLiftMax: 0,
+            isNearBlackPaper: false
+        )
+        overlay.lockCommittedCover(
+            direction: EBookNativeSlideCoordinator.coverLockDirectionForCurrentPage(direction: -1, kind: .rubberBand)
+        )
+        XCTAssertFalse(overlay.overSheetView.isHidden, "Rubber-band cover lock must keep currentImage overSheetView visible")
+        XCTAssertTrue(overlay.underSheetView.isHidden, "Rubber-band cover lock must hide blank underSheetView")
+#elseif os(macOS)
+        let overlay = SlideTransitionOverlayNSView(frame: NSRect(x: 0, y: 0, width: 100, height: 100))
+        let currentImage = NSImage(size: NSSize(width: 20, height: 20), flipped: false) { rect in
+            NSColor.systemBlue.setFill()
+            rect.fill()
+            return true
+        }
+        overlay.beginSlide(
+            direction: -1,
+            reading: .ltr,
+            kind: .rubberBand,
+            currentImage: currentImage,
+            neighborImage: nil,
+            paperColor: EBookSlideRGBA(r: 1, g: 1, b: 1, a: 1),
+            paperLiftMax: 0,
+            isNearBlackPaper: false
+        )
+        overlay.lockCommittedCover(
+            direction: EBookNativeSlideCoordinator.coverLockDirectionForCurrentPage(direction: -1, kind: .rubberBand)
+        )
+        XCTAssertFalse(overlay.overSheetLayer.isHidden, "Rubber-band cover lock must keep currentImage overSheetLayer visible")
+        XCTAssertTrue(overlay.underSheetLayer.isHidden, "Rubber-band cover lock must hide blank underSheetLayer")
+#endif
+    }
+
+    @MainActor
+    func testChainedInitialFlickRejectsReversedVelocityDespiteDistanceFallback() {
+        // M4: A reversed flick (negative velocity with >= 2 samples) must NOT commit
+        // via the abs(dx) >= 20 distance fallback.
+        XCTAssertFalse(
+            EBookNativeSlideCoordinator.shouldCommitChainedInitialFlick(
+                kind: .sameSection,
+                progress: 0.12,
+                velocity: -0.002,
+                absDeltaX: 48,
+                velocitySampleCount: 3
+            )
+        )
+        XCTAssertFalse(
+            EBookNativeSlideCoordinator.shouldCommitChainedInitialFlick(
+                kind: .sameSection,
+                progress: 0.12,
+                velocity: -0.0002,
+                absDeltaX: 48,
+                velocitySampleCount: 2
+            )
+        )
+        // Forward or single-sample fast flicks >= 20pt still commit.
+        XCTAssertTrue(
+            EBookNativeSlideCoordinator.shouldCommitChainedInitialFlick(
+                kind: .sameSection,
+                progress: 0.10,
+                velocity: 0.0002,
+                absDeltaX: 24,
+                velocitySampleCount: 2
+            )
+        )
+        XCTAssertTrue(
+            EBookNativeSlideCoordinator.shouldCommitChainedInitialFlick(
+                kind: .sameSection,
+                progress: 0.06,
+                velocity: 0,
+                absDeltaX: 22,
+                velocitySampleCount: 1
+            )
+        )
+        // Rubber-band never commits regardless of progress or velocity.
+        XCTAssertFalse(
+            EBookNativeSlideCoordinator.shouldCommitChainedInitialFlick(
+                kind: .rubberBand,
+                progress: 0.85,
+                velocity: 0.01,
+                absDeltaX: 120,
+                velocitySampleCount: 3
+            )
+        )
+    }
+
+#if os(iOS)
+    private final class StubZoomScrollView: UIScrollView {
+        var stubZoomScale: CGFloat = 1.0
+        override var zoomScale: CGFloat {
+            get { stubZoomScale }
+            set { stubZoomScale = newValue }
+        }
+    }
+
+    private final class SlideTestWebView: EnhancedWKWebView {
+        private var stubScrollView: StubZoomScrollView?
+
+        func setStubZoomScale(_ scale: CGFloat?) {
+            if let scale {
+                let sv = stubScrollView ?? StubZoomScrollView()
+                sv.stubZoomScale = scale
+                stubScrollView = sv
+            } else {
+                stubScrollView = nil
+            }
+        }
+
+        override var scrollView: UIScrollView {
+            stubScrollView ?? super.scrollView
+        }
+    }
+
+    @MainActor
+    private final class MockSlideHost: EBookNativeSlideHost {
+        let slideWebView: SlideTestWebView
+        var webView: EnhancedWKWebView { slideWebView }
+        var isWebViewUnloaded: Bool = false
+        var hasSnapshotOverlay: Bool = false
+        var cancelLookupCount: Int = 0
+
+        init(frame: CGRect = CGRect(x: 0, y: 0, width: 390, height: 844)) {
+            slideWebView = SlideTestWebView(frame: frame, configuration: WKWebViewConfiguration())
+        }
+
+        func cancelNativeLookupForSlidePageTurn() {
+            cancelLookupCount += 1
+        }
+
+        func makeSlideDisplayLink(target _: Any, selector _: Selector) -> CADisplayLink? {
+            nil
+        }
+    }
+
+    private func makeTestImage(color: UIColor = .systemBlue) -> UIImage {
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 20, height: 20))
+        return renderer.image { ctx in
+            color.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 20, height: 20))
+        }
+    }
+
+    @MainActor
+    func testNativeChainedSlideGuardsVerticalLatchDelayedLatchZoomIdlePeekAndPendingPurge() {
+        let host = MockSlideHost()
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(
+            host: host,
+            overlayView: overlay,
+            touchTracker: tracker
+        )
+        defer {
+            host.slideWebView.setStubZoomScale(nil)
+            coordinator.teardown()
+        }
+
+        // Seed enabled knownState for section 1 (pages 1..4).
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": true,
+            "packageURL": "ebook://book-1",
+            "sectionIndex": 1,
+            "pageIndex": 2,
+            "totalPages": 6,
+            "liveNavHidden": false,
+            "presentationSignature": "light",
+            "trackingSignature": "sig-1",
+            "themeBackground": "#ffffff",
+            "reading": "ltr",
+            "hasPrevSection": true,
+            "hasNextSection": true,
+        ], webView: host.webView)
+
+        // H1: Idle peek must NOT enable native chained slide hijacking when activeSession == nil.
+        coordinator.markPeekActiveForTesting()
+        XCTAssertFalse(
+            coordinator.canStartNativeChainedSlideNow(),
+            "Idle peek without an active slide session must not hijack touches"
+        )
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 0, startUptime: 100.0)
+        tracker.moveSyntheticTouchForTesting(x: 240, y: 200, timeMs: 16, nowUptime: 100.016)
+        XCTAssertNil(coordinator.activeSessionSeqForTesting)
+        tracker.endSyntheticTouchForTesting(x: 220, y: 200, timeMs: 32, nowUptime: 100.032)
+        XCTAssertNil(coordinator.activeSessionSeqForTesting)
+
+        // Start a non-touch session and finish it into `.covering` (makeSlideDisplayLink returns nil).
+        let ctx = EBookSlideSnapshotContext(
+            packageURL: "ebook://book-1",
+            sectionIndex: 1,
+            totalPages: 6,
+            presentationSignature: "light",
+            viewportSize: host.webView.bounds.size
+        )
+        let img = makeTestImage()
+        coordinator.storeSnapshotForTesting(img, for: .init(context: ctx, pageIndex: 2, capturedNavHidden: false, trackingSignature: "sig-1"), anchorPage: 2)
+        coordinator.storeSnapshotForTesting(img, for: .init(context: ctx, pageIndex: 3, capturedNavHidden: true, trackingSignature: "sig-1"), anchorPage: 2)
+        coordinator.handleMessage([
+            "action": "begin",
+            "seq": 1,
+            "direction": 1,
+            "reading": "ltr",
+            "kind": "sameSection",
+            "sectionIndex": 1,
+            "page": 2,
+            "targetPage": 3,
+            "totalPages": 6,
+            "isTouch": false,
+            "hasPrevSection": true,
+            "hasNextSection": true,
+        ], webView: host.webView)
+        coordinator.handleMessage([
+            "action": "finish",
+            "seq": 1,
+            "commit": true,
+        ], webView: host.webView)
+        XCTAssertTrue(coordinator.canStartNativeChainedSlideNow())
+
+        // H1: Zoom > 1.01 must block native chained slide.
+        host.slideWebView.setStubZoomScale(1.5)
+        XCTAssertFalse(coordinator.canStartNativeChainedSlideNow())
+        host.slideWebView.setStubZoomScale(1.0)
+        XCTAssertTrue(coordinator.canStartNativeChainedSlideNow())
+
+        // H1: Vertical drag latch — moving vertically first latches rejection even if later drifting horizontally.
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 100, startUptime: 200.0)
+        tracker.moveSyntheticTouchForTesting(x: 298, y: 214, timeMs: 116, nowUptime: 200.016)
+        XCTAssertTrue(tracker.touchRejectedAsVerticalOrDelayed)
+        XCTAssertFalse(coordinator.canStartNativeChainedSlideNow())
+        tracker.moveSyntheticTouchForTesting(x: 220, y: 214, timeMs: 132, nowUptime: 200.032)
+        XCTAssertEqual(coordinator.activeSessionSeqForTesting, 1, "Vertical-latched touch must not start native chain on later horizontal drift")
+        tracker.endSyntheticTouchForTesting(x: 200, y: 214, timeMs: 148, nowUptime: 200.048)
+
+        // H1: Delayed touch (> 0.45s long-press/selection handle drag) latches rejection.
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 200, startUptime: 300.0)
+        tracker.moveSyntheticTouchForTesting(x: 260, y: 200, timeMs: 700, nowUptime: 300.50)
+        XCTAssertTrue(tracker.touchRejectedAsVerticalOrDelayed)
+        XCTAssertFalse(coordinator.canStartNativeChainedSlideNow())
+        XCTAssertEqual(coordinator.activeSessionSeqForTesting, 1)
+        tracker.endSyntheticTouchForTesting(x: 220, y: 200, timeMs: 720, nowUptime: 300.52)
+
+        // H4: pendingPurgeAfterActiveSession blocks native chained slide.
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 800, startUptime: 400.0)
+        coordinator.invalidateAndPurge(reason: "trackingChange", rescheduleHarvest: true)
+        XCTAssertTrue(coordinator.isPendingPurgeAfterActiveSessionForTesting)
+        XCTAssertFalse(coordinator.canStartNativeChainedSlideNow())
+        tracker.moveSyntheticTouchForTesting(x: 240, y: 200, timeMs: 816, nowUptime: 400.016)
+        XCTAssertEqual(coordinator.activeSessionSeqForTesting, 1, "Deferred purge must prevent starting a chained slide over stale snapshots")
+        tracker.endSyntheticTouchForTesting(x: 220, y: 200, timeMs: 832, nowUptime: 400.032)
+    }
+
+    @MainActor
+    func testMismatchedSectionContextDoesNotFallbackToOldChapterOrFlagsAndRespectsSessionSectionEdges() {
+        let host = MockSlideHost()
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(
+            host: host,
+            overlayView: overlay,
+            touchTracker: tracker
+        )
+        defer { coordinator.teardown() }
+
+        // Known state is for section 1 with hasNextSection: true and cached snapshots for pages 1..4.
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": true,
+            "packageURL": "ebook://book-1",
+            "sectionIndex": 1,
+            "pageIndex": 3,
+            "totalPages": 6,
+            "liveNavHidden": false,
+            "presentationSignature": "light",
+            "trackingSignature": "sig-1",
+            "themeBackground": "#ffffff",
+            "reading": "ltr",
+            "hasPrevSection": false,
+            "hasNextSection": true,
+        ], webView: host.webView)
+        let oldCtx = EBookSlideSnapshotContext(
+            packageURL: "ebook://book-1",
+            sectionIndex: 1,
+            totalPages: 6,
+            presentationSignature: "light",
+            viewportSize: host.webView.bounds.size
+        )
+        let oldImg = makeTestImage(color: .systemRed)
+        for p in 1...4 {
+            coordinator.storeSnapshotForTesting(oldImg, for: .init(context: oldCtx, pageIndex: p, capturedNavHidden: false, trackingSignature: "sig-1"), anchorPage: 3)
+        }
+
+        // Start a session in section 2 (last chapter: hasPrevSection: true, hasNextSection: false)
+        // moving from page 3 -> page 4 (last readable page of totalPages: 6).
+        coordinator.handleMessage([
+            "action": "begin",
+            "seq": 5,
+            "direction": 1,
+            "reading": "ltr",
+            "kind": "sameSection",
+            "sectionIndex": 2,
+            "page": 3,
+            "targetPage": 4,
+            "totalPages": 6,
+            "isTouch": false,
+            "hasPrevSection": true,
+            "hasNextSection": false,
+        ], webView: host.webView)
+        coordinator.handleMessage([
+            "action": "finish",
+            "seq": 5,
+            "commit": true,
+        ], webView: host.webView)
+        XCTAssertEqual(coordinator.activeSessionHasPrevSectionForTesting, true)
+        XCTAssertEqual(coordinator.activeSessionHasNextSectionForTesting, false)
+
+        // M1 + H2: With destinationImage == nil and mismatched knownState (section 1 != section 2),
+        // chaining backward MUST NOT fall back to section 1's context/snapshots.
+        tracker.beginSyntheticTouchForTesting(x: 100, y: 200, timeMs: 0, startUptime: 500.0)
+        tracker.moveSyntheticTouchForTesting(x: 180, y: 200, timeMs: 16, nowUptime: 500.016)
+        XCTAssertEqual(coordinator.activeSessionSeqForTesting, 5, "Must not borrow old chapter snapshot or slide blank-on-blank")
+        tracker.endSyntheticTouchForTesting(x: 180, y: 200, timeMs: 32, nowUptime: 500.032)
+
+        // Now supply a real destinationImage for section 2 page 4; chaining FORWARD past page 4
+        // must respect section 2's hasNextSection == false (NOT section 1's hasNextSection == true)
+        // and refuse to chain past end-of-book.
+        coordinator.setActiveSessionDestinationImageForTesting(makeTestImage(color: .systemGreen))
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 100, startUptime: 501.0)
+        tracker.moveSyntheticTouchForTesting(x: 240, y: 200, timeMs: 116, nowUptime: 501.016)
+        XCTAssertEqual(coordinator.activeSessionSeqForTesting, 5, "Must use session.hasNextSection (false), not old chapter's true")
+        tracker.endSyntheticTouchForTesting(x: 240, y: 200, timeMs: 132, nowUptime: 501.032)
+
+        // Chaining BACKWARD (page 4 -> page 3) succeeds using section 2's destinationImage.
+        tracker.beginSyntheticTouchForTesting(x: 100, y: 200, timeMs: 200, startUptime: 502.0)
+        tracker.moveSyntheticTouchForTesting(x: 180, y: 200, timeMs: 216, nowUptime: 502.016)
+        XCTAssertTrue(coordinator.activeSessionIsNativeChainedForTesting)
+        XCTAssertEqual(coordinator.activeSessionKindForTesting, .sameSection)
+        tracker.endSyntheticTouchForTesting(x: 200, y: 200, timeMs: 232, nowUptime: 502.032)
+
+        // H3: Immediately after native-chained touch ended, a late deferredTouchFlick begin must be rejected.
+        let seqAfterChain = coordinator.activeSessionSeqForTesting
+        coordinator.handleMessage([
+            "action": "begin",
+            "seq": 99,
+            "direction": 1,
+            "reading": "ltr",
+            "kind": "sameSection",
+            "sectionIndex": 2,
+            "page": 3,
+            "targetPage": 4,
+            "totalPages": 6,
+            "isTouch": false,
+            "deferredTouchFlick": true,
+            "hasPrevSection": true,
+            "hasNextSection": false,
+        ], webView: host.webView)
+        XCTAssertEqual(coordinator.activeSessionSeqForTesting, seqAfterChain)
+    }
+
+    @MainActor
+    func testStaleTouchBeginDoesNotCancelActiveSessionOrLookup() {
+        let host = MockSlideHost()
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(
+            host: host,
+            overlayView: overlay,
+            touchTracker: tracker
+        )
+        defer { coordinator.teardown() }
+
+        // Start a valid non-touch session (seq 10).
+        coordinator.handleMessage([
+            "action": "begin",
+            "seq": 10,
+            "direction": 1,
+            "reading": "ltr",
+            "kind": "sameSection",
+            "sectionIndex": 0,
+            "page": 1,
+            "targetPage": 2,
+            "totalPages": 6,
+            "isTouch": false,
+            "hasPrevSection": false,
+            "hasNextSection": true,
+        ], webView: host.webView)
+        XCTAssertEqual(coordinator.activeSessionSeqForTesting, 10)
+        host.cancelLookupCount = 0
+
+        // H5: Send a stale touch-originated begin while UIKit has no active or recently-ended touch.
+        // It must be rejected BEFORE cancelling lookup or tearing down session 10.
+        coordinator.handleMessage([
+            "action": "begin",
+            "seq": 11,
+            "direction": 1,
+            "reading": "ltr",
+            "kind": "sameSection",
+            "sectionIndex": 0,
+            "page": 1,
+            "targetPage": 2,
+            "totalPages": 6,
+            "isTouch": true,
+            "hasPrevSection": false,
+            "hasNextSection": true,
+        ], webView: host.webView)
+        XCTAssertEqual(coordinator.activeSessionSeqForTesting, 10, "Stale touch begin must not tear down existing active session")
+        XCTAssertEqual(host.cancelLookupCount, 0, "Stale touch begin must not cancel native lookup")
+    }
+#endif
 }
