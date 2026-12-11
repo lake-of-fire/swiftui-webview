@@ -78,6 +78,167 @@ public struct EBookSlideCornerRadii: Equatable, Hashable, Sendable {
     }
 }
 
+public struct EBookSlideSheetLabels: Equatable, Sendable {
+    public let topPrimaryText: String
+    public let topSecondaryText: String
+    public let bottomPercentText: String
+    public let topInset: CGFloat
+    public let bottomPadding: CGFloat
+
+    public init(
+        topPrimaryText: String = "",
+        topSecondaryText: String = "",
+        bottomPercentText: String = "",
+        topInset: CGFloat = 0,
+        bottomPadding: CGFloat = 73
+    ) {
+        self.topPrimaryText = topPrimaryText
+        self.topSecondaryText = topSecondaryText
+        self.bottomPercentText = bottomPercentText
+        self.topInset = topInset.isFinite ? max(0, topInset) : 0
+        self.bottomPadding = bottomPadding.isFinite ? max(0, bottomPadding) : 73
+    }
+
+    public var isEmpty: Bool {
+        topPrimaryText.isEmpty && topSecondaryText.isEmpty && bottomPercentText.isEmpty
+    }
+}
+
+public struct EBookSlideChromeLabels: Equatable, Sendable {
+    public let bookTitleLabel: String
+    public let pagesLeftLabel: String
+    public let showsTopLabels: Bool
+    public let showsPagesLeft: Bool
+    public let allowsTopLabelsWhenNavVisible: Bool
+    public let usesPhoneTopLayout: Bool
+    public let bottomPercentText: String
+    public let currentPageNumber: Int?
+    public let totalBookPages: Int?
+    public let topInset: CGFloat
+    public let bottomPadding: CGFloat
+    public let sectionIndex: Int?
+    public let sectionPageIndex: Int?
+
+    public init(
+        bookTitleLabel: String,
+        pagesLeftLabel: String,
+        showsTopLabels: Bool,
+        showsPagesLeft: Bool,
+        allowsTopLabelsWhenNavVisible: Bool,
+        usesPhoneTopLayout: Bool,
+        bottomPercentText: String,
+        currentPageNumber: Int?,
+        totalBookPages: Int?,
+        topInset: CGFloat,
+        bottomPadding: CGFloat,
+        sectionIndex: Int? = nil,
+        sectionPageIndex: Int? = nil
+    ) {
+        self.bookTitleLabel = bookTitleLabel
+        self.pagesLeftLabel = pagesLeftLabel
+        self.showsTopLabels = showsTopLabels
+        self.showsPagesLeft = showsPagesLeft
+        self.allowsTopLabelsWhenNavVisible = allowsTopLabelsWhenNavVisible
+        self.usesPhoneTopLayout = usesPhoneTopLayout
+        self.bottomPercentText = bottomPercentText
+        self.currentPageNumber = currentPageNumber
+        self.totalBookPages = totalBookPages
+        self.topInset = topInset.isFinite ? max(0, topInset) : 0
+        self.bottomPadding = bottomPadding.isFinite ? max(0, bottomPadding) : 73
+        self.sectionIndex = sectionIndex
+        self.sectionPageIndex = sectionPageIndex
+    }
+
+    public static func formattedPercent(currentPageNumber: Int, totalPages: Int) -> String {
+        guard totalPages > 0 else { return "" }
+        if totalPages == 1 { return "0%" }
+        let clamped = min(max(currentPageNumber, 1), totalPages)
+        let percent = (Double(clamped - 1) / Double(totalPages - 1)) * 100.0
+        return "\(Int(percent.rounded()))%"
+    }
+
+    public static func formattedPagesLeft(targetPage: Int, totalSectionPages: Int, hasNextSection: Bool) -> String {
+        let readableTotal = max(0, totalSectionPages - 2)
+        let remaining = max(0, readableTotal - targetPage)
+        guard remaining > 0 else { return "" }
+        let scope = hasNextSection ? "chapter" : "book"
+        return remaining == 1 ? "1 page left in \(scope)" : "\(remaining) pages left in \(scope)"
+    }
+
+    public func resolvedLabels(
+        forPage pageIndex: Int,
+        sourcePage: Int,
+        sectionIndex currentSectionIndex: Int,
+        totalSectionPages: Int,
+        hasNextSection: Bool,
+        navHidden: Bool,
+        kind: EBookSlideKind,
+        isCurrentSheet: Bool
+    ) -> EBookSlideSheetLabels {
+        if kind == .crossChapter && !isCurrentSheet {
+            let showTop = !navHidden && allowsTopLabelsWhenNavVisible && usesPhoneTopLayout && !bookTitleLabel.isEmpty
+            return EBookSlideSheetLabels(
+                topPrimaryText: showTop ? bookTitleLabel : "",
+                topSecondaryText: "",
+                bottomPercentText: "",
+                topInset: topInset,
+                bottomPadding: bottomPadding
+            )
+        }
+        let anchorPage = (self.sectionIndex == currentSectionIndex ? self.sectionPageIndex : nil) ?? sourcePage
+        let pageDelta = pageIndex - anchorPage
+        let resolvedPercent: String = {
+            if isCurrentSheet && pageDelta == 0 {
+                return bottomPercentText
+            }
+            if let currentPageNumber, let totalBookPages, totalBookPages > 0 {
+                return Self.formattedPercent(
+                    currentPageNumber: currentPageNumber + pageDelta,
+                    totalPages: totalBookPages
+                )
+            }
+            return bottomPercentText
+        }()
+        let showTop: Bool = {
+            if isCurrentSheet && pageDelta == 0 {
+                return showsTopLabels
+            }
+            return !navHidden && allowsTopLabelsWhenNavVisible
+        }()
+        guard showTop else {
+            return EBookSlideSheetLabels(
+                topPrimaryText: "",
+                topSecondaryText: "",
+                bottomPercentText: resolvedPercent,
+                topInset: topInset,
+                bottomPadding: bottomPadding
+            )
+        }
+        let resolvedPagesLeft: String = {
+            if isCurrentSheet && pageDelta == 0 {
+                if usesPhoneTopLayout {
+                    return showsPagesLeft ? pagesLeftLabel : ""
+                }
+                return pagesLeftLabel
+            }
+            return Self.formattedPagesLeft(
+                targetPage: pageIndex,
+                totalSectionPages: totalSectionPages,
+                hasNextSection: hasNextSection
+            )
+        }()
+        let topPrimary = usesPhoneTopLayout ? bookTitleLabel : resolvedPagesLeft
+        let topSecondary = usesPhoneTopLayout ? resolvedPagesLeft : ""
+        return EBookSlideSheetLabels(
+            topPrimaryText: topPrimary,
+            topSecondaryText: topSecondary,
+            bottomPercentText: resolvedPercent,
+            topInset: topInset,
+            bottomPadding: bottomPadding
+        )
+    }
+}
+
 public struct EBookSlideRGBA: Equatable, Sendable {
     public let r: Double
     public let g: Double
@@ -109,6 +270,7 @@ public struct EBookSlidePose: Equatable, Sendable {
 }
 
 public enum EBookSlideGeometry {
+    public static let horizontalDragClaimThreshold: CGFloat = 4
     public static let flickVelocityThreshold: Double = 0.0009
     public static let flickMinProgress: Double = 0.08
     public static let flickSampleWindowMs: Double = 100
@@ -277,6 +439,19 @@ public enum EBookSlideGeometry {
         let extent = width.isFinite ? max(0, Double(width)) : 0
         let sign: Double = (reading == .rtl ? 1 : -1) * (turn == 1 ? 1 : -1)
         return CGFloat(sign * extent * 0.14 * (1 - exp(-progress * 3)))
+    }
+
+    public static func adjustedDragOriginX(
+        startX: CGFloat,
+        currentX: CGFloat,
+        threshold: CGFloat = horizontalDragClaimThreshold
+    ) -> CGFloat {
+        guard startX.isFinite, currentX.isFinite else { return startX }
+        let dx = currentX - startX
+        let clampedThreshold = max(0, threshold)
+        guard abs(dx) > 0, clampedThreshold > 0 else { return startX }
+        let shift = min(abs(dx), clampedThreshold)
+        return dx > 0 ? (startX + shift) : (startX - shift)
     }
 
     public static func shouldCommitSlideDrag(progress: Double, velocity: Double = 0) -> Bool {
@@ -1151,8 +1326,21 @@ internal protocol EBookNativeSlideHost: AnyObject {
     var webView: EnhancedWKWebView { get }
     var isWebViewUnloaded: Bool { get }
     var hasSnapshotOverlay: Bool { get }
+    var enablesImmediateNativeIdleTouchSlide: Bool { get }
+    var isWebTextSelectionActiveForSlide: Bool { get }
+    var isNativeLookupPresentedForSlide: Bool { get }
+    var slideChromeLabels: EBookSlideChromeLabels? { get }
     func cancelNativeLookupForSlidePageTurn()
     func makeSlideDisplayLink(target: Any, selector: Selector) -> CADisplayLink?
+    func notifySlideTransitionActiveChanged(_ isActive: Bool)
+}
+
+extension EBookNativeSlideHost {
+    var enablesImmediateNativeIdleTouchSlide: Bool { false }
+    var isWebTextSelectionActiveForSlide: Bool { false }
+    var isNativeLookupPresentedForSlide: Bool { false }
+    var slideChromeLabels: EBookSlideChromeLabels? { nil }
+    func notifySlideTransitionActiveChanged(_: Bool) {}
 }
 
 @MainActor
@@ -1173,6 +1361,12 @@ internal protocol EBookSlideOverlayControlling: AnyObject {
         paperLiftMax: Double,
         isNearBlackPaper: Bool
     )
+    func setChromeLabels(
+        current: EBookSlideSheetLabels?,
+        neighbor: EBookSlideSheetLabels?,
+        direction: Int,
+        kind: EBookSlideKind
+    )
     func updatePose(
         progress: Double,
         direction: Int,
@@ -1188,6 +1382,12 @@ internal protocol EBookSlideOverlayControlling: AnyObject {
 
 extension EBookSlideOverlayControlling {
     func revealLiveWebViewUnderneath(direction _: Int) {}
+    func setChromeLabels(
+        current _: EBookSlideSheetLabels?,
+        neighbor _: EBookSlideSheetLabels?,
+        direction _: Int,
+        kind _: EBookSlideKind
+    ) {}
 }
 
 @MainActor
@@ -1242,10 +1442,14 @@ internal extension UIColor {
 internal final class SlideSheetLayerView: UIView {
     let paperView = UIView()
     let imageView = UIImageView()
+    let topPrimaryLabel = UILabel()
+    let topSecondaryLabel = UILabel()
+    let bottomPercentLabel = UILabel()
     let liftView = UIView()
     let shadeView = UIView()
     private var fallbackSnapshotView: UIView?
     private var appliedCornerRadii: EBookSlideCornerRadii = .zero
+    private var appliedLabels: EBookSlideSheetLabels?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -1257,6 +1461,26 @@ internal final class SlideSheetLayerView: UIView {
         imageView.isUserInteractionEnabled = false
         imageView.isOpaque = true
         imageView.contentMode = .scaleToFill
+
+        for label in [topPrimaryLabel, topSecondaryLabel] {
+            label.isUserInteractionEnabled = false
+            label.font = .systemFont(ofSize: 10, weight: .semibold)
+            label.textColor = .secondaryLabel
+            label.textAlignment = .center
+            label.numberOfLines = 1
+            label.adjustsFontSizeToFitWidth = true
+            label.minimumScaleFactor = 0.8
+            label.isHidden = true
+        }
+        bottomPercentLabel.isUserInteractionEnabled = false
+        bottomPercentLabel.font = .systemFont(ofSize: 10, weight: .medium)
+        bottomPercentLabel.textColor = .secondaryLabel
+        bottomPercentLabel.textAlignment = .center
+        bottomPercentLabel.numberOfLines = 1
+        bottomPercentLabel.adjustsFontSizeToFitWidth = true
+        bottomPercentLabel.minimumScaleFactor = 0.8
+        bottomPercentLabel.isHidden = true
+
         liftView.isUserInteractionEnabled = false
         liftView.backgroundColor = .white
         liftView.alpha = 0
@@ -1265,6 +1489,9 @@ internal final class SlideSheetLayerView: UIView {
         shadeView.alpha = 0
         addSubview(paperView)
         addSubview(imageView)
+        addSubview(topPrimaryLabel)
+        addSubview(topSecondaryLabel)
+        addSubview(bottomPercentLabel)
         addSubview(liftView)
         addSubview(shadeView)
     }
@@ -1278,8 +1505,52 @@ internal final class SlideSheetLayerView: UIView {
         paperView.frame = bounds
         imageView.frame = bounds
         fallbackSnapshotView?.frame = bounds
+        layoutChromeLabels()
         liftView.frame = bounds
         shadeView.frame = bounds
+    }
+
+    private func layoutChromeLabels() {
+        guard let labels = appliedLabels, !labels.isEmpty else { return }
+        let topWidth = max(0, min(320, bounds.width - 48))
+        let topX = (bounds.width - topWidth) * 0.5
+        let lineHeight: CGFloat = 12
+        var nextY = labels.topInset
+        if !labels.topPrimaryText.isEmpty {
+            topPrimaryLabel.frame = CGRect(x: topX, y: nextY, width: topWidth, height: lineHeight)
+            nextY += lineHeight
+        }
+        if !labels.topSecondaryText.isEmpty {
+            topSecondaryLabel.frame = CGRect(x: topX, y: nextY, width: topWidth, height: lineHeight)
+        }
+        if !labels.bottomPercentText.isEmpty {
+            let percentWidth: CGFloat = 60
+            let percentHeight: CGFloat = 12
+            let percentX = (bounds.width - percentWidth) * 0.5
+            let percentY = bounds.height - labels.bottomPadding - percentHeight
+            bottomPercentLabel.frame = CGRect(x: percentX, y: percentY, width: percentWidth, height: percentHeight)
+        }
+    }
+
+    func applyLabels(_ labels: EBookSlideSheetLabels?) {
+        let normalized = (labels?.isEmpty == false) ? labels : nil
+        appliedLabels = normalized
+        if let normalized {
+            topPrimaryLabel.text = normalized.topPrimaryText
+            topPrimaryLabel.isHidden = normalized.topPrimaryText.isEmpty
+            topSecondaryLabel.text = normalized.topSecondaryText
+            topSecondaryLabel.isHidden = normalized.topSecondaryText.isEmpty
+            bottomPercentLabel.text = normalized.bottomPercentText
+            bottomPercentLabel.isHidden = normalized.bottomPercentText.isEmpty
+            layoutChromeLabels()
+        } else {
+            topPrimaryLabel.text = nil
+            topPrimaryLabel.isHidden = true
+            topSecondaryLabel.text = nil
+            topSecondaryLabel.isHidden = true
+            bottomPercentLabel.text = nil
+            bottomPercentLabel.isHidden = true
+        }
     }
 
     func applyCornerRadii(_ radii: EBookSlideCornerRadii) {
@@ -1323,7 +1594,7 @@ internal final class SlideSheetLayerView: UIView {
             if let fallbackView {
                 fallbackView.isUserInteractionEnabled = false
                 fallbackView.frame = bounds
-                insertSubview(fallbackView, belowSubview: liftView)
+                insertSubview(fallbackView, belowSubview: topPrimaryLabel)
                 fallbackSnapshotView = fallbackView
             }
         }
@@ -1352,16 +1623,31 @@ internal final class SlideSheetLayerView: UIView {
 
 @MainActor
 internal final class SlideEdgeShadowView: UIView {
-    private let gradientLayer = CAGradientLayer()
+    private static let dropShadowRadius: CGFloat = 11
+    private static let dropShadowHorizontalOffset: CGFloat = 4
+    private static let dropShadowOpacity: Float = 0.24
+
+    private let hairlineLayer = CAShapeLayer()
     private var currentIsLeftSide: Bool?
     private var currentIsNearBlackPaper: Bool = false
+    private var appliedCornerRadii: EBookSlideCornerRadii = .zero
+    private var lastPathBounds: CGRect = .zero
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         isUserInteractionEnabled = false
-        gradientLayer.startPoint = CGPoint(x: 0, y: 0.5)
-        gradientLayer.endPoint = CGPoint(x: 1, y: 0.5)
-        layer.addSublayer(gradientLayer)
+        backgroundColor = .clear
+        clipsToBounds = false
+        layer.masksToBounds = false
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowRadius = Self.dropShadowRadius
+
+        hairlineLayer.fillColor = nil
+        hairlineLayer.strokeColor = UIColor.white.withAlphaComponent(0.08).cgColor
+        hairlineLayer.lineWidth = 2.0
+        hairlineLayer.isHidden = true
+        layer.addSublayer(hairlineLayer)
+
         setSide(isLeftSide: false, isNearBlackPaper: false)
     }
 
@@ -1371,10 +1657,15 @@ internal final class SlideEdgeShadowView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        gradientLayer.frame = bounds
-        CATransaction.commit()
+        if lastPathBounds != bounds {
+            rebuildShadowPath()
+        }
+    }
+
+    func applyCornerRadii(_ radii: EBookSlideCornerRadii) {
+        guard appliedCornerRadii != radii || lastPathBounds != bounds else { return }
+        appliedCornerRadii = radii
+        rebuildShadowPath()
     }
 
     func setSide(isLeftSide: Bool, isNearBlackPaper: Bool? = nil) {
@@ -1382,33 +1673,127 @@ internal final class SlideEdgeShadowView: UIView {
         guard currentIsLeftSide != isLeftSide || currentIsNearBlackPaper != nearBlack else { return }
         currentIsLeftSide = isLeftSide
         currentIsNearBlackPaper = nearBlack
-        let strong: CGColor
-        let mid: CGColor
-        let clear = UIColor.clear.cgColor
-        let leftLocations: [NSNumber]
-        let rightLocations: [NSNumber]
-        if nearBlack {
-            // Crisp 1pt seam hairline on OLED pure-black paper (surface lift handles sheet separation without a glow halo).
-            strong = UIColor.white.withAlphaComponent(0.045).cgColor
-            mid = UIColor.clear.cgColor
-            leftLocations = [0.0, 0.94, 1.0]
-            rightLocations = [0.0, 0.06, 1.0]
-        } else {
-            strong = UIColor.black.withAlphaComponent(0.16).cgColor
-            mid = UIColor.black.withAlphaComponent(0.05).cgColor
-            leftLocations = [0.0, 0.55, 1.0]
-            rightLocations = [0.0, 0.45, 1.0]
-        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if isLeftSide {
-            gradientLayer.colors = [clear, mid, strong]
-            gradientLayer.locations = leftLocations
+        if nearBlack {
+            // Crisp 1pt contour hairline on OLED pure-black paper (overSheetView clips the inner 1pt
+            // of the 2pt stroke so exactly 1pt extends cleanly around both the edge and corner curves).
+            layer.shadowOpacity = 0
+            hairlineLayer.isHidden = false
         } else {
-            gradientLayer.colors = [strong, mid, clear]
-            gradientLayer.locations = rightLocations
+            hairlineLayer.isHidden = true
+            layer.shadowColor = UIColor.black.cgColor
+            layer.shadowRadius = Self.dropShadowRadius
+            layer.shadowOffset = CGSize(
+                width: isLeftSide ? -Self.dropShadowHorizontalOffset : Self.dropShadowHorizontalOffset,
+                height: 0
+            )
+            layer.shadowOpacity = Self.dropShadowOpacity
         }
         CATransaction.commit()
+    }
+
+    private func rebuildShadowPath() {
+        lastPathBounds = bounds
+        guard bounds.width > 0, bounds.height > 0 else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.shadowPath = nil
+            hairlineLayer.path = nil
+            CATransaction.commit()
+            return
+        }
+        let path = Self.makeContinuousRoundedRectPath(in: bounds, radii: appliedCornerRadii)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.shadowPath = path
+        hairlineLayer.frame = bounds
+        hairlineLayer.path = path
+        CATransaction.commit()
+    }
+
+    internal static func makeContinuousRoundedRectPath(
+        in rect: CGRect,
+        radii: EBookSlideCornerRadii
+    ) -> CGPath {
+        if radii.isZero {
+            return CGPath(rect: rect, transform: nil)
+        }
+        let maxR = min(rect.width, rect.height) * 0.5
+        let tl = min(maxR, radii.topLeft)
+        let tr = min(maxR, radii.topRight)
+        let bl = min(maxR, radii.bottomLeft)
+        let br = min(maxR, radii.bottomRight)
+        if abs(tl - tr) < 0.01 && abs(tl - bl) < 0.01 && abs(tl - br) < 0.01 {
+            // UIBezierPath(roundedRect:cornerRadius:) natively emits Apple's continuous squircle curve
+            // and enables CoreAnimation's analytical rounded-rect shadow fast path.
+            return UIBezierPath(roundedRect: rect, cornerRadius: tl).cgPath
+        }
+        if #available(iOS 16.0, *) {
+            // Exact Apple continuous-corner squircle perimeter for asymmetric corner radii,
+            // matching UIView.cornerConfiguration on iOS 26+ without receding inward at the corner.
+            return UnevenRoundedRectangle(
+                topLeadingRadius: tl,
+                bottomLeadingRadius: bl,
+                bottomTrailingRadius: br,
+                topTrailingRadius: tr,
+                style: .continuous
+            )
+            .path(in: rect)
+            .cgPath
+        }
+        // Pre-iOS 16 fallback for asymmetric corner radii using exact circular corner arcs.
+        let path = CGMutablePath()
+        let minX = rect.minX
+        let maxX = rect.maxX
+        let minY = rect.minY
+        let maxY = rect.maxY
+        let kappa: CGFloat = 0.5522847498
+
+        let topLeftExtent = min(rect.width * 0.5, rect.height * 0.5, tl)
+        let topRightExtent = min(rect.width * 0.5, rect.height * 0.5, tr)
+        let bottomRightExtent = min(rect.width * 0.5, rect.height * 0.5, br)
+        let bottomLeftExtent = min(rect.width * 0.5, rect.height * 0.5, bl)
+
+        path.move(to: CGPoint(x: minX + topLeftExtent, y: minY))
+        path.addLine(to: CGPoint(x: maxX - topRightExtent, y: minY))
+        if topRightExtent > 0 {
+            let c = topRightExtent * (1 - kappa)
+            path.addCurve(
+                to: CGPoint(x: maxX, y: minY + topRightExtent),
+                control1: CGPoint(x: maxX - c, y: minY),
+                control2: CGPoint(x: maxX, y: minY + c)
+            )
+        }
+        path.addLine(to: CGPoint(x: maxX, y: maxY - bottomRightExtent))
+        if bottomRightExtent > 0 {
+            let c = bottomRightExtent * (1 - kappa)
+            path.addCurve(
+                to: CGPoint(x: maxX - bottomRightExtent, y: maxY),
+                control1: CGPoint(x: maxX, y: maxY - c),
+                control2: CGPoint(x: maxX - c, y: maxY)
+            )
+        }
+        path.addLine(to: CGPoint(x: minX + bottomLeftExtent, y: maxY))
+        if bottomLeftExtent > 0 {
+            let c = bottomLeftExtent * (1 - kappa)
+            path.addCurve(
+                to: CGPoint(x: minX, y: maxY - bottomLeftExtent),
+                control1: CGPoint(x: minX + c, y: maxY),
+                control2: CGPoint(x: minX, y: maxY - c)
+            )
+        }
+        path.addLine(to: CGPoint(x: minX, y: minY + topLeftExtent))
+        if topLeftExtent > 0 {
+            let c = topLeftExtent * (1 - kappa)
+            path.addCurve(
+                to: CGPoint(x: minX + topLeftExtent, y: minY),
+                control1: CGPoint(x: minX, y: minY + c),
+                control2: CGPoint(x: minX + c, y: minY)
+            )
+        }
+        path.closeSubpath()
+        return path
     }
 }
 
@@ -1457,27 +1842,22 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         resolvedSheetCornerRadii = radii
         underSheetView.applyCornerRadii(radii)
         overSheetView.applyCornerRadii(radii)
+        edgeShadowView.applyCornerRadii(radii)
         if changed {
             layoutEdgeShadowBounds()
         }
     }
 
     private func layoutEdgeShadowBounds() {
-        let insets = resolvedSheetCornerRadii.verticalEdgeInsets(isLeftSide: currentEdgeShadowIsLeftSide)
-        let maxInset = bounds.height * 0.5
-        let topInset = min(maxInset, insets.top)
-        let bottomInset = min(maxInset, insets.bottom)
-        let shadowHeight = max(0, bounds.height - topInset - bottomInset)
-        edgeShadowView.bounds = CGRect(
-            x: 0,
-            y: 0,
-            width: EBookSlideGeometry.edgeShadowWidth,
-            height: shadowHeight
-        )
-        edgeShadowView.center = CGPoint(
-            x: EBookSlideGeometry.edgeShadowWidth * 0.5,
-            y: topInset + shadowHeight * 0.5
-        )
+        let targetBounds = CGRect(origin: .zero, size: bounds.size)
+        let targetCenter = CGPoint(x: bounds.midX, y: bounds.midY)
+        if edgeShadowView.bounds != targetBounds {
+            edgeShadowView.bounds = targetBounds
+        }
+        if edgeShadowView.center != targetCenter {
+            edgeShadowView.center = targetCenter
+        }
+        edgeShadowView.applyCornerRadii(resolvedSheetCornerRadii)
     }
 
     func restoreCurtainOverSlideLayers() {
@@ -1509,9 +1889,13 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         spinnerView.color = UIColor(red: 0x8E / 255.0, green: 0x8E / 255.0, blue: 0x93 / 255.0, alpha: 1)
         spinnerView.isUserInteractionEnabled = false
 
+        // Z-order: underSheetView < edgeShadowView < overSheetView < curtainImageView
+        // Placing edgeShadowView directly behind overSheetView lets its rounded shadowPath
+        // wrap seamlessly around overSheetView's continuous corner curves while overSheetView
+        // cleanly occludes the interior.
         addSubview(underSheetView)
-        addSubview(overSheetView)
         addSubview(edgeShadowView)
+        addSubview(overSheetView)
         addSubview(curtainImageView)
     }
 
@@ -1570,10 +1954,10 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         spinnerView.removeFromSuperview()
         spinnerHostSheet = nil
 
-        // Ensure z-order: underSheetView < overSheetView < edgeShadowView
+        // Ensure z-order: underSheetView < edgeShadowView < overSheetView < curtainImageView
         bringSubviewToFront(underSheetView)
-        bringSubviewToFront(overSheetView)
         bringSubviewToFront(edgeShadowView)
+        bringSubviewToFront(overSheetView)
         bringSubviewToFront(curtainImageView)
 
         underSheetView.isHidden = false
@@ -1585,6 +1969,9 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
             isLeftSide: currentEdgeShadowIsLeftSide,
             isNearBlackPaper: isNearBlackPaper
         )
+        let needsBoundsLayout = underSheetView.bounds.size != bounds.size
+            || overSheetView.bounds.size != bounds.size
+            || edgeShadowView.bounds.size != bounds.size
         refreshSheetCornerRadii()
         layoutEdgeShadowBounds()
 
@@ -1605,8 +1992,28 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
                 attachSpinner(to: overSheetView)
             }
         }
-        setNeedsLayout()
-        layoutIfNeeded()
+        if needsBoundsLayout {
+            setNeedsLayout()
+            layoutIfNeeded()
+        }
+    }
+
+    func setChromeLabels(
+        current: EBookSlideSheetLabels?,
+        neighbor: EBookSlideSheetLabels?,
+        direction: Int,
+        kind: EBookSlideKind
+    ) {
+        if kind == .rubberBand {
+            overSheetView.applyLabels(current)
+            underSheetView.applyLabels(nil)
+        } else if direction > 0 {
+            overSheetView.applyLabels(current)
+            underSheetView.applyLabels(neighbor)
+        } else {
+            underSheetView.applyLabels(current)
+            overSheetView.applyLabels(neighbor)
+        }
     }
 
     private func attachSpinner(to sheet: SlideSheetLayerView) {
@@ -1640,6 +2047,9 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
             overSheetView.shadeView.alpha = 0
             underSheetView.shadeView.alpha = 0
             edgeShadowView.alpha = 0
+            if !edgeShadowView.isHidden {
+                edgeShadowView.isHidden = true
+            }
         } else {
             let pose = EBookSlideGeometry.slideGeometry(
                 value: progress,
@@ -1683,13 +2093,18 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
                 }
                 if currentEdgeShadowIsLeftSide != shadow.isLeftSide {
                     currentEdgeShadowIsLeftSide = shadow.isLeftSide
-                    layoutEdgeShadowBounds()
                 }
                 edgeShadowView.setSide(isLeftSide: shadow.isLeftSide)
-                edgeShadowView.transform = CGAffineTransform(translationX: shadow.x, y: 0)
+                let topSheetX = direction > 0 ? pose.currentX : pose.neighborX
+                edgeShadowView.transform = CGAffineTransform(translationX: topSheetX, y: 0)
                 edgeShadowView.alpha = CGFloat(shadow.opacity)
-            } else if edgeShadowView.alpha != 0 {
-                edgeShadowView.alpha = 0
+            } else {
+                if edgeShadowView.alpha != 0 {
+                    edgeShadowView.alpha = 0
+                }
+                if !edgeShadowView.isHidden {
+                    edgeShadowView.isHidden = true
+                }
             }
         }
         CATransaction.commit()
@@ -1745,9 +2160,11 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         spinnerHostSheet = nil
         underSheetView.isHidden = true
         underSheetView.transform = .identity
+        underSheetView.applyLabels(nil)
         underSheetView.configure(image: nil, paperColor: .clear, liftAlpha: 0, shadeAlpha: 0)
         overSheetView.isHidden = true
         overSheetView.transform = .identity
+        overSheetView.applyLabels(nil)
         overSheetView.configure(image: nil, paperColor: .clear, liftAlpha: 0, shadeAlpha: 0)
         edgeShadowView.alpha = 0
         edgeShadowView.isHidden = true
@@ -1848,7 +2265,7 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
             touchRejectedAsVerticalOrDelayed = true
             return
         }
-        guard hypot(dx, dy) >= 8 else { return }
+        guard hypot(dx, dy) >= EBookSlideGeometry.horizontalDragClaimThreshold else { return }
         if abs(dy) >= abs(dx) {
             touchRejectedAsVerticalOrDelayed = true
         } else {
@@ -2975,14 +3392,78 @@ final class EBookNativeSlideCoordinator {
     private var pendingForceStateSyncHarvest = false
     private var pendingRescheduleAfterActiveSession = false
     private var lastCoverLockedAt: CFTimeInterval = 0
+    private var isSlideTransitionActivePublished = false
+    private var chromeLabelsAnchor: (chrome: EBookSlideChromeLabels, sectionIndex: Int, pageIndex: Int)?
     nonisolated(unsafe) private var notificationTokens: [NSObjectProtocol] = []
+
+    private func setSlideTransitionActivePublished(_ active: Bool) {
+        guard isSlideTransitionActivePublished != active else { return }
+        isSlideTransitionActivePublished = active
+        host?.notifySlideTransitionActiveChanged(active)
+    }
+
+    private func applyChromeLabelsForSlide(
+        page: Int,
+        targetPage: Int,
+        sectionIndex: Int,
+        totalPages: Int,
+        direction: Int,
+        hasNextSection: Bool,
+        sourceNavHidden: Bool,
+        kind: EBookSlideKind,
+        isChainedContinuation: Bool = false
+    ) {
+        guard let chrome = host?.slideChromeLabels else {
+            chromeLabelsAnchor = nil
+            overlayView.setChromeLabels(current: nil, neighbor: nil, direction: direction, kind: kind)
+            return
+        }
+        let anchorPage: Int
+        if isChainedContinuation,
+           let anchor = chromeLabelsAnchor,
+           anchor.sectionIndex == sectionIndex,
+           anchor.chrome == chrome {
+            anchorPage = anchor.pageIndex
+        } else {
+            anchorPage = page
+            chromeLabelsAnchor = (chrome: chrome, sectionIndex: sectionIndex, pageIndex: page)
+        }
+        let currentLabels = chrome.resolvedLabels(
+            forPage: page,
+            sourcePage: anchorPage,
+            sectionIndex: sectionIndex,
+            totalSectionPages: totalPages,
+            hasNextSection: hasNextSection,
+            navHidden: sourceNavHidden,
+            kind: kind,
+            isCurrentSheet: true
+        )
+        let neighborLabels: EBookSlideSheetLabels? = kind == .rubberBand
+            ? nil
+            : chrome.resolvedLabels(
+                forPage: targetPage,
+                sourcePage: anchorPage,
+                sectionIndex: sectionIndex,
+                totalSectionPages: totalPages,
+                hasNextSection: hasNextSection,
+                navHidden: direction > 0,
+                kind: kind,
+                isCurrentSheet: false
+            )
+        overlayView.setChromeLabels(
+            current: currentLabels,
+            neighbor: neighborLabels,
+            direction: direction,
+            kind: kind
+        )
+    }
 
     var shouldSuppressUnhandledTap: Bool {
         if activeSession != nil { return true }
 #if os(iOS)
         return touchTracker?.recentEndedTouch(
             withinMs: 80,
-            minimumHorizontalTravel: 6.0,
+            minimumHorizontalTravel: EBookSlideGeometry.horizontalDragClaimThreshold,
             includeConsumed: true
         ) != nil
 #else
@@ -3346,8 +3827,10 @@ final class EBookNativeSlideCoordinator {
         harvestGate.markPeekRestored()
         activeSession = nil
         knownState = nil
+        chromeLabelsAnchor = nil
         purgeRingBuffer()
         overlayView.resetAndHide()
+        setSlideTransitionActivePublished(false)
     }
 
     func handleViewportResize(newSize _: CGSize) {
@@ -3444,6 +3927,7 @@ final class EBookNativeSlideCoordinator {
                 }
             } else {
                 overlayView.hideSlideLayers()
+                setSlideTransitionActivePublished(false)
             }
         }
         let hasActiveWork = harvestGate.isHarvesting || harvestGate.isPeekActive || pendingPeekRestoreTask != nil
@@ -3507,6 +3991,7 @@ final class EBookNativeSlideCoordinator {
                 }
             } else if seq == nil && force {
                 overlayView.hideSlideLayers()
+                setSlideTransitionActivePublished(false)
                 let allowHarvest = drainPendingPurgeIfIdle()
                 if allowHarvest, knownState?.enabled == true {
                     scheduleIdleHarvest()
@@ -3830,6 +4315,7 @@ final class EBookNativeSlideCoordinator {
             stopDisplayLink()
             if !keepSlideLayersUntilPeekRestore {
                 overlayView.hideSlideLayers()
+                setSlideTransitionActivePublished(false)
             }
         } else {
             stopDisplayLink()
@@ -3927,18 +4413,28 @@ final class EBookNativeSlideCoordinator {
 
 #if os(iOS)
         let startX: CGFloat = {
-            if let tracker, tracker.hasActiveTouch { return tracker.startX }
-            if let endedFlick { return endedFlick.startX }
+            if let tracker, tracker.hasActiveTouch {
+                return EBookSlideGeometry.adjustedDragOriginX(
+                    startX: tracker.startX,
+                    currentX: tracker.latestX
+                )
+            }
+            if let endedFlick {
+                return EBookSlideGeometry.adjustedDragOriginX(
+                    startX: endedFlick.startX,
+                    currentX: endedFlick.endX
+                )
+            }
             return 0
         }()
         let liveProgress: Double = {
             let sign: Double = reading == .rtl ? 1 : -1
             if let tracker, tracker.hasActiveTouch {
-                let signed = sign * Double(tracker.latestX - tracker.startX) / Double(width)
+                let signed = sign * Double(tracker.latestX - startX) / Double(width)
                 return max(0, min(1, signed * Double(direction)))
             }
             if let endedFlick {
-                let signed = sign * Double(endedFlick.endX - endedFlick.startX) / Double(width)
+                let signed = sign * Double(endedFlick.endX - startX) / Double(width)
                 return max(0, min(1, signed * Double(direction)))
             }
             return max(0, min(1, initialProgress))
@@ -4101,6 +4597,17 @@ final class EBookNativeSlideCoordinator {
                     paperLiftMax: paperLiftMax,
                     isNearBlackPaper: isNearBlackPaper
                 )
+                self.applyChromeLabelsForSlide(
+                    page: page,
+                    targetPage: targetPage,
+                    sectionIndex: sectionIndex,
+                    totalPages: totalPages,
+                    direction: direction,
+                    hasNextSection: hasNextSection,
+                    sourceNavHidden: currentSession.sourceNavHidden,
+                    kind: kind
+                )
+                self.setSlideTransitionActivePublished(true)
                 self.overlayView.updatePose(
                     progress: currentSession.progress,
                     direction: direction,
@@ -4129,6 +4636,17 @@ final class EBookNativeSlideCoordinator {
             paperLiftMax: paperLiftMax,
             isNearBlackPaper: isNearBlackPaper
         )
+        applyChromeLabelsForSlide(
+            page: page,
+            targetPage: targetPage,
+            sectionIndex: sectionIndex,
+            totalPages: totalPages,
+            direction: direction,
+            hasNextSection: hasNextSection,
+            sourceNavHidden: session.sourceNavHidden,
+            kind: kind
+        )
+        setSlideTransitionActivePublished(true)
 #if DEBUG
         Self.debugLogger.debug(
             "begin seq=\(seq) s=\(sectionIndex) p=\(page)->\(targetPage)/\(totalPages) kind=\(kind.rawValue, privacy: .public) dir=\(direction) cur=\(currentImage != nil) nbr=\(neighborImage != nil) known=\(self.knownState != nil) touchOwned=\(touchOwned) bg=\(themeBackground ?? "", privacy: .public)"
@@ -4232,6 +4750,7 @@ final class EBookNativeSlideCoordinator {
               seq == session.seq else {
             return
         }
+        if abs(session.progress - clamped) < 1e-6 { return }
         session.progress = clamped
         activeSession = session
         guard !session.awaitingCurrentSnapshot else { return }
@@ -4924,7 +5443,11 @@ final class EBookNativeSlideCoordinator {
         let neighborImage = neighborResolution.image
         let neighborNeedsLiveRefresh = !neighborResolution.isExactMatch
 
-        let startX = tracker.startX
+        let rawStartX = tracker.startX
+        let startX = EBookSlideGeometry.adjustedDragOriginX(
+            startX: rawStartX,
+            currentX: currentX
+        )
         let signed = sign * Double(currentX - startX) / Double(width)
         let liveProgress = max(0, min(1, signed * Double(direction)))
 
@@ -4962,6 +5485,18 @@ final class EBookNativeSlideCoordinator {
             paperLiftMax: paper.liftMax,
             isNearBlackPaper: paper.isNearBlack
         )
+        applyChromeLabelsForSlide(
+            page: basePage,
+            targetPage: targetPage,
+            sectionIndex: sectionIndex,
+            totalPages: totalPages,
+            direction: direction,
+            hasNextSection: hasNextSection,
+            sourceNavHidden: outgoingNavHidden,
+            kind: kind,
+            isChainedContinuation: true
+        )
+        setSlideTransitionActivePublished(true)
         overlayView.updatePose(progress: liveProgress, direction: direction, reading: reading, kind: kind)
         activeSession = session
         Self.trace("chainedBegin seq=\(seq) p=\(basePage)->\(targetPage)/\(totalPages) kind=\(kind.rawValue) dir=\(direction) curFallback=\(outgoingFallbackView != nil) nbrHit=\(neighborImage != nil) flick=\(isInitialFlick) inFlight=\(inFlightJSCommitTask != nil) cached=[\(ringBuffer.cachedPagesSummaryForTrace)]")
@@ -4997,7 +5532,280 @@ final class EBookNativeSlideCoordinator {
             tracker.consumeEndedTouch()
             let velSamples = tracker.samples.map { sample in
                 EBookSlideGeometry.VelocitySample(
-                    signed: sign * Double(sample.x - startX) / Double(width),
+                    signed: sign * Double(sample.x - rawStartX) / Double(width),
+                    timeMs: sample.timeMs
+                )
+            }
+            let velocity = EBookSlideGeometry.releaseVelocity(
+                samples: velSamples,
+                releaseTimeMs: flickTimeMs,
+                direction: direction
+            )
+            let shouldCommit = Self.shouldCommitChainedInitialFlick(
+                kind: kind,
+                progress: liveProgress,
+                velocity: velocity,
+                absDeltaX: abs(dx),
+                velocitySampleCount: velSamples.count
+            )
+            activeSession?.isTouchDriven = false
+            beginSettle(commit: shouldCommit, velocity: velocity)
+        } else {
+            startHighFrameRateDisplayLink()
+        }
+        return true
+    }
+
+    internal func canStartNativeIdleSlideNow() -> Bool {
+        guard let host,
+              host.enablesImmediateNativeIdleTouchSlide,
+              !host.isWebViewUnloaded,
+              !host.hasSnapshotOverlay,
+              !host.isWebTextSelectionActiveForSlide,
+              !host.isNativeLookupPresentedForSlide,
+              !pendingPurgeAfterActiveSession,
+              activeSession == nil,
+              inFlightJSCommitTask == nil,
+              pendingChainedCommit == nil,
+              pendingBeginAfterProtectedCommit == nil,
+              !harvestGate.isPeekActive,
+              pendingPeekRestoreTask == nil,
+              let state = knownState,
+              state.enabled,
+              EBookSlideSnapshotRingBuffer<WebViewSnapshotPlatformImage>.isValidReadablePage(
+                  state.pageIndex,
+                  totalPages: state.context.totalPages
+              ) else {
+            return false
+        }
+        if let tracker = touchTracker, tracker.touchRejectedAsVerticalOrDelayed {
+            return false
+        }
+        if host.webView.scrollView.zoomScale > 1.01 {
+            return false
+        }
+        return true
+    }
+
+    @discardableResult
+    private func tryStartNativeIdleSlide(
+        dx: CGFloat,
+        currentX: CGFloat,
+        isInitialFlick: Bool,
+        flickTimeMs: Double = 0
+    ) -> Bool {
+        guard canStartNativeIdleSlideNow(),
+              let host,
+              let state = knownState,
+              let tracker = touchTracker else {
+            return false
+        }
+        let webView = host.webView
+        let width = max(1, webView.bounds.width)
+        let basePage = state.pageIndex
+        let sectionIndex = state.context.sectionIndex
+        let totalPages = state.context.totalPages
+        let reading = state.reading
+        let context = state.context
+        let hasPrevSection = state.hasPrevSection
+        let hasNextSection = state.hasNextSection
+
+        let sign: Double = reading == .rtl ? 1 : -1
+        let signedDelta = sign * Double(dx)
+        let direction = signedDelta < 0 ? -1 : 1
+        let targetPage = basePage + direction
+        let kind: EBookSlideKind
+        if EBookSlideSnapshotRingBuffer<WebViewSnapshotPlatformImage>.isValidReadablePage(
+            targetPage,
+            totalPages: totalPages
+        ) {
+            kind = .sameSection
+        } else if targetPage < 1 {
+            kind = hasPrevSection ? .crossChapter : .rubberBand
+        } else {
+            // Let JS handle end-of-book endcap handoff cleanly.
+            guard hasNextSection else { return false }
+            kind = .crossChapter
+        }
+
+        var currentMatchesExactTracking = false
+        let currentImage: WebViewSnapshotPlatformImage? = {
+            if let exact = ringBuffer.matchingEntry(
+                in: .current,
+                context: context,
+                pageIndex: basePage,
+                requiredNavHidden: state.liveNavHidden,
+                requiredTrackingSignature: state.trackingSignature
+            )?.image {
+                currentMatchesExactTracking = true
+                return exact
+            }
+            if let navMatch = ringBuffer.matchingEntry(
+                in: .current,
+                context: context,
+                pageIndex: basePage,
+                requiredNavHidden: state.liveNavHidden
+            )?.image {
+                return navMatch
+            }
+            return ringBuffer.matchingEntry(in: .current, context: context, pageIndex: basePage)?.image
+        }()
+        let currentFallbackView: AnyObject? = {
+            guard currentImage == nil || !currentMatchesExactTracking else { return nil }
+            guard !harvestGate.isPeekActive,
+                  pendingPeekRestoreTask == nil,
+                  overlayView.isCurtainHidden,
+                  webView.window != nil,
+                  webView.bounds.width >= 2,
+                  webView.bounds.height >= 2 else {
+                return nil
+            }
+            return webView.snapshotView(afterScreenUpdates: false)
+        }()
+        guard currentImage != nil || currentFallbackView != nil else {
+            return false
+        }
+
+        fireClearJSDeferredSwipe(
+            in: webView,
+            maxTouchStartEpochMs: tracker.touchStartEpochMs > 0 ? tracker.touchStartEpochMs : nil
+        )
+        host.cancelNativeLookupForSlidePageTurn()
+        idleHarvestTask?.cancel()
+        idleHarvestTask = nil
+        if harvestGate.isHarvesting {
+            _ = harvestGate.cancelForTouchBegan()
+            activeHarvestTask?.cancel()
+            activeHarvestTask = nil
+            overlayView.hideCurtain()
+        }
+        pendingBeginSnapshotTask?.cancel()
+        pendingBeginSnapshotTask = nil
+        pendingTouchNeighborSnapshotTask?.cancel()
+        pendingTouchNeighborSnapshotTask = nil
+        activeTouchPeekCurtainImage = nil
+        safetyTimeoutTask?.cancel()
+        safetyTimeoutTask = nil
+        stopDisplayLink()
+
+        let seq = nextNativeChainedSeq
+        nextNativeChainedSeq -= 1
+        currentTouchOwnedByNativeChain = true
+
+        let paper = resolvePaperStyle(themeBackground: state.themeBackground, webView: webView)
+        let canStartLiveUnderneathJump = kind == .sameSection
+            && direction > 0
+            && webView.window != nil
+            && webView.bounds.width >= 2
+            && webView.bounds.height >= 2
+            && EBookSlideSnapshotRingBuffer<WebViewSnapshotPlatformImage>.isValidReadablePage(
+                targetPage,
+                totalPages: totalPages
+            )
+        let neighborResolution = resolveNeighborSnapshot(
+            forPage: targetPage,
+            direction: direction,
+            kind: kind,
+            context: context,
+            requiredTrackingSignature: state.trackingSignature,
+            preferLiveMissOverStaleForward: canStartLiveUnderneathJump
+        )
+        let neighborImage = neighborResolution.image
+        let neighborNeedsLiveRefresh = !neighborResolution.isExactMatch
+
+        let rawStartX = tracker.startX
+        let startX = EBookSlideGeometry.adjustedDragOriginX(
+            startX: rawStartX,
+            currentX: currentX
+        )
+        let signed = sign * Double(currentX - startX) / Double(width)
+        let liveProgress = max(0, min(1, signed * Double(direction)))
+
+        let session = ActiveSession(
+            seq: seq,
+            sectionIndex: sectionIndex,
+            page: basePage,
+            targetPage: targetPage,
+            totalPages: totalPages,
+            direction: direction,
+            reading: reading,
+            kind: kind,
+            hasPrevSection: hasPrevSection,
+            hasNextSection: hasNextSection,
+            startX: startX,
+            width: width,
+            baseProgress: 0,
+            progress: liveProgress,
+            isTouchDriven: !isInitialFlick,
+            commitContext: context,
+            isNativeChained: true,
+            sourceNavHidden: state.liveNavHidden,
+            sourceImage: currentImage,
+            destinationImage: neighborImage
+        )
+
+        overlayView.beginSlide(
+            direction: direction,
+            reading: reading,
+            kind: kind,
+            currentImage: currentFallbackView == nil ? currentImage : nil,
+            currentFallbackView: currentFallbackView,
+            neighborImage: neighborImage,
+            paperColor: paper.rgba,
+            paperLiftMax: paper.liftMax,
+            isNearBlackPaper: paper.isNearBlack
+        )
+        applyChromeLabelsForSlide(
+            page: basePage,
+            targetPage: targetPage,
+            sectionIndex: sectionIndex,
+            totalPages: totalPages,
+            direction: direction,
+            hasNextSection: hasNextSection,
+            sourceNavHidden: state.liveNavHidden,
+            kind: kind
+        )
+        setSlideTransitionActivePublished(true)
+        overlayView.updatePose(progress: liveProgress, direction: direction, reading: reading, kind: kind)
+        activeSession = session
+        Self.trace("idleNativeBegin seq=\(seq) p=\(basePage)->\(targetPage)/\(totalPages) kind=\(kind.rawValue) dir=\(direction) curFallback=\(currentFallbackView != nil) nbrHit=\(neighborImage != nil) flick=\(isInitialFlick) cached=[\(ringBuffer.cachedPagesSummaryForTrace)]")
+
+        if kind == .sameSection,
+           (neighborImage == nil || neighborNeedsLiveRefresh),
+           webView.window != nil,
+           webView.bounds.width >= 2,
+           webView.bounds.height >= 2,
+           EBookSlideSnapshotRingBuffer<WebViewSnapshotPlatformImage>.isValidReadablePage(
+               targetPage,
+               totalPages: totalPages
+           ) {
+            if direction > 0 {
+                if neighborImage == nil {
+                    startLiveUnderneathJump(
+                        seq: seq,
+                        targetPage: targetPage,
+                        lookupContext: context,
+                        curtainFallback: currentImage,
+                        webView: webView
+                    )
+                }
+            } else if !harvestGate.isPeekActive || pendingPeekRestoreTask != nil {
+                startLiveTouchNeighborCapture(
+                    seq: seq,
+                    direction: direction,
+                    targetPage: targetPage,
+                    lookupContext: context,
+                    curtainFallback: currentImage,
+                    webView: webView
+                )
+            }
+        }
+
+        if isInitialFlick {
+            tracker.consumeEndedTouch()
+            let velSamples = tracker.samples.map { sample in
+                EBookSlideGeometry.VelocitySample(
+                    signed: sign * Double(sample.x - rawStartX) / Double(width),
                     timeMs: sample.timeMs
                 )
             }
@@ -5025,7 +5833,7 @@ final class EBookNativeSlideCoordinator {
         if let tracker = touchTracker, canStartNativeChainedSlideNow() {
             let dx = x - tracker.startX
             let dy = tracker.latestY - tracker.startY
-            if abs(dx) >= 8 && abs(dx) > abs(dy) {
+            if abs(dx) >= EBookSlideGeometry.horizontalDragClaimThreshold && abs(dx) > abs(dy) {
                 _ = tryStartNativeChainedSlide(dx: dx, currentX: x, isInitialFlick: false)
             } else if let session = activeSession,
                session.isSettling,
@@ -5036,6 +5844,15 @@ final class EBookNativeSlideCoordinator {
                 _ = preemptCommittingSettleIfPossible()
             }
             return
+        }
+        if let tracker = touchTracker, canStartNativeIdleSlideNow() {
+            let dx = x - tracker.startX
+            let dy = tracker.latestY - tracker.startY
+            if abs(dx) >= EBookSlideGeometry.horizontalDragClaimThreshold && abs(dx) > abs(dy) {
+                if tryStartNativeIdleSlide(dx: dx, currentX: x, isInitialFlick: false) {
+                    return
+                }
+            }
         }
         guard var session = activeSession,
               session.isTouchDriven,
@@ -5073,8 +5890,19 @@ final class EBookNativeSlideCoordinator {
            canStartNativeChainedSlideNow() {
             let dx = x - tracker.startX
             let dy = tracker.latestY - tracker.startY
-            if abs(dx) >= 16 && abs(dx) > abs(dy) {
+            if abs(dx) >= 12 && abs(dx) > abs(dy) {
                 if tryStartNativeChainedSlide(dx: dx, currentX: x, isInitialFlick: true, flickTimeMs: timeMs) {
+                    return
+                }
+            }
+        }
+        if !cancelled,
+           let tracker = touchTracker,
+           canStartNativeIdleSlideNow() {
+            let dx = x - tracker.startX
+            let dy = tracker.latestY - tracker.startY
+            if abs(dx) >= 12 && abs(dx) > abs(dy) {
+                if tryStartNativeIdleSlide(dx: dx, currentX: x, isInitialFlick: true, flickTimeMs: timeMs) {
                     return
                 }
             }
@@ -5205,7 +6033,8 @@ final class EBookNativeSlideCoordinator {
             return false
         }
 #if os(iOS)
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+        let screenMaxFPS = Float(max(60, host?.webView.window?.screen.maximumFramesPerSecond ?? 120))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: screenMaxFPS, maximum: screenMaxFPS, preferred: screenMaxFPS)
 #elseif os(macOS)
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
 #endif
@@ -5262,46 +6091,8 @@ final class EBookNativeSlideCoordinator {
             reading: session.reading,
             kind: session.kind
         )
-        // Dispatch same-section JS commit once the spring is in its sub-15pt asymptotic tail
-        // so WebContent scrolling + hydration overlap the tail instead of extending cover hold.
-        if session.shouldCommit,
-           session.kind == .sameSection,
-           !session.jsCommitDispatched,
-           progress >= 0.96,
-           t < 1.0 {
-            if session.isNativeChained {
-                session.jsCommitDispatched = true
-                if !session.travelDirectionRecorded {
-                    session.travelDirectionRecorded = true
-                    recordTravelDirection(session.direction)
-                }
-                activeSession = session
-                if let ctx = session.commitContext {
-                    promoteRingBufferToPage(
-                        session.targetPage,
-                        context: ctx,
-                        preferredDirection: preferredHarvestDirection,
-                        directionStreak: preferredHarvestDirectionStreak
-                    )
-                    prepareNearWindowEntriesForDisplay(around: session.targetPage, context: ctx)
-                }
-                enqueueChainedCommit(PendingChainedCommit(
-                    sessionSeq: session.seq,
-                    sectionIndex: session.sectionIndex,
-                    targetPage: session.targetPage,
-                    direction: session.direction,
-                    kind: .sameSection,
-                    context: session.commitContext
-                ))
-            } else {
-                if !session.travelDirectionRecorded {
-                    session.travelDirectionRecorded = true
-                    recordTravelDirection(session.direction)
-                    activeSession = session
-                }
-                dispatchJSCompletion(for: session, committed: true)
-            }
-        }
+        // Keep the main thread 100% free of WebKit JS commit / SwiftUI HUD updates until
+        // the critically-damped ease-out reaches t == 1.0 so the final pixels never stall or jump.
         if t >= 1.0 {
             stopDisplayLink()
             finishDisplayLinkSettle()
@@ -5573,6 +6364,7 @@ final class EBookNativeSlideCoordinator {
                 }
             } else {
                 self.overlayView.hideSlideLayers()
+                self.setSlideTransitionActivePublished(false)
                 let allowHarvest = self.drainPendingPurgeIfIdle()
                 if !self.replayPendingBeginIfAvailable(), allowHarvest {
                     self.schedulePostTurnHarvest()
@@ -5998,6 +6790,7 @@ final class EBookNativeSlideCoordinator {
                 }
                 lastCoverLockedAt = 0
                 overlayView.hideSlideLayers()
+                setSlideTransitionActivePublished(false)
             }
         }
         return drainPendingPurgeIfIdle()
@@ -6116,6 +6909,7 @@ final class EBookNativeSlideCoordinator {
                    self.inFlightJSCommitTask == nil,
                    self.pendingChainedCommit == nil {
                     self.overlayView.hideSlideLayers()
+                    self.setSlideTransitionActivePublished(false)
                 }
                 return
             }
@@ -6136,6 +6930,7 @@ final class EBookNativeSlideCoordinator {
                self.inFlightJSCommitTask == nil,
                self.pendingChainedCommit == nil {
                 self.overlayView.hideSlideLayers()
+                self.setSlideTransitionActivePublished(false)
             }
         }
     }
@@ -6592,6 +7387,9 @@ final class EBookNativeSlideCoordinator {
     internal var preferredHarvestDirectionStreakForTesting: Int { preferredHarvestDirectionStreak }
     internal var hasCommitPipelineWorkForTesting: Bool {
         inFlightJSCommitTask != nil || pendingChainedCommit != nil
+    }
+    internal var activeDisplayLinkPreferredFrameRateRangeForTesting: CAFrameRateRange? {
+        displayLink?.preferredFrameRateRange
     }
 
     internal func storeSnapshotForTesting(

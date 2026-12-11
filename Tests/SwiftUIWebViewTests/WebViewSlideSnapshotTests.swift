@@ -454,17 +454,44 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             XCTAssertTrue(overlay.underSheetView.clipsToBounds)
             XCTAssertFalse(overlay.underSheetView.isOpaque)
         }
-        // Edge shadow spans strictly between topLeft (55) and bottomLeft (47) corner curves.
-        XCTAssertEqual(overlay.edgeShadowView.bounds.height, 844 - 55 - 47, accuracy: 0.01)
-        XCTAssertEqual(overlay.edgeShadowView.center.y, 55 + (844 - 55 - 47) * 0.5, accuracy: 0.01)
+        // Edge shadow spans the full sheet bounds (wrapping seamlessly around top/bottom corner curves)
+        // and sits directly behind overSheetView and above underSheetView.
+        XCTAssertEqual(overlay.edgeShadowView.bounds.size.width, 390, accuracy: 0.01)
+        XCTAssertEqual(overlay.edgeShadowView.bounds.size.height, 844, accuracy: 0.01)
+        XCTAssertEqual(overlay.edgeShadowView.center.x, 195, accuracy: 0.01)
+        XCTAssertEqual(overlay.edgeShadowView.center.y, 422, accuracy: 0.01)
+        let underIdx = overlay.subviews.firstIndex(of: overlay.underSheetView) ?? -1
+        let shadowIdx = overlay.subviews.firstIndex(of: overlay.edgeShadowView) ?? -1
+        let overIdx = overlay.subviews.firstIndex(of: overlay.overSheetView) ?? -1
+        XCTAssertLessThan(underIdx, shadowIdx)
+        XCTAssertLessThan(shadowIdx, overIdx)
+        XCTAssertNotNil(overlay.edgeShadowView.layer.shadowPath)
+        XCTAssertEqual(overlay.edgeShadowView.layer.shadowPath?.boundingBox.height ?? 0, 844, accuracy: 0.5)
+        // OLED pure-black paper uses the 1pt contour hairline rather than black drop shadow.
+        XCTAssertEqual(overlay.edgeShadowView.layer.shadowOpacity, 0, accuracy: 0.001)
 
-        // Clearing back to .zero restores squared opaque sheets and full-height edge shadow.
+        // Normal light paper activates the rounded-rect drop shadow wrapping around the corners.
+        overlay.beginSlide(
+            direction: 1,
+            reading: .ltr,
+            kind: .sameSection,
+            currentImage: nil,
+            neighborImage: nil,
+            paperColor: EBookSlideRGBA(r: 1, g: 1, b: 1, a: 1),
+            paperLiftMax: 0,
+            isNearBlackPaper: false
+        )
+        XCTAssertGreaterThan(overlay.edgeShadowView.layer.shadowOpacity, 0)
+        XCTAssertEqual(overlay.edgeShadowView.layer.shadowOffset.width, 4, accuracy: 0.01)
+
+        // Clearing back to .zero restores squared opaque sheets and full-height rectangular shadow path.
         overlay.setExplicitContainerCornerRadii(.zero)
         if #available(iOS 26.0, *) {
             XCTAssertFalse(overlay.overSheetView.clipsToBounds)
             XCTAssertTrue(overlay.overSheetView.isOpaque)
         }
         XCTAssertEqual(overlay.edgeShadowView.bounds.height, 844, accuracy: 0.01)
+        XCTAssertEqual(overlay.edgeShadowView.layer.shadowPath?.boundingBox.height ?? 0, 844, accuracy: 0.5)
     }
 #elseif os(macOS)
     @MainActor
@@ -1157,6 +1184,11 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         var webView: EnhancedWKWebView { slideWebView }
         var isWebViewUnloaded: Bool = false
         var hasSnapshotOverlay: Bool = false
+        var enablesImmediateNativeIdleTouchSlide: Bool = false
+        var isWebTextSelectionActiveForSlide: Bool = false
+        var isNativeLookupPresentedForSlide: Bool = false
+        var slideChromeLabels: EBookSlideChromeLabels?
+        var slideTransitionActiveEvents: [Bool] = []
         var cancelLookupCount: Int = 0
 
         init(frame: CGRect = CGRect(x: 0, y: 0, width: 390, height: 844)) {
@@ -1165,6 +1197,10 @@ final class WebViewSlideSnapshotTests: XCTestCase {
 
         func cancelNativeLookupForSlidePageTurn() {
             cancelLookupCount += 1
+        }
+
+        func notifySlideTransitionActiveChanged(_ isActive: Bool) {
+            slideTransitionActiveEvents.append(isActive)
         }
 
         var returnRealDisplayLink = false
@@ -3640,6 +3676,269 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertEqual(coordinator.activeSessionDestinationNavHiddenForTesting, true)
         XCTAssertFalse(overlay.overSheetView.isHidden)
         XCTAssertTrue(overlay.underSheetView.isHidden)
+    }
+
+    func testAdjustedDragOriginXEliminatesStartJumpAndPreservesFastFlicks() {
+        // Crossing 4pt threshold gently: starts right near 0pt travel (no big jump).
+        let gentleOrigin = EBookSlideGeometry.adjustedDragOriginX(startX: 300, currentX: 295.5)
+        XCTAssertEqual(gentleOrigin, 296, accuracy: 0.001)
+        XCTAssertEqual(abs(295.5 - gentleOrigin), 0.5, accuracy: 0.001)
+
+        // Rightward gentle drag crossing 4pt threshold.
+        let rightOrigin = EBookSlideGeometry.adjustedDragOriginX(startX: 100, currentX: 104.5)
+        XCTAssertEqual(rightOrigin, 104, accuracy: 0.001)
+
+        // Fast 1-frame flick jumping 20pt: subtracts only the 4pt dead zone, preserving 16pt travel.
+        let flickOrigin = EBookSlideGeometry.adjustedDragOriginX(startX: 300, currentX: 280)
+        XCTAssertEqual(flickOrigin, 296, accuracy: 0.001)
+        XCTAssertEqual(abs(280 - flickOrigin), 16, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testImmediateNativeIdleTouchSlideStartsAt4ptWithZeroJumpAndSlidingChromeLabels() {
+        let host = MockSlideHost()
+        host.enablesImmediateNativeIdleTouchSlide = true
+        host.slideChromeLabels = EBookSlideChromeLabels(
+            bookTitleLabel: "Test Book",
+            pagesLeftLabel: "5 pages left in chapter",
+            showsTopLabels: true,
+            showsPagesLeft: true,
+            allowsTopLabelsWhenNavVisible: true,
+            usesPhoneTopLayout: true,
+            bottomPercentText: "20%",
+            currentPageNumber: 21,
+            totalBookPages: 101,
+            topInset: 0,
+            bottomPadding: 73
+        )
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        overlay.layoutIfNeeded()
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(
+            host: host,
+            overlayView: overlay,
+            touchTracker: tracker
+        )
+        defer { coordinator.teardown() }
+
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": true,
+            "packageURL": "ebook://idle-instant",
+            "sectionIndex": 0,
+            "pageIndex": 3,
+            "totalPages": 10, // readable 1..8 -> page 3 has 5 pages left
+            "liveNavHidden": false,
+            "presentationSignature": "light",
+            "trackingSignature": "sig-1",
+            "themeBackground": "#ffffff",
+            "reading": "ltr",
+            "hasPrevSection": true,
+            "hasNextSection": true,
+        ], webView: host.webView)
+        let ctx = EBookSlideSnapshotContext(
+            packageURL: "ebook://idle-instant",
+            sectionIndex: 0,
+            totalPages: 10,
+            presentationSignature: "light",
+            viewportSize: host.webView.bounds.size
+        )
+        let img = makeTestImage()
+        coordinator.storeSnapshotForTesting(img, for: .init(context: ctx, pageIndex: 2, capturedNavHidden: false, trackingSignature: "sig-1"), anchorPage: 3)
+        coordinator.storeSnapshotForTesting(img, for: .init(context: ctx, pageIndex: 3, capturedNavHidden: false, trackingSignature: "sig-1"), anchorPage: 3)
+        coordinator.storeSnapshotForTesting(img, for: .init(context: ctx, pageIndex: 4, capturedNavHidden: true, trackingSignature: "sig-1"), anchorPage: 3)
+
+        // Guard checks: active text selection or presented lookup popover must block immediate native idle pickup.
+        host.isWebTextSelectionActiveForSlide = true
+        XCTAssertFalse(coordinator.canStartNativeIdleSlideNow())
+        host.isWebTextSelectionActiveForSlide = false
+        host.isNativeLookupPresentedForSlide = true
+        XCTAssertFalse(coordinator.canStartNativeIdleSlideNow())
+        host.isNativeLookupPresentedForSlide = false
+        XCTAssertTrue(coordinator.canStartNativeIdleSlideNow())
+
+        // Below 4pt must not start.
+        tracker.beginSyntheticTouchForTesting(x: 200, y: 300, timeMs: 0, startUptime: 10.0)
+        tracker.moveSyntheticTouchForTesting(x: 203.5, y: 300, timeMs: 8, nowUptime: 10.008)
+        XCTAssertNil(coordinator.activeSessionSeqForTesting)
+
+        // Crossing 4pt rightward (backward in LTR: page 3 -> page 2) starts immediately in UIKit with ~0pt start jump!
+        tracker.moveSyntheticTouchForTesting(x: 204.5, y: 300, timeMs: 16, nowUptime: 10.016)
+        XCTAssertNotNil(coordinator.activeSessionSeqForTesting)
+        XCTAssertEqual(coordinator.activeSessionDirectionForTesting, -1)
+        XCTAssertEqual(host.slideTransitionActiveEvents, [true])
+        // Current page (underSheetView on backward turn) has 5 pages left + 20%;
+        // Peeked previous page (overSheetView on backward turn) has 6 pages left + 19%!
+        XCTAssertEqual(overlay.underSheetView.topPrimaryLabel.text, "Test Book")
+        XCTAssertEqual(overlay.underSheetView.topSecondaryLabel.text, "5 pages left in chapter")
+        XCTAssertEqual(overlay.underSheetView.bottomPercentLabel.text, "20%")
+        XCTAssertEqual(overlay.overSheetView.topPrimaryLabel.text, "Test Book")
+        XCTAssertEqual(overlay.overSheetView.topSecondaryLabel.text, "6 pages left in chapter")
+        XCTAssertEqual(overlay.overSheetView.bottomPercentLabel.text, "19%")
+
+        // Releasing without crossing commit threshold cancels cleanly and emits slideTransitionActive = false.
+        tracker.endSyntheticTouchForTesting(x: 204.5, y: 300, timeMs: 24, nowUptime: 10.024)
+        XCTAssertEqual(host.slideTransitionActiveEvents, [true, false])
+    }
+
+    @MainActor
+    func testAsymmetricContinuousCornerShadowPathMatchesRoundedCornersWithoutInwardRecession() {
+        let rect = CGRect(x: 0, y: 0, width: 390, height: 844)
+        let radii = EBookSlideCornerRadii(topLeft: 55, topRight: 0, bottomLeft: 47, bottomRight: 0)
+        let path = SlideEdgeShadowView.makeContinuousRoundedRectPath(in: rect, radii: radii)
+        XCTAssertEqual(path.boundingBox.width, 390, accuracy: 0.5)
+        XCTAssertEqual(path.boundingBox.height, 844, accuracy: 0.5)
+        // Top-right and bottom-right have 0 radius (sharp corners must stay inside path).
+        XCTAssertTrue(path.contains(CGPoint(x: 389, y: 1)))
+        XCTAssertTrue(path.contains(CGPoint(x: 389, y: 843)))
+        // Top-left 55pt corner excludes extreme corner vertex (1, 1)...
+        XCTAssertFalse(path.contains(CGPoint(x: 1, y: 1)))
+        // ...and at 45 degrees from the corner, an exact 55pt continuous corner passes near
+        // (16.1, 16.1), whereas the old 1.28x circular bug receded inward to (20.6, 20.6).
+        // Verify (18, 18) is INSIDE the path (would fail if receded inward by 6pt).
+        XCTAssertTrue(path.contains(CGPoint(x: 18, y: 18)))
+        // Bottom-left 47pt corner similarly excludes (1, 843) while containing (16, 828).
+        XCTAssertFalse(path.contains(CGPoint(x: 1, y: 843)))
+        XCTAssertTrue(path.contains(CGPoint(x: 16, y: 828)))
+    }
+
+    func testChromeLabelsPreserveIPadCurrentPagesLeftAndChainedPageDeltas() {
+        let iPadChrome = EBookSlideChromeLabels(
+            bookTitleLabel: "Test Book",
+            pagesLeftLabel: "5 pages left in chapter",
+            showsTopLabels: true,
+            showsPagesLeft: false, // ReaderContainer passes false on iPad
+            allowsTopLabelsWhenNavVisible: true,
+            usesPhoneTopLayout: false,
+            bottomPercentText: "20%",
+            currentPageNumber: 21,
+            totalBookPages: 101,
+            topInset: 24,
+            bottomPadding: 93
+        )
+        let currentLabels = iPadChrome.resolvedLabels(
+            forPage: 3,
+            sourcePage: 3,
+            sectionIndex: 0,
+            totalSectionPages: 10,
+            hasNextSection: true,
+            navHidden: false,
+            kind: .sameSection,
+            isCurrentSheet: true
+        )
+        XCTAssertEqual(currentLabels.topPrimaryText, "5 pages left in chapter")
+        XCTAssertEqual(currentLabels.topSecondaryText, "")
+        XCTAssertEqual(currentLabels.bottomPercentText, "20%")
+
+        let prevLabels = iPadChrome.resolvedLabels(
+            forPage: 2,
+            sourcePage: 3,
+            sectionIndex: 0,
+            totalSectionPages: 10,
+            hasNextSection: true,
+            navHidden: false,
+            kind: .sameSection,
+            isCurrentSheet: false
+        )
+        XCTAssertEqual(prevLabels.topPrimaryText, "6 pages left in chapter")
+        XCTAssertEqual(prevLabels.topSecondaryText, "")
+        XCTAssertEqual(prevLabels.bottomPercentText, "19%")
+    }
+
+    @MainActor
+    func testProgrammaticPageTurnRuns120HzDisplayLinkAndChainedSwipesAdvanceChromeLabels() {
+        let host = MockSlideHost()
+        host.returnRealDisplayLink = true
+        host.enablesImmediateNativeIdleTouchSlide = true
+        host.slideChromeLabels = EBookSlideChromeLabels(
+            bookTitleLabel: "Test Book",
+            pagesLeftLabel: "5 pages left in chapter",
+            showsTopLabels: true,
+            showsPagesLeft: true,
+            allowsTopLabelsWhenNavVisible: true,
+            usesPhoneTopLayout: true,
+            bottomPercentText: "20%",
+            currentPageNumber: 21,
+            totalBookPages: 101,
+            topInset: 59,
+            bottomPadding: 107
+        )
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        overlay.layoutIfNeeded()
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(
+            host: host,
+            overlayView: overlay,
+            touchTracker: tracker
+        )
+        defer { coordinator.teardown() }
+
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": true,
+            "packageURL": "ebook://prog-chain",
+            "sectionIndex": 0,
+            "pageIndex": 3,
+            "totalPages": 10, // readable 1..8 -> page 3 has 5 pages left
+            "liveNavHidden": false,
+            "presentationSignature": "light",
+            "trackingSignature": "sig-1",
+            "themeBackground": "#ffffff",
+            "reading": "ltr",
+            "hasPrevSection": true,
+            "hasNextSection": true,
+        ], webView: host.webView)
+        let ctx = EBookSlideSnapshotContext(
+            packageURL: "ebook://prog-chain",
+            sectionIndex: 0,
+            totalPages: 10,
+            presentationSignature: "light",
+            viewportSize: host.webView.bounds.size
+        )
+        let img = makeTestImage()
+        for p in 2...5 {
+            coordinator.storeSnapshotForTesting(img, for: .init(context: ctx, pageIndex: p, capturedNavHidden: p > 3, trackingSignature: "sig-1"), anchorPage: 3)
+        }
+
+        // Programmatic forward turn (keyboard ArrowRight / edge tap): isTouch = false, begin + finish.
+        coordinator.handleMessage([
+            "action": "begin",
+            "seq": 10,
+            "sectionIndex": 0,
+            "page": 3,
+            "targetPage": 4,
+            "totalPages": 10,
+            "direction": 1,
+            "reading": "ltr",
+            "kind": "sameSection",
+            "isTouch": false,
+            "progress": 0.001,
+            "themeBackground": "#ffffff",
+            "hasPrevSection": true,
+            "hasNextSection": true,
+        ], webView: host.webView)
+        XCTAssertEqual(host.slideTransitionActiveEvents, [true])
+        XCTAssertEqual(overlay.overSheetView.topSecondaryLabel.text, "5 pages left in chapter")
+        XCTAssertEqual(overlay.overSheetView.bottomPercentLabel.text, "20%")
+        XCTAssertEqual(overlay.underSheetView.bottomPercentLabel.text, "21%")
+
+        coordinator.handleMessage([
+            "action": "finish",
+            "seq": 10,
+            "commit": true,
+        ], webView: host.webView)
+        let frameRateRange = coordinator.activeDisplayLinkPreferredFrameRateRangeForTesting
+        XCTAssertNotNil(frameRateRange)
+        XCTAssertEqual(frameRateRange?.preferred, 120)
+        XCTAssertEqual(frameRateRange?.minimum, 120)
+        XCTAssertEqual(frameRateRange?.maximum, 120)
+
+        // While page 3 -> 4 is settling (before SwiftUI updates slideChromeLabels),
+        // chain a swipe forward (4 -> 5) and verify outgoing shows page 4 (21%) and incoming shows page 5 (22%)!
+        tracker.beginSyntheticTouchForTesting(x: 200, y: 300, timeMs: 100, startUptime: 20.0)
+        tracker.moveSyntheticTouchForTesting(x: 190, y: 300, timeMs: 108, nowUptime: 20.008)
+        XCTAssertEqual(overlay.overSheetView.bottomPercentLabel.text, "21%")
+        XCTAssertEqual(overlay.underSheetView.bottomPercentLabel.text, "22%")
     }
 #endif
 }

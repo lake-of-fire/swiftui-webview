@@ -6405,6 +6405,8 @@ public class WebViewNavigator: NSObject, ObservableObject {
         String(describing: ObjectIdentifier(self))
     }
     public let nativeLookupHitTesting = WebViewNativeLookupHitTestStore()
+    @MainActor public var ebookSlideChromeLabels: EBookSlideChromeLabels?
+    @MainActor public var onEBookSlideTransitionActiveChanged: (@MainActor (Bool) -> Void)?
     @MainActor private var contentRulesBypassGate = WebViewContentRulesBypassGate()
     @MainActor private var pendingRequestLoadGeneration: Int = 0
     @MainActor private var pendingRequestLoadTask: Task<Void, Never>?
@@ -10246,7 +10248,7 @@ private final class NativeLookupHitTestOverlayView: UIView {
 private final class NativeLookupHitTestTapGestureRecognizer: UIGestureRecognizer {
     private static let segmentTapMovementTolerance: CGFloat = 14
     private static let segmentLongPressDriftTolerance: CGFloat = 24
-    private static let segmentSwipeMovementTolerance: CGFloat = 10
+    private static let segmentSwipeMovementTolerance: CGFloat = 6
     private static let segmentTapMaximumDuration: TimeInterval = 0.42
     private static let segmentTapPressedHandoffDuration: TimeInterval = 0.16
 
@@ -10798,6 +10800,7 @@ public class WebViewController: UIViewController {
     private let nativeLookupHitTestOverlayView = NativeLookupHitTestOverlayView()
     private let nativeLookupHitTestGestureRecognizer = NativeLookupHitTestTapGestureRecognizer()
     private weak var nativeLookupHitTestStore: WebViewNativeLookupHitTestStore?
+    private weak var slideNavigator: WebViewNavigator?
     weak var layoutCoordinator: WebViewCoordinator?
     private var lastAppliedWebKitObscuredInsets: UIEdgeInsets?
     private var obscuredInsetsApplicationGeneration: UInt64 = 0
@@ -11413,8 +11416,39 @@ public class WebViewController: UIViewController {
     }
 
     @MainActor
+    var enablesImmediateNativeIdleTouchSlide: Bool { true }
+
+    @MainActor
+    var isWebTextSelectionActiveForSlide: Bool {
+        nativeLookupHitTestStore?.shouldPassThroughForWebTextSelection ?? false
+    }
+
+    @MainActor
+    var isNativeLookupPresentedForSlide: Bool {
+        nativeLookupHitTestStore?.activeLookupElementID?() != nil
+    }
+
+    @MainActor
+    var slideChromeLabels: EBookSlideChromeLabels? {
+        slideNavigator?.ebookSlideChromeLabels
+    }
+
+    @MainActor
+    func setSlideNavigator(_ navigator: WebViewNavigator?) {
+        slideNavigator = navigator
+    }
+
+    @MainActor
+    func notifySlideTransitionActiveChanged(_ isActive: Bool) {
+        slideNavigator?.onEBookSlideTransitionActiveChanged?(isActive)
+    }
+
+    @MainActor
     func makeSlideDisplayLink(target: Any, selector: Selector) -> CADisplayLink? {
-        CADisplayLink(target: target, selector: selector)
+        if let screen = webView.window?.screen ?? view.window?.screen {
+            return screen.displayLink(withTarget: target, selector: selector)
+        }
+        return CADisplayLink(target: target, selector: selector)
     }
 
     @MainActor
@@ -11431,6 +11465,13 @@ public class WebViewController: UIViewController {
     @MainActor
     func setSlideContainerCornerRadii(_ radii: EBookSlideCornerRadii?) {
         slideTransitionOverlayView.setExplicitContainerCornerRadii(radii)
+    }
+
+    @MainActor
+    func syncSlideOverlayAppearance(from webView: WKWebView) {
+        if slideTransitionOverlayView.overrideUserInterfaceStyle != webView.overrideUserInterfaceStyle {
+            slideTransitionOverlayView.overrideUserInterfaceStyle = webView.overrideUserInterfaceStyle
+        }
     }
 
     @MainActor
@@ -11911,12 +11952,14 @@ extension WebView: UIViewControllerRepresentable {
             reason: "configureWebView"
         )
         controller.setNativeLookupHitTestStore(navigator.nativeLookupHitTesting)
+        controller.setSlideNavigator(navigator)
         controller.setNativeLookupHitTestingEnabled(
             nativeLookupHitTestingEnabled,
             reason: "configureWebView"
         )
         controller.setSlideContainerCornerRadii(containerCornerRadii)
         refreshDarkModeSetting(webView: webView)
+        controller.syncSlideOverlayAppearance(from: webView)
         applyVisualConfiguration(
             webView: webView,
             containerView: controller.view,
@@ -12043,11 +12086,13 @@ extension WebView: UIViewControllerRepresentable {
         guard let mountedWebView = context.coordinator.mountedWebView(for: controller) else { return }
 
         controller.setNativeLookupHitTestStore(navigator.nativeLookupHitTesting)
+        controller.setSlideNavigator(navigator)
         controller.setNativeLookupHitTestingEnabled(
             nativeLookupHitTestingEnabled,
             reason: "updateUIViewController"
         )
         controller.setSlideContainerCornerRadii(containerCornerRadii)
+        controller.syncSlideOverlayAppearance(from: mountedWebView)
 #if DEBUG
         let requestedAt = context.coordinator.navigator.readerLoadRequestedAt
         let provisionalStartedAt = context.coordinator.navigator.readerLoadProvisionalStartedAt
@@ -12155,6 +12200,7 @@ extension WebView: UIViewControllerRepresentable {
         )
 
         refreshDarkModeSetting(webView: mountedWebView)
+        controller.syncSlideOverlayAppearance(from: mountedWebView)
 
         updateUserScripts(
             webView: controller.webView,
