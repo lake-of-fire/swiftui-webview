@@ -488,6 +488,8 @@ enum WebViewTrustedUserActionBroker {
                     register(control, ['startOver']);
                 } else if (control.matches('button.toc-chapter-action-button')) {
                     register(control, ['ebookTOCChapterAction']);
+                } else if (control.matches('button.manabi-book-endcap-action')) {
+                    register(control, ['ebookBookAction', 'ebookFinishBookRequest']);
                 } else if (control.matches('button.mnb-tracking-button')) {
                     register(
                         control,
@@ -515,6 +517,7 @@ enum WebViewTrustedUserActionBroker {
                     + ' #nav-primary-text, #nav-hidden-primary-text,'
                     + ' #nav-title-location-label,'
                     + ' button.toc-chapter-action-button,'
+                    + ' button.manabi-book-endcap-action,'
                     + ' button.mnb-tracking-button'
                 )?.forEach(registerControl);
             };

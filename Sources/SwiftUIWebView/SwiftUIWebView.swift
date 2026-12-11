@@ -7114,7 +7114,11 @@ public class WebViewNavigator: NSObject, ObservableObject {
             guard let self else { return }
             var currentAttempt = attempt
             while currentAttempt <= 60 {
-                try? await Task.sleep(nanoseconds: 100_000_000)
+                // Poll briskly on the first few retries (e.g. immediately after
+                // cancelling an in-flight `about:blank` load at startup) before
+                // backing off to 100ms.
+                let retryDelayNanoseconds: UInt64 = currentAttempt <= 3 ? 15_000_000 : 100_000_000
+                try? await Task.sleep(nanoseconds: retryDelayNanoseconds)
                 guard !Task.isCancelled else { return }
                 guard self.pendingRequestLoadGeneration == generation else { return }
                 guard self.ownsBoundWebView(webView) else { return }

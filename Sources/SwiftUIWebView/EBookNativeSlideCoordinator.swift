@@ -1541,6 +1541,8 @@ internal final class SlideSheetLayerView: UIView {
     let markReadContainerView = UIView()
     let markReadCircleView = UIView()
     let markReadIconView = UIImageView()
+    let markReadGlassView: UIVisualEffectView?
+    let markReadGlassIconView = UIImageView()
     let liftView = UIView()
     let shadeView = UIView()
     private var fallbackSnapshotView: UIView?
@@ -1548,10 +1550,23 @@ internal final class SlideSheetLayerView: UIView {
     private var appliedLabels: EBookSlideSheetLabels?
 
     override init(frame: CGRect) {
+        if #available(iOS 26.0, *) {
+            let glassEffect = UIGlassEffect(style: .regular)
+            glassEffect.isInteractive = false
+            let glassView = UIVisualEffectView(effect: glassEffect)
+            glassView.isUserInteractionEnabled = false
+            glassView.isHidden = true
+            glassView.cornerConfiguration = .capsule()
+            glassView.layer.allowsGroupOpacity = false
+            markReadGlassView = glassView
+        } else {
+            markReadGlassView = nil
+        }
         super.init(frame: frame)
         isUserInteractionEnabled = false
         isOpaque = true
         clipsToBounds = false
+        layer.allowsGroupOpacity = false
         paperView.isUserInteractionEnabled = false
         paperView.isOpaque = true
         imageView.isUserInteractionEnabled = false
@@ -1579,19 +1594,28 @@ internal final class SlideSheetLayerView: UIView {
 
         markReadContainerView.isUserInteractionEnabled = false
         markReadContainerView.isHidden = true
+        markReadContainerView.layer.allowsGroupOpacity = false
         markReadCircleView.isUserInteractionEnabled = false
         markReadCircleView.layer.masksToBounds = true
         markReadIconView.isUserInteractionEnabled = false
         markReadIconView.contentMode = .scaleAspectFit
         markReadCircleView.addSubview(markReadIconView)
         markReadContainerView.addSubview(markReadCircleView)
+        if let markReadGlassView {
+            markReadGlassIconView.isUserInteractionEnabled = false
+            markReadGlassIconView.contentMode = .scaleAspectFit
+            markReadGlassView.contentView.addSubview(markReadGlassIconView)
+            markReadContainerView.addSubview(markReadGlassView)
+        }
 
         liftView.isUserInteractionEnabled = false
         liftView.backgroundColor = .white
         liftView.alpha = 0
+        liftView.isHidden = true
         shadeView.isUserInteractionEnabled = false
         shadeView.backgroundColor = .black
         shadeView.alpha = 0
+        shadeView.isHidden = true
         addSubview(paperView)
         addSubview(imageView)
         addSubview(topPrimaryLabel)
@@ -1650,6 +1674,25 @@ internal final class SlideSheetLayerView: UIView {
             let iconSize: CGFloat = max(8, 17 * (circleSize / controlSize))
             let iconOffset = (circleSize - iconSize) * 0.5
             markReadIconView.frame = CGRect(x: iconOffset, y: iconOffset, width: iconSize, height: iconSize)
+            if let markReadGlassView {
+                // Match SwiftUI `.buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large).scaleEffect(unreadScale)`:
+                // lay out the Liquid Glass lens at native large control size (44pt) and scale around center.
+                let glassControlSize: CGFloat = 44
+                let unreadControlSize: CGFloat = labels.markReadNavHidden ? 31 : controlSize
+                let unreadScale = unreadControlSize / controlSize
+                markReadGlassView.transform = .identity
+                markReadGlassView.bounds = CGRect(x: 0, y: 0, width: glassControlSize, height: glassControlSize)
+                markReadGlassView.center = CGPoint(x: controlSize * 0.5, y: controlSize * 0.5)
+                let glassIconSize: CGFloat = 17
+                let glassIconOffset = (glassControlSize - glassIconSize) * 0.5
+                markReadGlassIconView.frame = CGRect(
+                    x: glassIconOffset,
+                    y: glassIconOffset,
+                    width: glassIconSize,
+                    height: glassIconSize
+                )
+                markReadGlassView.transform = CGAffineTransform(scaleX: unreadScale, y: unreadScale)
+            }
         }
     }
 
@@ -1669,6 +1712,8 @@ internal final class SlideSheetLayerView: UIView {
                 let config = UIImage.SymbolConfiguration(pointSize: 15, weight: symbolWeight)
                 markReadIconView.image = UIImage(systemName: "checkmark", withConfiguration: config)
                 if normalized.markReadIsRead {
+                    markReadGlassView?.isHidden = true
+                    markReadCircleView.isHidden = false
                     markReadCircleView.backgroundColor = UIColor(red: 0.188, green: 0.553, blue: 0.376, alpha: 1.0)
                     markReadCircleView.layer.borderWidth = 0
                     markReadCircleView.layer.borderColor = nil
@@ -1677,27 +1722,32 @@ internal final class SlideSheetLayerView: UIView {
                 } else {
                     let isDark = normalized.isDarkMode
                     let isHidden = normalized.markReadNavHidden
-                    if #available(iOS 26.0, *) {
-                        markReadCircleView.backgroundColor = isDark
-                            ? UIColor(white: 1.0, alpha: isHidden ? 0.08 : 0.14)
-                            : UIColor(white: 0.0, alpha: isHidden ? 0.04 : 0.06)
-                        markReadCircleView.layer.borderWidth = 0.5
-                        markReadCircleView.layer.borderColor = (isDark
-                            ? UIColor(white: 1.0, alpha: isHidden ? 0.14 : 0.22)
-                            : UIColor(white: 0.0, alpha: isHidden ? 0.10 : 0.14)).cgColor
+                    if let markReadGlassView {
+                        markReadCircleView.isHidden = true
+                        markReadGlassView.isHidden = false
+                        markReadGlassView.overrideUserInterfaceStyle = isDark ? .dark : .light
+                        let glassConfig = UIImage.SymbolConfiguration(textStyle: .body)
+                            .applying(UIImage.SymbolConfiguration(weight: .medium))
+                        markReadGlassIconView.image = UIImage(systemName: "checkmark", withConfiguration: glassConfig)
+                        markReadGlassIconView.tintColor = isHidden
+                            ? (isDark ? .secondaryLabel : .quaternaryLabel)
+                            : .label
                     } else {
+                        markReadCircleView.isHidden = false
                         markReadCircleView.backgroundColor = .clear
                         markReadCircleView.layer.borderWidth = 1.0
                         markReadCircleView.layer.borderColor = UIColor(
                             white: 0.65,
                             alpha: isHidden ? 0.35 : 0.65
                         ).cgColor
+                        markReadIconView.tintColor = isHidden
+                            ? (isDark ? UIColor(white: 1.0, alpha: 0.55) : UIColor(white: 0.0, alpha: 0.32))
+                            : (isDark ? UIColor(white: 1.0, alpha: 0.92) : UIColor(white: 0.0, alpha: 0.85))
                     }
-                    markReadIconView.tintColor = isHidden
-                        ? (isDark ? UIColor(white: 1.0, alpha: 0.55) : UIColor(white: 0.0, alpha: 0.32))
-                        : (isDark ? UIColor(white: 1.0, alpha: 0.92) : UIColor(white: 0.0, alpha: 0.85))
                     markReadContainerView.alpha = (isDark && isHidden) ? 0.52 : 1.0
                 }
+            } else {
+                markReadGlassView?.isHidden = true
             }
             layoutChromeLabels()
         } else {
@@ -1708,6 +1758,7 @@ internal final class SlideSheetLayerView: UIView {
             bottomPercentLabel.text = nil
             bottomPercentLabel.isHidden = true
             markReadContainerView.isHidden = true
+            markReadGlassView?.isHidden = true
         }
     }
 
@@ -1756,8 +1807,28 @@ internal final class SlideSheetLayerView: UIView {
                 fallbackSnapshotView = fallbackView
             }
         }
-        liftView.alpha = liftAlpha
-        shadeView.alpha = shadeAlpha
+        setOverlayAlphas(lift: liftAlpha, shade: shadeAlpha)
+    }
+
+    func setOverlayAlphas(lift: CGFloat, shade: CGFloat) {
+        let hideLift = lift <= 0.0001
+        if liftView.isHidden != hideLift {
+            liftView.isHidden = hideLift
+        }
+        if !hideLift {
+            liftView.alpha = lift
+        } else if liftView.alpha != 0 {
+            liftView.alpha = 0
+        }
+        let hideShade = shade <= 0.0001
+        if shadeView.isHidden != hideShade {
+            shadeView.isHidden = hideShade
+        }
+        if !hideShade {
+            shadeView.alpha = shade
+        } else if shadeView.alpha != 0 {
+            shadeView.alpha = 0
+        }
     }
 
     func updateImage(_ image: UIImage) {
@@ -1790,6 +1861,7 @@ internal final class SlideEdgeShadowView: UIView {
     internal let hairlineLayer = CAShapeLayer()
     private var currentIsLeftSide: Bool?
     private var currentIsNearBlackPaper: Bool = false
+    private var currentOpacityFactor: Float = 1.0
     private var appliedCornerRadii: EBookSlideCornerRadii = .zero
     private var lastPathBounds: CGRect = .zero
 
@@ -1807,11 +1879,13 @@ internal final class SlideEdgeShadowView: UIView {
         backgroundColor = .clear
         clipsToBounds = false
         layer.masksToBounds = false
+        layer.allowsGroupOpacity = false
         layer.shadowColor = UIColor.black.cgColor
         layer.shadowRadius = Self.dropShadowRadius
 
         hairlineLayer.fillColor = nil
         hairlineLayer.strokeColor = Self.standardEdgeOutlineColor.cgColor
+        hairlineLayer.allowsGroupOpacity = false
         hairlineLayer.isHidden = false
         updateHairlineScale()
         layer.addSublayer(hairlineLayer)
@@ -1878,9 +1952,22 @@ internal final class SlideEdgeShadowView: UIView {
                 width: isLeftSide ? -Self.dropShadowHorizontalOffset : Self.dropShadowHorizontalOffset,
                 height: 0
             )
-            layer.shadowOpacity = Self.dropShadowOpacity
+            layer.shadowOpacity = Self.dropShadowOpacity * currentOpacityFactor
         }
         CATransaction.commit()
+    }
+
+    /// Fades shadow and hairline directly on their individual layers instead of
+    /// changing `view.alpha` to a fractional value, which avoids CoreAnimation
+    /// allocating a full-screen offscreen group-opacity render pass during the
+    /// final 0.90 -> 1.00 spring tail.
+    func setOpacityFactor(_ factor: Float) {
+        let clamped = factor.isFinite ? max(0, min(1, factor)) : 0
+        guard clamped != currentOpacityFactor,
+              (clamped == 0 || clamped == 1 || abs(currentOpacityFactor - clamped) > 0.0005) else { return }
+        currentOpacityFactor = clamped
+        layer.shadowOpacity = currentIsNearBlackPaper ? 0 : (Self.dropShadowOpacity * clamped)
+        hairlineLayer.opacity = clamped
     }
 
     private func rebuildShadowPath() {
@@ -2062,6 +2149,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         clipsToBounds = true
         backgroundColor = .clear
         isHidden = true
+        layer.allowsGroupOpacity = false
         if #available(iOS 26.0, *) {
             cornerConfiguration = .corners(radius: .containerConcentric())
         }
@@ -2244,11 +2332,12 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
             )
             overSheetView.transform = CGAffineTransform(translationX: offsetX, y: 0)
             underSheetView.transform = .identity
-            overSheetView.liftView.alpha = 0
-            underSheetView.liftView.alpha = 0
-            overSheetView.shadeView.alpha = 0
-            underSheetView.shadeView.alpha = 0
-            edgeShadowView.alpha = 0
+            overSheetView.setOverlayAlphas(lift: 0, shade: 0)
+            underSheetView.setOverlayAlphas(lift: 0, shade: 0)
+            edgeShadowView.setOpacityFactor(0)
+            if edgeShadowView.alpha != 0 {
+                edgeShadowView.alpha = 0
+            }
             if !edgeShadowView.isHidden {
                 edgeShadowView.isHidden = true
             }
@@ -2263,10 +2352,8 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
             if direction > 0 {
                 overSheetView.transform = CGAffineTransform(translationX: pose.currentX, y: 0)
                 underSheetView.transform = CGAffineTransform(translationX: pose.neighborX, y: 0)
-                overSheetView.liftView.alpha = CGFloat(pose.currentLift)
-                underSheetView.liftView.alpha = CGFloat(pose.neighborLift)
-                overSheetView.shadeView.alpha = CGFloat(pose.currentShade)
-                underSheetView.shadeView.alpha = CGFloat(pose.neighborShade)
+                overSheetView.setOverlayAlphas(lift: CGFloat(pose.currentLift), shade: CGFloat(pose.currentShade))
+                underSheetView.setOverlayAlphas(lift: CGFloat(pose.neighborLift), shade: CGFloat(pose.neighborShade))
                 let shouldHideUnder = pose.progress <= 0
                 if underSheetView.isHidden != shouldHideUnder {
                     underSheetView.isHidden = shouldHideUnder
@@ -2274,10 +2361,8 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
             } else {
                 underSheetView.transform = CGAffineTransform(translationX: pose.currentX, y: 0)
                 overSheetView.transform = CGAffineTransform(translationX: pose.neighborX, y: 0)
-                underSheetView.liftView.alpha = CGFloat(pose.currentLift)
-                overSheetView.liftView.alpha = CGFloat(pose.neighborLift)
-                underSheetView.shadeView.alpha = CGFloat(pose.currentShade)
-                overSheetView.shadeView.alpha = CGFloat(pose.neighborShade)
+                underSheetView.setOverlayAlphas(lift: CGFloat(pose.currentLift), shade: CGFloat(pose.currentShade))
+                overSheetView.setOverlayAlphas(lift: CGFloat(pose.neighborLift), shade: CGFloat(pose.neighborShade))
                 let shouldHideOver = pose.progress <= 0
                 if overSheetView.isHidden != shouldHideOver {
                     overSheetView.isHidden = shouldHideOver
@@ -2299,8 +2384,12 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
                 edgeShadowView.setSide(isLeftSide: shadow.isLeftSide)
                 let topSheetX = direction > 0 ? pose.currentX : pose.neighborX
                 edgeShadowView.transform = CGAffineTransform(translationX: topSheetX, y: 0)
-                edgeShadowView.alpha = CGFloat(shadow.opacity)
+                if edgeShadowView.alpha != 1 {
+                    edgeShadowView.alpha = 1
+                }
+                edgeShadowView.setOpacityFactor(shadow.opacity)
             } else {
+                edgeShadowView.setOpacityFactor(0)
                 if edgeShadowView.alpha != 0 {
                     edgeShadowView.alpha = 0
                 }
@@ -2332,24 +2421,23 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
     func lockCommittedCover(direction: Int) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        edgeShadowView.setOpacityFactor(0)
         edgeShadowView.alpha = 0
         edgeShadowView.isHidden = true
         if direction > 0 {
             overSheetView.isHidden = true
             overSheetView.transform = .identity
-            overSheetView.liftView.alpha = 0
+            overSheetView.setOverlayAlphas(lift: 0, shade: 0)
             underSheetView.isHidden = false
             underSheetView.transform = .identity
-            underSheetView.liftView.alpha = 0
-            underSheetView.shadeView.alpha = 0
+            underSheetView.setOverlayAlphas(lift: 0, shade: 0)
         } else {
             underSheetView.isHidden = true
             underSheetView.transform = .identity
-            underSheetView.liftView.alpha = 0
+            underSheetView.setOverlayAlphas(lift: 0, shade: 0)
             overSheetView.isHidden = false
             overSheetView.transform = .identity
-            overSheetView.liftView.alpha = 0
-            overSheetView.shadeView.alpha = 0
+            overSheetView.setOverlayAlphas(lift: 0, shade: 0)
         }
         CATransaction.commit()
     }
@@ -6378,6 +6466,12 @@ final class EBookNativeSlideCoordinator {
             || (session.kind == .rubberBand && start <= 0.01)
 
         session.enterSettling(shouldCommit: shouldCommit)
+        // Avoid redundant WebKit/GPU snapshot work colliding with the 120Hz settle
+        // animation when the drag is cancelling or we already have the destination image.
+        if !shouldCommit || session.destinationImage != nil {
+            pendingTouchNeighborSnapshotTask?.cancel()
+            pendingTouchNeighborSnapshotTask = nil
+        }
         // Anchored to `CADisplayLink.targetTimestamp` on the first settle tick for
         // jitter-free 120Hz ProMotion frame pacing.
         session.settleStartMediaTime = 0

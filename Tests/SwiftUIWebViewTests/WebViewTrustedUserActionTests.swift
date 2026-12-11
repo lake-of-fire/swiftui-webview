@@ -265,4 +265,76 @@ final class WebViewTrustedUserActionTests: XCTestCase {
         XCTAssertTrue(recorder.bodies.isEmpty)
         _ = webView
     }
+
+    func testBookEndcapActionAdmissionIsOneShotAndRejectsSyntheticClicks()
+        async throws {
+        let store = WebViewTrustedUserActionAdmissionStore()
+        XCTAssertTrue(store.admit(
+            action: "ebookFinishBookRequest",
+            scope: nil,
+            document: document,
+            frame: frame,
+            now: 90
+        ))
+        XCTAssertTrue(store.admit(
+            action: "ebookBookAction",
+            scope: nil,
+            document: document,
+            frame: frame,
+            now: 90
+        ))
+        XCTAssertEqual(
+            store.consume(
+                action: "ebookFinishBookRequest",
+                document: document,
+                frame: frame,
+                now: 90.1
+            )?.action,
+            "ebookFinishBookRequest"
+        )
+        XCTAssertNil(store.consume(
+            action: "ebookFinishBookRequest",
+            document: document,
+            frame: frame,
+            now: 90.2
+        ))
+        XCTAssertEqual(
+            store.consume(
+                action: "ebookBookAction",
+                document: document,
+                frame: frame,
+                now: 90.2
+            )?.action,
+            "ebookBookAction"
+        )
+
+        let recorder = TrustedUserActionMessageRecorder()
+        let contentController = WKUserContentController()
+        var brokerScript = WebViewTrustedUserActionBroker.userScript
+        contentController.addUserScript(brokerScript.webKitUserScript)
+        contentController.add(
+            recorder,
+            contentWorld: WebViewTrustedUserActionBroker.world,
+            name: WebViewTrustedUserActionBroker.handlerName
+        )
+        let configuration = WKWebViewConfiguration()
+        configuration.userContentController = contentController
+        let webView = WKWebView(frame: .zero, configuration: configuration)
+        webView.loadHTMLString(
+            """
+            <!doctype html><html><body>
+              <button id="endcap" class="manabi-book-endcap-action">
+                Finish Book
+              </button>
+              <script>
+                document.getElementById('endcap').click();
+              </script>
+            </body></html>
+            """,
+            baseURL: URL(string: "ebook://ebook/load/book.epub")
+        )
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertTrue(recorder.bodies.isEmpty)
+        _ = webView
+    }
 }
