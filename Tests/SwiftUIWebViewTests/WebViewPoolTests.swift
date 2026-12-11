@@ -238,6 +238,66 @@ final class WebViewPoolTests: XCTestCase {
         )
     }
 
+    func testDetachedFactoryUsesItsCapturedAppearanceBeforeMounting() {
+        let source = WebView(navigator: WebViewNavigator(), state: .constant(.empty))
+        let dark = WebViewConfig(darkModeSetting: .darkModeOverride)
+        let webView = source.makeDetachedWebViewFactory(config: dark)()
+
+        XCTAssertNil(webView.superview)
+#if os(iOS)
+        XCTAssertEqual(webView.overrideUserInterfaceStyle, .dark)
+#elseif os(macOS)
+        XCTAssertEqual(webView.appearance?.name, .darkAqua)
+#endif
+    }
+
+    func testRefreshingPooledWebViewSwitchesAppearanceAndRestoresSystemDefault() {
+        let pool = WebViewPool(warmUpCount: 1)
+        defer { pool.invalidate() }
+        let navigator = WebViewNavigator()
+        let state = Binding<WebViewState>.constant(.empty)
+        let dark = WebViewConfig(darkModeSetting: .darkModeOverride)
+        let light = WebViewConfig(darkModeSetting: .alwaysLightMode)
+        let system = WebViewConfig(darkModeSetting: .system)
+        let source = WebView(navigator: navigator, state: state, webViewPool: pool)
+        let makeDarkWebView = source.makeDetachedWebViewFactory(config: dark)
+        var warmedWebView: EnhancedWKWebView?
+        pool.setCreationClosureIfNeeded {
+            let webView = makeDarkWebView()
+            warmedWebView = webView
+            return webView
+        }
+        let reused = source.acquireDetachedWebView(config: dark)
+        XCTAssertTrue(reused === warmedWebView)
+        XCTAssertNil(reused.superview)
+#if os(iOS)
+        XCTAssertEqual(reused.overrideUserInterfaceStyle, .dark)
+#elseif os(macOS)
+        XCTAssertEqual(reused.appearance?.name, .darkAqua)
+#endif
+        pool.enqueue(reused)
+
+        let lightWebView = source.acquireDetachedWebView(config: light)
+        XCTAssertTrue(lightWebView === reused)
+        XCTAssertNil(lightWebView.superview)
+#if os(iOS)
+        XCTAssertEqual(lightWebView.overrideUserInterfaceStyle, .light)
+#elseif os(macOS)
+        XCTAssertEqual(lightWebView.appearance?.name, .aqua)
+#endif
+        pool.enqueue(lightWebView)
+
+        let systemWebView = source.acquireDetachedWebView(config: system)
+        XCTAssertTrue(systemWebView === reused)
+        XCTAssertNil(systemWebView.superview)
+#if os(iOS)
+        XCTAssertEqual(systemWebView.overrideUserInterfaceStyle, .unspecified)
+#elseif os(macOS)
+        XCTAssertNil(systemWebView.appearance)
+#endif
+        pool.enqueue(systemWebView)
+    }
+
     func testDetachedProductionFactoryDoesNotRetainSourceNavigatorOrPrewarmer() {
         weak var weakNavigator: WebViewNavigator?
         weak var weakPrewarmer: WebViewPrewarmer?
@@ -517,6 +577,34 @@ final class WebViewPoolTests: XCTestCase {
             gate.navigationCallbackDisposition(for: unrelatedNavigation),
             .unknown
         )
+    }
+
+    func testDisplacedNativeReceiptRemainsStaleAcrossHostOwnershipResets() {
+        let displaced = NSObject()
+        let successor = NSObject()
+        let successorContent = WebViewPoolContentID("successor")
+        var gate = WebViewPoolContentNavigationGate<NSObject>()
+        gate.beginKeyedNavigation(contentID: successorContent, navigation: successor)
+        XCTAssertEqual(gate.navigationCallbackDisposition(for: displaced), .unknown)
+
+        gate.recordDisplacedNavigation(displaced)
+        XCTAssertEqual(gate.handleProvisionalNavigationStarted(displaced), .stale)
+        XCTAssertEqual(gate.admitNavigationCallback(displaced), .stale)
+        XCTAssertFalse(gate.handleNavigationFinished(displaced))
+        XCTAssertFalse(gate.handleNavigationFailed(displaced))
+        XCTAssertEqual(gate.pendingContentID, successorContent)
+        XCTAssertEqual(gate.navigationCallbackDisposition(for: successor), .current)
+        XCTAssertTrue(gate.handleNavigationFinished(successor))
+        XCTAssertEqual(gate.readyContentID, successorContent)
+
+        gate.setReadyContentID(successorContent)
+        XCTAssertEqual(gate.admitNavigationCallback(displaced), .stale)
+        XCTAssertEqual(gate.readyContentID, successorContent)
+
+        gate.resetNavigationOwnership()
+        XCTAssertEqual(gate.admitNavigationCallback(displaced), .stale)
+        let unownedNavigation = NSObject()
+        XCTAssertEqual(gate.admitNavigationCallback(unownedNavigation), .current)
     }
 
     func testUnknownProvisionalNavigationBecomesCurrentAndInvalidatesKeyedIdentity() {

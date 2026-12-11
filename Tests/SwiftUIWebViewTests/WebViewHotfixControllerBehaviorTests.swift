@@ -20,6 +20,7 @@ private final class HotfixSafeAreaWindow: UIWindow {
 @MainActor
 private final class HotfixPendingNavigationDelegate: NSObject, WKNavigationDelegate {
     let reachedPolicy: XCTestExpectation
+    var finishedNavigation: XCTestExpectation?
     var decision: ((WKNavigationActionPolicy) -> Void)?
     private var additionalDecisions: [(WKNavigationActionPolicy) -> Void] = []
     private var didReachPolicy = false
@@ -34,13 +35,23 @@ private final class HotfixPendingNavigationDelegate: NSObject, WKNavigationDeleg
             reachedPolicy.fulfill()
         }
     }
-    func cancel() {
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        let expectation = finishedNavigation
+        finishedNavigation = nil
+        expectation?.fulfill()
+    }
+
+    func allow() { resolve(.allow) }
+
+    func cancel() { resolve(.cancel) }
+
+    private func resolve(_ policy: WKNavigationActionPolicy) {
         let handler = decision
         decision = nil
         let additional = additionalDecisions
         additionalDecisions = []
-        handler?(.cancel)
-        additional.forEach { $0(.cancel) }
+        handler?(policy)
+        additional.forEach { $0(policy) }
     }
 }
 
@@ -731,6 +742,75 @@ final class WebViewHotfixControllerBehaviorTests: XCTestCase {
         XCTAssertNil(pointHits.last ?? nil)
         XCTAssertEqual(segmentHits, ["segment"])
         XCTAssertEqual(touchStarts, 0, "UIKit hit testing alone does not deliver a touch stream")
+    }
+
+    func testQueuedInitialKVOUsesCurrentNativeLoadingProgress() async throws {
+        let navigator = WebViewNavigator()
+        navigator.shouldLoadFallbackOnAttach = false
+        let web = EnhancedWKWebView(frame: .zero, configuration: .init())
+        var state = WebViewState.empty
+        state.loadingProgress = 0.42
+
+        let currentProgress = expectation(description: "the held native load publishes positive progress")
+        let staleProgress = expectation(description: "stale KVO cannot replace current native progress")
+        staleProgress.isInverted = true
+        var currentPublication: XCTestExpectation? = currentProgress
+        var stalePublication: XCTestExpectation? = staleProgress
+        var idlePublication: XCTestExpectation?
+        let model = WebView(navigator: navigator, state: Binding(
+            get: { state },
+            set: { newState in
+                let oldProgress = state.loadingProgress
+                state = newState
+                guard newState.loadingProgress != oldProgress else { return }
+                if web.isLoading {
+                    guard let progress = newState.loadingProgress, progress == web.estimatedProgress else {
+                        stalePublication?.fulfill()
+                        stalePublication = nil
+                        return
+                    }
+                    if progress > 0 {
+                        currentPublication?.fulfill()
+                        currentPublication = nil
+                    }
+                } else if newState.loadingProgress == nil {
+                    idlePublication?.fulfill()
+                    idlePublication = nil
+                }
+            }
+        ))
+
+        let coordinator = model.makeCoordinatorForTesting()
+        let reachedPolicy = expectation(description: "WebKit holds the load at its native policy boundary")
+        let delegate = HotfixPendingNavigationDelegate(reachedPolicy)
+        web.navigationDelegate = delegate
+        defer {
+            delegate.cancel()
+            coordinator.tearDownBindingsForDetachedWebView(web)
+            web.navigationDelegate = nil
+        }
+
+        XCTAssertFalse(web.isLoading)
+        XCTAssertEqual(web.estimatedProgress, 0)
+        coordinator.setWebView(web)
+        // Starting the real load in the same actor turn leaves the idle initial
+        // receipts queued while the same WebView already reports a pending load.
+        let pageURL = try XCTUnwrap(URL(string: "https://controller.example/progress"))
+        XCTAssertNotNil(web.loadHTMLString("<main>Current native load</main>", baseURL: pageURL))
+        XCTAssertTrue(web.isLoading, "Native loading must change before the queued KVO handlers run")
+        await fulfillment(of: [reachedPolicy, currentProgress], timeout: 10)
+        await fulfillment(of: [staleProgress], timeout: 0.2)
+        stalePublication = nil
+        XCTAssertEqual(state.loadingProgress, web.estimatedProgress)
+
+        let finished = expectation(description: "WebKit finishes the held HTML navigation")
+        let cleared = expectation(description: "normal native completion publishes idle progress")
+        delegate.finishedNavigation = finished
+        idlePublication = cleared
+        delegate.allow()
+        await fulfillment(of: [finished, cleared], timeout: 10)
+        XCTAssertFalse(web.isLoading)
+        XCTAssertNil(state.loadingProgress)
     }
 
     func testPendingInternalLoaderSuppressesActualInitialKVOPublicationsUntilSuperseded() async {
