@@ -158,6 +158,30 @@ final class WebViewNativeLookupHitTestStoreTests: XCTestCase {
         XCTAssertEqual(closeCount, 1)
     }
 
+    func testNativeBlankDismissalConsumesOnlyItsPairedWebTap() {
+        let store = WebViewNativeLookupHitTestStore()
+        store.activeLookupElementID = { "segment" }
+        var suppressedDuringDismissal = false
+        store.onActiveLookupBlankTap = { [weak store] in
+            suppressedDuringDismissal = store?.shouldSuppressUnhandledTapForNativeLookup == true
+        }
+        store.updateWebTextSelection(active: true)
+        XCTAssertFalse(store.closeActiveLookupFromBlankTapIfNeeded())
+        XCTAssertFalse(store.suppressPairedWebTap())
+        store.updateWebTextSelection(active: false)
+        XCTAssertTrue(store.closeActiveLookupFromBlankTapIfNeeded())
+        XCTAssertTrue(suppressedDuringDismissal)
+        XCTAssertTrue(store.suppressPairedWebTap())
+        XCTAssertFalse(store.suppressPairedWebTap())
+
+        // A dismissal initiated by the web tap itself has no second event to consume.
+        store.closeActiveLookupFromBlankTap()
+        XCTAssertFalse(store.shouldSuppressUnhandledTapForNativeLookup)
+        XCTAssertTrue(store.closeActiveLookupFromBlankTapIfNeeded())
+        store.removeAllTargets()
+        XCTAssertFalse(store.shouldSuppressUnhandledTapForNativeLookup)
+    }
+
     func testLookupInteractionOwnershipRejectsAReplacedLookup() {
         let store = WebViewNativeLookupHitTestStore()
         let firstLookupID = UUID()
