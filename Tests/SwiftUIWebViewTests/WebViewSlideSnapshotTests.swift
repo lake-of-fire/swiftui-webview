@@ -2960,18 +2960,18 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertNotNil(exactFwd.image)
         XCTAssertTrue(exactFwd.isExactMatch)
 
-        // Forward navHidden mismatch (Page 4 is V, forward needs H) -> nil so live-underneath jump runs.
+        // Forward navHidden mismatch (Page 4 is V, forward needs H) -> returns non-blank fallback with isExactMatch = false so live-underneath jump refreshes without blank flash.
         let navMismatchFwd = coordinator.resolveNeighborSnapshot(
             forPage: 4, direction: 1, kind: .sameSection, context: ctx, requiredTrackingSignature: "v1"
         )
-        XCTAssertNil(navMismatchFwd.image)
+        XCTAssertNotNil(navMismatchFwd.image)
         XCTAssertFalse(navMismatchFwd.isExactMatch)
 
-        // Forward trackingSignature mismatch (Page 6 is v1, live is v2) -> nil so live-underneath jump shows fresh highlights.
+        // Forward trackingSignature mismatch (Page 6 is v1, live is v2) -> returns non-blank fallback with isExactMatch = false so live-underneath jump refreshes without blank flash.
         let trackingMismatchFwd = coordinator.resolveNeighborSnapshot(
             forPage: 6, direction: 1, kind: .sameSection, context: ctx, requiredTrackingSignature: "v2"
         )
-        XCTAssertNil(trackingMismatchFwd.image)
+        XCTAssertNotNil(trackingMismatchFwd.image)
         XCTAssertFalse(trackingMismatchFwd.isExactMatch)
 
         // Backward navHidden mismatch (Page 6 is H, backward needs V) -> returns non-blank fallback with isExactMatch = false so live capture refreshes it.
@@ -3481,6 +3481,423 @@ final class WebViewSlideSnapshotTests: XCTestCase {
     }
 
     @MainActor
+    func testLiveUnderneathJumpRetriesNavigationInFlightAndKeepsStaleFallbackUntilRevealed() async {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let host = MockSlideHost()
+        window.addSubview(host.webView)
+        window.makeKeyAndVisible()
+        defer {
+            host.webView.removeFromSuperview()
+            window.isHidden = true
+        }
+
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(
+            host: host,
+            overlayView: overlay,
+            touchTracker: tracker
+        )
+        defer { coordinator.teardown() }
+
+        var jumpCalls = 0
+        coordinator.callAsyncJSOverrideForTesting = { body, args in
+            if body.contains("beginLiveSlideMissJump") {
+                jumpCalls += 1
+                if jumpCalls < 3 {
+                    return ["ok": false, "reason": "navigationInFlight"]
+                }
+                return ["ok": true, "page": args["page"] ?? 3]
+            }
+            return ["ok": true]
+        }
+
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": true,
+            "packageURL": "ebook://retry-live-jump",
+            "sectionIndex": 0,
+            "pageIndex": 2,
+            "totalPages": 10,
+            "liveNavHidden": false,
+            "presentationSignature": "light",
+            "trackingSignature": "sig-2",
+            "themeBackground": "#ffffff",
+            "reading": "ltr",
+            "hasPrevSection": true,
+            "hasNextSection": true,
+        ], webView: host.webView)
+        let ctx = EBookSlideSnapshotContext(
+            packageURL: "ebook://retry-live-jump",
+            sectionIndex: 0,
+            totalPages: 10,
+            presentationSignature: "light",
+            viewportSize: host.webView.bounds.size
+        )
+        let currentImg = makeTestImage(color: .systemBlue)
+        let staleFallbackImg = makeTestImage(color: .systemOrange)
+        coordinator.storeSnapshotForTesting(currentImg, for: .init(context: ctx, pageIndex: 2, capturedNavHidden: false, trackingSignature: "sig-2"), anchorPage: 2)
+        coordinator.storeSnapshotForTesting(staleFallbackImg, for: .init(context: ctx, pageIndex: 3, capturedNavHidden: true, trackingSignature: "sig-1"), anchorPage: 2)
+
+        tracker.beginSyntheticTouchForTesting(x: 320, y: 200, timeMs: 0, startUptime: 300.0)
+        coordinator.handleMessage([
+            "action": "begin",
+            "seq": 25,
+            "direction": 1,
+            "reading": "ltr",
+            "kind": "sameSection",
+            "sectionIndex": 0,
+            "page": 2,
+            "targetPage": 3,
+            "totalPages": 10,
+            "isTouch": true,
+            "hasPrevSection": true,
+            "hasNextSection": true,
+        ], webView: host.webView)
+        // Frame 0 must display the non-blank cached fallback instead of blank paper while live jump retries.
+        XCTAssertTrue(overlay.underSheetView.imageView.image === staleFallbackImg)
+        XCTAssertFalse(overlay.underSheetView.paperView.isHidden)
+
+        for _ in 0..<40 where !overlay.underSheetView.paperView.isHidden {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        XCTAssertEqual(jumpCalls, 3, "startLiveUnderneathJump must retry navigationInFlight until JS is idle")
+        XCTAssertTrue(overlay.underSheetView.paperView.isHidden, "Successful retry must reveal the live WebView underneath")
+        XCTAssertTrue(coordinator.activeSessionOwnsLiveUnderneathJumpForTesting)
+    }
+
+    @MainActor
+    func testLiveUnderneathJumpExhaustingNavigationInFlightKeepsStaleFallbackAndRestoresPeekState() async {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let host = MockSlideHost()
+        window.addSubview(host.webView)
+        window.makeKeyAndVisible()
+        defer {
+            host.webView.removeFromSuperview()
+            window.isHidden = true
+        }
+
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(
+            host: host,
+            overlayView: overlay,
+            touchTracker: tracker
+        )
+        defer { coordinator.teardown() }
+
+        var jumpCalls = 0
+        coordinator.callAsyncJSOverrideForTesting = { body, _ in
+            if body.contains("beginLiveSlideMissJump") {
+                jumpCalls += 1
+                return ["ok": false, "reason": "navigationInFlight"]
+            }
+            return ["ok": true]
+        }
+
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": true,
+            "packageURL": "ebook://exhaust-live-jump",
+            "sectionIndex": 0,
+            "pageIndex": 2,
+            "totalPages": 10,
+            "liveNavHidden": false,
+            "presentationSignature": "light",
+            "trackingSignature": "sig-2",
+            "themeBackground": "#ffffff",
+            "reading": "ltr",
+            "hasPrevSection": true,
+            "hasNextSection": true,
+        ], webView: host.webView)
+        let ctx = EBookSlideSnapshotContext(
+            packageURL: "ebook://exhaust-live-jump",
+            sectionIndex: 0,
+            totalPages: 10,
+            presentationSignature: "light",
+            viewportSize: host.webView.bounds.size
+        )
+        let currentImg = makeTestImage(color: .systemBlue)
+        let staleFallbackImg = makeTestImage(color: .systemOrange)
+        coordinator.storeSnapshotForTesting(currentImg, for: .init(context: ctx, pageIndex: 2, capturedNavHidden: false, trackingSignature: "sig-2"), anchorPage: 2)
+        coordinator.storeSnapshotForTesting(staleFallbackImg, for: .init(context: ctx, pageIndex: 3, capturedNavHidden: true, trackingSignature: "sig-1"), anchorPage: 2)
+
+        tracker.beginSyntheticTouchForTesting(x: 320, y: 200, timeMs: 0, startUptime: 310.0)
+        coordinator.handleMessage([
+            "action": "begin",
+            "seq": 26,
+            "direction": 1,
+            "reading": "ltr",
+            "kind": "sameSection",
+            "sectionIndex": 0,
+            "page": 2,
+            "targetPage": 3,
+            "totalPages": 10,
+            "isTouch": true,
+            "hasPrevSection": true,
+            "hasNextSection": true,
+        ], webView: host.webView)
+
+        for _ in 0..<60 where coordinator.activeSessionOwnsLiveUnderneathJumpForTesting {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        XCTAssertEqual(jumpCalls, 12, "Exhausting navigationInFlight retries must stop at the 12-attempt cap")
+        XCTAssertFalse(coordinator.activeSessionOwnsLiveUnderneathJumpForTesting, "Failed live jump must clear didStartLiveUnderneathJump")
+        XCTAssertFalse(coordinator.isPeekActiveForTesting, "Failed no-peek live jump must release harvestGate peek state")
+        XCTAssertTrue(overlay.underSheetView.imageView.image === staleFallbackImg, "Non-blank stale fallback must remain visible")
+        XCTAssertFalse(overlay.underSheetView.paperView.isHidden)
+    }
+
+    @MainActor
+    func testCancelledForwardDragWithStaleFallbackAndLiveJumpRestoresPeekCleanly() async {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let host = MockSlideHost()
+        window.addSubview(host.webView)
+        window.makeKeyAndVisible()
+        defer {
+            host.webView.removeFromSuperview()
+            window.isHidden = true
+        }
+
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(
+            host: host,
+            overlayView: overlay,
+            touchTracker: tracker
+        )
+        defer { coordinator.teardown() }
+
+        var endPeekCalls = 0
+        var cancelTurnCalls = 0
+        coordinator.callAsyncJSOverrideForTesting = { body, args in
+            if body.contains("beginLiveSlideMissJump") {
+                return ["ok": true, "page": args["page"] ?? 3]
+            }
+            if body.contains("endSilentSnapshotPeek") {
+                endPeekCalls += 1
+                return ["ok": true, "restored": true]
+            }
+            if body.contains("manabiCompleteNativeSlideTurn(seq, false)") {
+                cancelTurnCalls += 1
+                return ["ok": true, "committed": false, "moved": false]
+            }
+            return ["ok": true]
+        }
+
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": true,
+            "packageURL": "ebook://cancel-live-jump",
+            "sectionIndex": 0,
+            "pageIndex": 2,
+            "totalPages": 10,
+            "liveNavHidden": false,
+            "presentationSignature": "light",
+            "trackingSignature": "sig-2",
+            "themeBackground": "#ffffff",
+            "reading": "ltr",
+            "hasPrevSection": true,
+            "hasNextSection": true,
+        ], webView: host.webView)
+        let ctx = EBookSlideSnapshotContext(
+            packageURL: "ebook://cancel-live-jump",
+            sectionIndex: 0,
+            totalPages: 10,
+            presentationSignature: "light",
+            viewportSize: host.webView.bounds.size
+        )
+        let currentImg = makeTestImage(color: .systemBlue)
+        let staleFallbackImg = makeTestImage(color: .systemOrange)
+        coordinator.storeSnapshotForTesting(currentImg, for: .init(context: ctx, pageIndex: 2, capturedNavHidden: false, trackingSignature: "sig-2"), anchorPage: 2)
+        coordinator.storeSnapshotForTesting(staleFallbackImg, for: .init(context: ctx, pageIndex: 3, capturedNavHidden: true, trackingSignature: "sig-1"), anchorPage: 2)
+
+        tracker.beginSyntheticTouchForTesting(x: 320, y: 200, timeMs: 0, startUptime: 320.0)
+        coordinator.handleMessage([
+            "action": "begin",
+            "seq": 27,
+            "direction": 1,
+            "reading": "ltr",
+            "kind": "sameSection",
+            "sectionIndex": 0,
+            "page": 2,
+            "targetPage": 3,
+            "totalPages": 10,
+            "isTouch": true,
+            "hasPrevSection": true,
+            "hasNextSection": true,
+        ], webView: host.webView)
+
+        for _ in 0..<20 where !overlay.underSheetView.paperView.isHidden {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(overlay.underSheetView.paperView.isHidden)
+        XCTAssertTrue(coordinator.isPeekActiveForTesting)
+
+        // Cancel drag back to 0: overlay must restore peek, cancel JS turn, and leave no stuck cover/peek.
+        tracker.endSyntheticTouchForTesting(x: 320, y: 200, timeMs: 120, cancelled: true)
+        for _ in 0..<30 where coordinator.isPeekActiveForTesting || coordinator.activeSessionSeqForTesting != nil || cancelTurnCalls == 0 {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        XCTAssertNil(coordinator.activeSessionSeqForTesting)
+        XCTAssertEqual(endPeekCalls, 1, "Cancelling after live jump must restore silent peek in JS")
+        XCTAssertEqual(cancelTurnCalls, 1, "Cancelling non-chained live jump must notify JS cancel")
+        XCTAssertFalse(coordinator.isPeekActiveForTesting, "Peek gate must be restored after cancel")
+        XCTAssertTrue(overlay.isHidden, "Overlay must hide cleanly with no stuck cover")
+    }
+
+    @MainActor
+    func testCommitPipelineAwaitsNewerLiveJumpBeforeDispatchingIntermediateChainedCommit() async {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let host = MockSlideHost()
+        window.addSubview(host.webView)
+        window.makeKeyAndVisible()
+        defer {
+            host.webView.removeFromSuperview()
+            window.isHidden = true
+        }
+
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(
+            host: host,
+            overlayView: overlay,
+            touchTracker: tracker
+        )
+        defer { coordinator.teardown() }
+
+        var events: [String] = []
+        var initialCommitFinished = false
+        var releaseInitialCommit: CheckedContinuation<[String: Any], Never>?
+        coordinator.callAsyncJSOverrideForTesting = { body, args in
+            if body.contains("manabiCompleteNativeSlideTurn") {
+                return await withCheckedContinuation { continuation in
+                    releaseInitialCommit = continuation
+                }
+            }
+            if body.contains("beginLiveSlideMissJump") {
+                let page = (args["page"] as? Int) ?? 0
+                if !initialCommitFinished {
+                    return ["ok": false, "reason": "navigationInFlight"]
+                }
+                events.append("liveJump:\(page)")
+                return ["ok": true, "page": page]
+            }
+            if body.contains("manabiCommitNativeChainedTurn") {
+                let page = (args["targetPage"] as? Int) ?? 0
+                events.append("chainedCommit:\(page)")
+                return [
+                    "ok": true,
+                    "committed": true,
+                    "moved": false,
+                    "supersededByChainedJump": true,
+                    "sectionIndex": 0,
+                    "pageIndex": 5,
+                    "totalPages": 10,
+                    "liveNavHidden": true,
+                    "reading": "ltr",
+                    "hasPrevSection": true,
+                    "hasNextSection": true,
+                ]
+            }
+            return ["ok": true]
+        }
+
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": true,
+            "packageURL": "ebook://yield-live-jump",
+            "sectionIndex": 0,
+            "pageIndex": 2,
+            "totalPages": 10,
+            "liveNavHidden": false,
+            "presentationSignature": "light",
+            "trackingSignature": "sig-2",
+            "themeBackground": "#ffffff",
+            "reading": "ltr",
+            "hasPrevSection": true,
+            "hasNextSection": true,
+        ], webView: host.webView)
+        let ctx = EBookSlideSnapshotContext(
+            packageURL: "ebook://yield-live-jump",
+            sectionIndex: 0,
+            totalPages: 10,
+            presentationSignature: "light",
+            viewportSize: host.webView.bounds.size
+        )
+        for p in 2...4 {
+            coordinator.storeSnapshotForTesting(
+                makeTestImage(color: .systemBlue),
+                for: .init(context: ctx, pageIndex: p, capturedNavHidden: p > 2, trackingSignature: "sig-2"),
+                anchorPage: 2
+            )
+        }
+
+        // Start initial turn 2 -> 3 and settle it into covering so initial JS commit is in-flight.
+        coordinator.handleMessage([
+            "action": "begin",
+            "seq": 30,
+            "direction": 1,
+            "reading": "ltr",
+            "kind": "sameSection",
+            "sectionIndex": 0,
+            "page": 2,
+            "targetPage": 3,
+            "totalPages": 10,
+            "isTouch": false,
+            "hasPrevSection": true,
+            "hasNextSection": true,
+        ], webView: host.webView)
+        coordinator.handleMessage(["action": "finish", "seq": 30, "commit": true, "force": true], webView: host.webView)
+        coordinator.handleMessage(["action": "preempt", "seq": 30], webView: host.webView)
+        for _ in 0..<20 where releaseInitialCommit == nil {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertNotNil(releaseInitialCommit)
+
+        // Chain 3 -> 4 (fast flick -> settles & enqueues pendingChainedCommit for page 4 when preempted).
+        tracker.beginSyntheticTouchForTesting(x: 320, y: 200, timeMs: 0, startUptime: 330.0)
+        tracker.endSyntheticTouchForTesting(x: 240, y: 200, timeMs: 30, nowUptime: 330.03, cancelled: false)
+        // Store stale fallback for page 5 around anchorPage 4 so chaining 4 -> 5 launches startLiveUnderneathJump.
+        coordinator.storeSnapshotForTesting(
+            makeTestImage(color: .systemOrange),
+            for: .init(context: ctx, pageIndex: 5, capturedNavHidden: true, trackingSignature: "sig-1"),
+            anchorPage: 4
+        )
+
+        // Chain 4 -> 5 while page 4 is settling -> preempts 4 (enqueues page 4 in pendingChainedCommit)
+        // and starts a live-underneath jump for page 5 that retries navigationInFlight until turn 30 completes.
+        tracker.beginSyntheticTouchForTesting(x: 320, y: 200, timeMs: 40, startUptime: 330.04)
+        tracker.moveSyntheticTouchForTesting(x: 280, y: 200, timeMs: 50, nowUptime: 330.05)
+        XCTAssertTrue(coordinator.activeSessionOwnsLiveUnderneathJumpForTesting)
+
+        // Complete initial commit 2 -> 3: commit pipeline must await page 5's liveJump before dispatching page 4's chained commit.
+        initialCommitFinished = true
+        releaseInitialCommit?.resume(returning: [
+            "ok": true,
+            "committed": true,
+            "moved": true,
+            "sectionIndex": 0,
+            "pageIndex": 3,
+            "totalPages": 10,
+            "liveNavHidden": true,
+            "reading": "ltr",
+            "hasPrevSection": true,
+            "hasNextSection": true,
+        ])
+
+        for _ in 0..<40 where events.count < 2 {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        XCTAssertEqual(events, ["liveJump:5", "chainedCommit:4"], "Commit pipeline must let the active newer session's liveJump finish before dispatching an intermediate chained commit")
+        XCTAssertTrue(overlay.underSheetView.paperView.isHidden)
+    }
+
+    @MainActor
     func testCompletingPriorCommitPreservesNewerBackwardTouchCapturePeek() async {
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
         let host = MockSlideHost()
@@ -3935,10 +4352,189 @@ final class WebViewSlideSnapshotTests: XCTestCase {
 
         // While page 3 -> 4 is settling (before SwiftUI updates slideChromeLabels),
         // chain a swipe forward (4 -> 5) and verify outgoing shows page 4 (21%) and incoming shows page 5 (22%)!
+        // Also verify pre-slide visible top labels remain visible on BOTH sheets during forward slides
+        // and chained swipes even if SwiftUI updates slideChromeLabels to hidden mid-slide.
+        XCTAssertFalse(overlay.overSheetView.topPrimaryLabel.isHidden)
+        XCTAssertEqual(overlay.overSheetView.topPrimaryLabel.text, "Test Book")
+        XCTAssertFalse(overlay.underSheetView.topPrimaryLabel.isHidden)
+        XCTAssertEqual(overlay.underSheetView.topPrimaryLabel.text, "Test Book")
+        XCTAssertEqual(overlay.underSheetView.topSecondaryLabel.text, "4 pages left in chapter")
+
+        host.slideChromeLabels = EBookSlideChromeLabels(
+            bookTitleLabel: "Test Book",
+            pagesLeftLabel: "4 pages left in chapter",
+            showsTopLabels: false,
+            showsPagesLeft: false,
+            allowsTopLabelsWhenNavVisible: true,
+            usesPhoneTopLayout: true,
+            bottomPercentText: "21%",
+            currentPageNumber: 22,
+            totalBookPages: 101,
+            topInset: 59,
+            bottomPadding: 73
+        )
         tracker.beginSyntheticTouchForTesting(x: 200, y: 300, timeMs: 100, startUptime: 20.0)
         tracker.moveSyntheticTouchForTesting(x: 190, y: 300, timeMs: 108, nowUptime: 20.008)
+        XCTAssertFalse(overlay.overSheetView.topPrimaryLabel.isHidden)
+        XCTAssertEqual(overlay.overSheetView.topPrimaryLabel.text, "Test Book")
+        XCTAssertEqual(overlay.overSheetView.topSecondaryLabel.text, "4 pages left in chapter")
         XCTAssertEqual(overlay.overSheetView.bottomPercentLabel.text, "21%")
+        XCTAssertFalse(overlay.underSheetView.topPrimaryLabel.isHidden)
+        XCTAssertEqual(overlay.underSheetView.topPrimaryLabel.text, "Test Book")
+        XCTAssertEqual(overlay.underSheetView.topSecondaryLabel.text, "3 pages left in chapter")
         XCTAssertEqual(overlay.underSheetView.bottomPercentLabel.text, "22%")
+    }
+
+    func testChromeLabelsMaintainPreSlideVisibilityAcrossDirectionsAndCrossChapter() {
+        let visibleChrome = EBookSlideChromeLabels(
+            bookTitleLabel: "Test Book",
+            pagesLeftLabel: "5 pages left in chapter",
+            showsTopLabels: true,
+            showsPagesLeft: true,
+            allowsTopLabelsWhenNavVisible: true,
+            usesPhoneTopLayout: true,
+            bottomPercentText: "20%",
+            currentPageNumber: 21,
+            totalBookPages: 101,
+            topInset: 59,
+            bottomPadding: 73
+        )
+        let forwardNeighbor = visibleChrome.resolvedLabels(
+            forPage: 4,
+            sourcePage: 3,
+            sectionIndex: 0,
+            totalSectionPages: 10,
+            hasNextSection: true,
+            navHidden: true,
+            kind: .sameSection,
+            isCurrentSheet: false,
+            direction: 1
+        )
+        XCTAssertEqual(forwardNeighbor.topPrimaryText, "Test Book")
+        XCTAssertEqual(forwardNeighbor.topSecondaryText, "4 pages left in chapter")
+        XCTAssertEqual(forwardNeighbor.bottomPercentText, "21%")
+
+        let crossChapterForward = visibleChrome.resolvedLabels(
+            forPage: 1,
+            sourcePage: 8,
+            sectionIndex: 0,
+            totalSectionPages: 10,
+            hasNextSection: true,
+            navHidden: true,
+            kind: .crossChapter,
+            isCurrentSheet: false,
+            direction: 1
+        )
+        XCTAssertEqual(crossChapterForward.topPrimaryText, "Test Book")
+        XCTAssertEqual(crossChapterForward.topSecondaryText, "")
+        XCTAssertEqual(crossChapterForward.bottomPercentText, "21%")
+
+        let crossChapterBackward = visibleChrome.resolvedLabels(
+            forPage: -1,
+            sourcePage: 1,
+            sectionIndex: 1,
+            totalSectionPages: 10,
+            hasNextSection: true,
+            navHidden: true,
+            kind: .crossChapter,
+            isCurrentSheet: false,
+            direction: -1
+        )
+        XCTAssertEqual(crossChapterBackward.topPrimaryText, "Test Book")
+        XCTAssertEqual(crossChapterBackward.topSecondaryText, "")
+        XCTAssertEqual(crossChapterBackward.bottomPercentText, "19%")
+
+        let hiddenTopChrome = EBookSlideChromeLabels(
+            bookTitleLabel: "Test Book",
+            pagesLeftLabel: "5 pages left in chapter",
+            showsTopLabels: false,
+            showsPagesLeft: false,
+            allowsTopLabelsWhenNavVisible: true,
+            usesPhoneTopLayout: true,
+            bottomPercentText: "20%",
+            currentPageNumber: 21,
+            totalBookPages: 101,
+            topInset: 59,
+            bottomPadding: 73
+        )
+        let backwardNeighborWhenHidden = hiddenTopChrome.resolvedLabels(
+            forPage: 2,
+            sourcePage: 3,
+            sectionIndex: 0,
+            totalSectionPages: 10,
+            hasNextSection: true,
+            navHidden: false,
+            kind: .sameSection,
+            isCurrentSheet: false,
+            direction: -1
+        )
+        XCTAssertEqual(backwardNeighborWhenHidden.topPrimaryText, "")
+        XCTAssertEqual(backwardNeighborWhenHidden.topSecondaryText, "")
+        XCTAssertEqual(backwardNeighborWhenHidden.bottomPercentText, "19%")
+    }
+
+    @MainActor
+    func testSlideEdgeOutlineIsOnePixelFaintGrayDuringSlideOnly() {
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        overlay.layoutIfNeeded()
+        let img = makeTestImage()
+
+        // Hidden at rest before any slide begins.
+        XCTAssertTrue(overlay.edgeShadowView.isHidden)
+
+        overlay.beginSlide(
+            direction: 1,
+            reading: .ltr,
+            kind: .sameSection,
+            currentImage: img,
+            neighborImage: img,
+            paperColor: EBookSlideRGBA(r: 1, g: 1, b: 1),
+            paperLiftMax: 0,
+            isNearBlackPaper: false
+        )
+        overlay.updatePose(progress: 0.4, direction: 1, reading: .ltr, kind: .sameSection)
+
+        // Visible during active slide on standard light paper with 1-pixel exterior stroke.
+        XCTAssertFalse(overlay.edgeShadowView.isHidden)
+        XCTAssertGreaterThan(overlay.edgeShadowView.alpha, 0)
+        XCTAssertFalse(overlay.edgeShadowView.hairlineLayer.isHidden)
+        let scale = max(1, overlay.edgeShadowView.hairlineLayer.contentsScale)
+        XCTAssertEqual(overlay.edgeShadowView.hairlineLayer.lineWidth, 2.0 / scale, accuracy: 0.001)
+        XCTAssertEqual(
+            overlay.edgeShadowView.hairlineLayer.strokeColor,
+            SlideEdgeShadowView.standardEdgeOutlineColor.cgColor
+        )
+
+        // Hidden at rest poses (progress 0 and 1) and during rubber-band bounces.
+        overlay.updatePose(progress: 0.0, direction: 1, reading: .ltr, kind: .sameSection)
+        XCTAssertTrue(overlay.edgeShadowView.isHidden)
+        overlay.updatePose(progress: 1.0, direction: 1, reading: .ltr, kind: .sameSection)
+        XCTAssertTrue(overlay.edgeShadowView.isHidden)
+        overlay.updatePose(progress: 0.3, direction: -1, reading: .ltr, kind: .rubberBand)
+        XCTAssertTrue(overlay.edgeShadowView.isHidden)
+
+        // Near-black OLED paper uses the near-black faint gray outline with drop shadow suppressed.
+        overlay.beginSlide(
+            direction: 1,
+            reading: .rtl,
+            kind: .sameSection,
+            currentImage: img,
+            neighborImage: img,
+            paperColor: EBookSlideRGBA(r: 0, g: 0, b: 0),
+            paperLiftMax: 0,
+            isNearBlackPaper: true
+        )
+        overlay.updatePose(progress: 0.5, direction: 1, reading: .rtl, kind: .sameSection)
+        XCTAssertFalse(overlay.edgeShadowView.isHidden)
+        XCTAssertEqual(overlay.edgeShadowView.layer.shadowOpacity, 0)
+        XCTAssertEqual(
+            overlay.edgeShadowView.hairlineLayer.strokeColor,
+            SlideEdgeShadowView.nearBlackEdgeOutlineColor.cgColor
+        )
+
+        // Hidden again once the slide ends.
+        overlay.hideSlideLayers()
+        XCTAssertTrue(overlay.edgeShadowView.isHidden)
     }
 #endif
 }

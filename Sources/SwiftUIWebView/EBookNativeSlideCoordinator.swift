@@ -173,21 +173,26 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
         hasNextSection: Bool,
         navHidden: Bool,
         kind: EBookSlideKind,
-        isCurrentSheet: Bool
+        isCurrentSheet: Bool,
+        direction: Int = 1
     ) -> EBookSlideSheetLabels {
-        if kind == .crossChapter && !isCurrentSheet {
-            let showTop = !navHidden && allowsTopLabelsWhenNavVisible && usesPhoneTopLayout && !bookTitleLabel.isEmpty
-            return EBookSlideSheetLabels(
-                topPrimaryText: showTop ? bookTitleLabel : "",
-                topSecondaryText: "",
-                bottomPercentText: "",
-                topInset: topInset,
-                bottomPadding: bottomPadding
-            )
-        }
         let anchorPage = (self.sectionIndex == currentSectionIndex ? self.sectionPageIndex : nil) ?? sourcePage
         let pageDelta = pageIndex - anchorPage
         let resolvedPercent: String = {
+            guard !bottomPercentText.isEmpty else { return "" }
+            if kind == .crossChapter && !isCurrentSheet {
+                if let currentPageNumber, let totalBookPages, totalBookPages > 0 {
+                    let readableLastPage = max(1, totalSectionPages - 2)
+                    let crossDelta = direction >= 0
+                        ? (readableLastPage - anchorPage + 1)
+                        : (0 - anchorPage)
+                    return Self.formattedPercent(
+                        currentPageNumber: currentPageNumber + crossDelta,
+                        totalPages: totalBookPages
+                    )
+                }
+                return bottomPercentText
+            }
             if isCurrentSheet && pageDelta == 0 {
                 return bottomPercentText
             }
@@ -199,12 +204,19 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
             }
             return bottomPercentText
         }()
-        let showTop: Bool = {
-            if isCurrentSheet && pageDelta == 0 {
-                return showsTopLabels
-            }
-            return !navHidden && allowsTopLabelsWhenNavVisible
-        }()
+        // Preserve whatever top/bottom label visibility was active just before the slide
+        // started across both outgoing and incoming sheets.
+        let showTop = showsTopLabels
+        if kind == .crossChapter && !isCurrentSheet {
+            let showCrossChapterTitle = showTop && usesPhoneTopLayout && !bookTitleLabel.isEmpty
+            return EBookSlideSheetLabels(
+                topPrimaryText: showCrossChapterTitle ? bookTitleLabel : "",
+                topSecondaryText: "",
+                bottomPercentText: resolvedPercent,
+                topInset: topInset,
+                bottomPadding: bottomPadding
+            )
+        }
         guard showTop else {
             return EBookSlideSheetLabels(
                 topPrimaryText: "",
@@ -215,10 +227,10 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
             )
         }
         let resolvedPagesLeft: String = {
+            if usesPhoneTopLayout && !showsPagesLeft {
+                return ""
+            }
             if isCurrentSheet && pageDelta == 0 {
-                if usesPhoneTopLayout {
-                    return showsPagesLeft ? pagesLeftLabel : ""
-                }
                 return pagesLeftLabel
             }
             return Self.formattedPagesLeft(
@@ -1626,12 +1638,22 @@ internal final class SlideEdgeShadowView: UIView {
     private static let dropShadowRadius: CGFloat = 11
     private static let dropShadowHorizontalOffset: CGFloat = 4
     private static let dropShadowOpacity: Float = 0.24
+    internal static let standardEdgeOutlineColor = UIColor(white: 0.5, alpha: 0.22)
+    internal static let nearBlackEdgeOutlineColor = UIColor(white: 0.5, alpha: 0.26)
 
-    private let hairlineLayer = CAShapeLayer()
+    internal let hairlineLayer = CAShapeLayer()
     private var currentIsLeftSide: Bool?
     private var currentIsNearBlackPaper: Bool = false
     private var appliedCornerRadii: EBookSlideCornerRadii = .zero
     private var lastPathBounds: CGRect = .zero
+
+    private var resolvedDisplayScale: CGFloat {
+        let scale = window?.screen.scale ?? traitCollection.displayScale
+        if scale.isFinite, scale >= 1 {
+            return scale
+        }
+        return max(1, UIScreen.main.scale)
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -1643,9 +1665,9 @@ internal final class SlideEdgeShadowView: UIView {
         layer.shadowRadius = Self.dropShadowRadius
 
         hairlineLayer.fillColor = nil
-        hairlineLayer.strokeColor = UIColor.white.withAlphaComponent(0.08).cgColor
-        hairlineLayer.lineWidth = 2.0
-        hairlineLayer.isHidden = true
+        hairlineLayer.strokeColor = Self.standardEdgeOutlineColor.cgColor
+        hairlineLayer.isHidden = false
+        updateHairlineScale()
         layer.addSublayer(hairlineLayer)
 
         setSide(isLeftSide: false, isNearBlackPaper: false)
@@ -1653,6 +1675,29 @@ internal final class SlideEdgeShadowView: UIView {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        updateHairlineScale()
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if previousTraitCollection?.displayScale != traitCollection.displayScale {
+            updateHairlineScale()
+        }
+    }
+
+    private func updateHairlineScale() {
+        let scale = resolvedDisplayScale
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        hairlineLayer.contentsScale = scale
+        // Centered stroke along the exact sheet perimeter: overSheetView occludes
+        // the inner half, leaving exactly 1 physical pixel (1 / scale pt) outside the edge.
+        hairlineLayer.lineWidth = 2.0 / scale
+        CATransaction.commit()
     }
 
     override func layoutSubviews() {
@@ -1675,13 +1720,12 @@ internal final class SlideEdgeShadowView: UIView {
         currentIsNearBlackPaper = nearBlack
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        // Always show the 1px faint gray contour outline along the moving page edge during slides.
+        hairlineLayer.isHidden = false
+        hairlineLayer.strokeColor = (nearBlack ? Self.nearBlackEdgeOutlineColor : Self.standardEdgeOutlineColor).cgColor
         if nearBlack {
-            // Crisp 1pt contour hairline on OLED pure-black paper (overSheetView clips the inner 1pt
-            // of the 2pt stroke so exactly 1pt extends cleanly around both the edge and corner curves).
             layer.shadowOpacity = 0
-            hairlineLayer.isHidden = false
         } else {
-            hairlineLayer.isHidden = true
             layer.shadowColor = UIColor.black.cgColor
             layer.shadowRadius = Self.dropShadowRadius
             layer.shadowOffset = CGSize(
@@ -2663,14 +2707,18 @@ internal final class SlideSheetCALayer: CALayer {
 }
 
 internal final class SlideEdgeShadowCALayer: CAGradientLayer {
+    internal let hairlineLayer = CALayer()
     private var currentIsLeftSide: Bool?
     private var currentIsNearBlackPaper: Bool = false
 
     override init() {
         super.init()
-        actions = makeSlideLayerDisabledActions()
+        let disabled = makeSlideLayerDisabledActions()
+        actions = disabled
         startPoint = CGPoint(x: 0, y: 0.5)
         endPoint = CGPoint(x: 1, y: 0.5)
+        hairlineLayer.actions = disabled
+        addSublayer(hairlineLayer)
         setSide(isLeftSide: false, isNearBlackPaper: false)
     }
 
@@ -2682,11 +2730,26 @@ internal final class SlideEdgeShadowCALayer: CAGradientLayer {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func layoutSublayers() {
+        super.layoutSublayers()
+        let scale = max(1, contentsScale)
+        let hairlineWidth = 1.0 / scale
+        hairlineLayer.contentsScale = scale
+        let isLeft = currentIsLeftSide ?? false
+        hairlineLayer.frame = CGRect(
+            x: isLeft ? max(0, bounds.width - hairlineWidth) : 0,
+            y: 0,
+            width: hairlineWidth,
+            height: bounds.height
+        )
+    }
+
     func setSide(isLeftSide: Bool, isNearBlackPaper: Bool? = nil) {
         let nearBlack = isNearBlackPaper ?? currentIsNearBlackPaper
         guard currentIsLeftSide != isLeftSide || currentIsNearBlackPaper != nearBlack else { return }
         currentIsLeftSide = isLeftSide
         currentIsNearBlackPaper = nearBlack
+        hairlineLayer.backgroundColor = NSColor(white: 0.5, alpha: nearBlack ? 0.26 : 0.22).cgColor
         let strong: CGColor
         let mid: CGColor
         let clear = NSColor.clear.cgColor
@@ -2710,6 +2773,7 @@ internal final class SlideEdgeShadowCALayer: CAGradientLayer {
             colors = [strong, mid, clear]
             locations = rightLocations
         }
+        layoutSublayers()
     }
 }
 
@@ -2790,6 +2854,7 @@ internal final class SlideTransitionOverlayNSView: NSView, EBookSlideOverlayCont
         CATransaction.setDisableActions(true)
         layer?.contentsScale = scale
         edgeShadowLayer.contentsScale = scale
+        edgeShadowLayer.layoutSublayers()
         if let image = currentCurtainImage {
             let cs = image.recommendedLayerContentsScale(scale)
             curtainLayer.contentsScale = cs
@@ -2815,6 +2880,7 @@ internal final class SlideTransitionOverlayNSView: NSView, EBookSlideOverlayCont
         edgeShadowLayer.transform = CATransform3DIdentity
         edgeShadowLayer.bounds = CGRect(x: 0, y: 0, width: EBookSlideGeometry.edgeShadowWidth, height: size.height)
         edgeShadowLayer.position = CGPoint(x: EBookSlideGeometry.edgeShadowWidth * 0.5, y: size.height * 0.5)
+        edgeShadowLayer.layoutSublayers()
         if slideLayersActive {
             underSheetLayer.transform = CATransform3DMakeTranslation(underTranslateX, 0, 0)
             overSheetLayer.transform = CATransform3DMakeTranslation(overTranslateX, 0, 0)
@@ -2905,6 +2971,7 @@ internal final class SlideTransitionOverlayNSView: NSView, EBookSlideOverlayCont
             isLeftSide: reading == .rtl,
             isNearBlackPaper: isNearBlackPaper
         )
+        edgeShadowLayer.layoutSublayers()
 
         let effectiveNeighborImage: NSImage? = (kind == .sameSection) ? neighborImage : nil
         if kind == .rubberBand {
@@ -3010,8 +3077,13 @@ internal final class SlideTransitionOverlayNSView: NSView, EBookSlideOverlayCont
                 shadowTranslateX = shadow.x
                 edgeShadowLayer.transform = CATransform3DMakeTranslation(shadow.x, 0, 0)
                 edgeShadowLayer.opacity = shadow.opacity
-            } else if edgeShadowLayer.opacity != 0 {
-                edgeShadowLayer.opacity = 0
+            } else {
+                if edgeShadowLayer.opacity != 0 {
+                    edgeShadowLayer.opacity = 0
+                }
+                if !edgeShadowLayer.isHidden {
+                    edgeShadowLayer.isHidden = true
+                }
             }
         }
         positionSpinnerIfActive()
@@ -3285,6 +3357,7 @@ final class EBookNativeSlideCoordinator {
 #if DEBUG
     private static let debugLogger = Logger(subsystem: "io.manabi.SwiftUIWebView", category: "EBookSlide")
     private static let slideTraceEnabled: Bool = ProcessInfo.processInfo.environment["MANABI_SLIDE_TRACE"] == "1"
+    private static var isSlideTraceEnabled: Bool { slideTraceEnabled }
     private static let slideTraceFilePath: String? = ProcessInfo.processInfo.environment["MANABI_SLIDE_TRACE_FILE"]
     private static let slideTraceOriginUptime: CFTimeInterval = CACurrentMediaTime()
     private static func trace(_ message: @autoclosure () -> String) {
@@ -3305,6 +3378,7 @@ final class EBookNativeSlideCoordinator {
         }
     }
 #else
+    private static var isSlideTraceEnabled: Bool { false }
     private static func trace(_: @autoclosure () -> String) {}
 #endif
 
@@ -3411,22 +3485,25 @@ final class EBookNativeSlideCoordinator {
         hasNextSection: Bool,
         sourceNavHidden: Bool,
         kind: EBookSlideKind,
-        isChainedContinuation: Bool = false
+        isChainedContinuation: Bool = false,
+        chromeOverride: EBookSlideChromeLabels? = nil
     ) {
-        guard let chrome = host?.slideChromeLabels else {
-            chromeLabelsAnchor = nil
-            overlayView.setChromeLabels(current: nil, neighbor: nil, direction: direction, kind: kind)
-            return
-        }
+        let chrome: EBookSlideChromeLabels
         let anchorPage: Int
         if isChainedContinuation,
            let anchor = chromeLabelsAnchor,
-           anchor.sectionIndex == sectionIndex,
-           anchor.chrome == chrome {
+           anchor.sectionIndex == sectionIndex {
+            chrome = anchor.chrome
             anchorPage = anchor.pageIndex
         } else {
+            guard let resolvedChrome = chromeOverride ?? host?.slideChromeLabels else {
+                chromeLabelsAnchor = nil
+                overlayView.setChromeLabels(current: nil, neighbor: nil, direction: direction, kind: kind)
+                return
+            }
+            chrome = resolvedChrome
             anchorPage = page
-            chromeLabelsAnchor = (chrome: chrome, sectionIndex: sectionIndex, pageIndex: page)
+            chromeLabelsAnchor = (chrome: resolvedChrome, sectionIndex: sectionIndex, pageIndex: page)
         }
         let currentLabels = chrome.resolvedLabels(
             forPage: page,
@@ -3436,7 +3513,8 @@ final class EBookNativeSlideCoordinator {
             hasNextSection: hasNextSection,
             navHidden: sourceNavHidden,
             kind: kind,
-            isCurrentSheet: true
+            isCurrentSheet: true,
+            direction: direction
         )
         let neighborLabels: EBookSlideSheetLabels? = kind == .rubberBand
             ? nil
@@ -3446,9 +3524,10 @@ final class EBookNativeSlideCoordinator {
                 sectionIndex: sectionIndex,
                 totalSectionPages: totalPages,
                 hasNextSection: hasNextSection,
-                navHidden: direction > 0,
+                navHidden: sourceNavHidden,
                 kind: kind,
-                isCurrentSheet: false
+                isCurrentSheet: false,
+                direction: direction
             )
         overlayView.setChromeLabels(
             current: currentLabels,
@@ -4143,7 +4222,11 @@ final class EBookNativeSlideCoordinator {
         }
     }
 
-    private func handleBegin(_ body: [String: Any], webView: EnhancedWKWebView) {
+    private func handleBegin(
+        _ body: [String: Any],
+        webView: EnhancedWKWebView,
+        isChainedContinuation: Bool = false
+    ) {
         guard let seq = (body["seq"] as? NSNumber)?.intValue,
               let direction = (body["direction"] as? NSNumber)?.intValue,
               direction == 1 || direction == -1,
@@ -4385,26 +4468,12 @@ final class EBookNativeSlideCoordinator {
         let currentFallbackView: AnyObject? = nil
 #endif
 
-#if os(iOS)
-        let canStartLiveUnderneathJump = touchOwned
-            && kind == .sameSection
-            && direction > 0
-            && (currentImage != nil || currentFallbackView != nil)
-            && !harvestGate.isHarvesting
-            && webView.window != nil
-            && webView.bounds.width >= 2
-            && webView.bounds.height >= 2
-            && EBookSlideSnapshotRingBuffer<WebViewSnapshotPlatformImage>.isValidReadablePage(targetPage, totalPages: totalPages)
-#else
-        let canStartLiveUnderneathJump = false
-#endif
         let neighborResolution = resolveNeighborSnapshot(
             forPage: targetPage,
             direction: direction,
             kind: kind,
             context: lookupContext,
-            requiredTrackingSignature: matchingKnownState?.trackingSignature,
-            preferLiveMissOverStaleForward: canStartLiveUnderneathJump
+            requiredTrackingSignature: matchingKnownState?.trackingSignature
         )
         let neighborImage = neighborResolution.image
 #if os(iOS)
@@ -4485,6 +4554,7 @@ final class EBookNativeSlideCoordinator {
            webView.window != nil,
            webView.bounds.width >= 2,
            webView.bounds.height >= 2 {
+            let capturedPreSlideChrome = host?.slideChromeLabels
             session.markAwaitingCurrentSnapshot()
             activeSession = session
             scheduleSafetyTimeout(seq: seq, nanoseconds: Self.commitSafetyTimeoutNanoseconds * 3)
@@ -4605,7 +4675,9 @@ final class EBookNativeSlideCoordinator {
                     direction: direction,
                     hasNextSection: hasNextSection,
                     sourceNavHidden: currentSession.sourceNavHidden,
-                    kind: kind
+                    kind: kind,
+                    isChainedContinuation: isChainedContinuation,
+                    chromeOverride: capturedPreSlideChrome
                 )
                 self.setSlideTransitionActivePublished(true)
                 self.overlayView.updatePose(
@@ -4644,7 +4716,8 @@ final class EBookNativeSlideCoordinator {
             direction: direction,
             hasNextSection: hasNextSection,
             sourceNavHidden: session.sourceNavHidden,
-            kind: kind
+            kind: kind,
+            isChainedContinuation: isChainedContinuation
         )
         setSlideTransitionActivePublished(true)
 #if DEBUG
@@ -4670,15 +4743,13 @@ final class EBookNativeSlideCoordinator {
            webView.bounds.height >= 2,
            EBookSlideSnapshotRingBuffer<WebViewSnapshotPlatformImage>.isValidReadablePage(targetPage, totalPages: totalPages) {
             if direction > 0 {
-                if neighborImage == nil {
-                    startLiveUnderneathJump(
-                        seq: seq,
-                        targetPage: targetPage,
-                        lookupContext: lookupContext,
-                        curtainFallback: currentImage,
-                        webView: webView
-                    )
-                }
+                startLiveUnderneathJump(
+                    seq: seq,
+                    targetPage: targetPage,
+                    lookupContext: lookupContext,
+                    curtainFallback: currentImage,
+                    webView: webView
+                )
             } else if !harvestGate.isPeekActive || pendingPeekRestoreTask != nil {
                 startLiveTouchNeighborCapture(
                     seq: seq,
@@ -4850,8 +4921,7 @@ final class EBookNativeSlideCoordinator {
         direction: Int,
         kind: EBookSlideKind,
         context: EBookSlideSnapshotContext?,
-        requiredTrackingSignature: String?,
-        preferLiveMissOverStaleForward: Bool = true
+        requiredTrackingSignature: String?
     ) -> (image: WebViewSnapshotPlatformImage?, isExactMatch: Bool) {
         guard kind == .sameSection, let ctx = context else {
             return (nil, false)
@@ -4865,11 +4935,6 @@ final class EBookNativeSlideCoordinator {
         )?.image {
             return (exact, true)
         }
-#if os(iOS)
-        if direction > 0 && preferLiveMissOverStaleForward {
-            return (nil, false)
-        }
-#endif
         let fallback = ringBuffer.matchingEntry(
             forPage: targetPage,
             context: ctx,
@@ -4956,23 +5021,44 @@ final class EBookNativeSlideCoordinator {
                 return
             }
             let jumpStart = CACurrentMediaTime()
-            let jumpResult = await self.callAsyncJS(
-                """
-                if (typeof window.reader?.beginLiveSlideMissJump !== 'function') {
-                    return { ok: false, reason: 'unavailable' };
+            let maxNavigationInFlightAttempts = 12
+            var jumpResult: [String: Any]?
+            var attempts = 0
+            while attempts < maxNavigationInFlightAttempts {
+                attempts += 1
+                guard !Task.isCancelled,
+                      self.activeSession?.seq == seq,
+                      self.activeSession?.jsCommitDispatched != true,
+                      !(self.activeSession?.isSettling == true && self.activeSession?.shouldCommit == false) else {
+                    jsDidNotEnterPeek = true
+                    return
                 }
-                return await window.reader.beginLiveSlideMissJump({
-                    seq: seq,
-                    page: page,
-                    simulatedNavHidden: true
-                });
-                """,
-                arguments: [
-                    "seq": seq,
-                    "page": targetPage,
-                ],
-                in: webView
-            ) as? [String: Any]
+                jumpResult = await self.callAsyncJS(
+                    """
+                    if (typeof window.reader?.beginLiveSlideMissJump !== 'function') {
+                        return { ok: false, reason: 'unavailable' };
+                    }
+                    return await window.reader.beginLiveSlideMissJump({
+                        seq: seq,
+                        page: page,
+                        simulatedNavHidden: true
+                    });
+                    """,
+                    arguments: [
+                        "seq": seq,
+                        "page": targetPage,
+                    ],
+                    in: webView
+                ) as? [String: Any]
+                if (jumpResult?["ok"] as? Bool) == true {
+                    break
+                }
+                guard (jumpResult?["reason"] as? String) == "navigationInFlight",
+                      attempts < maxNavigationInFlightAttempts else {
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
             let jumpMs = Int((CACurrentMediaTime() - jumpStart) * 1000.0)
             let ok = (jumpResult?["ok"] as? Bool) == true
             if !ok, Self.isNoActivePeekFailure(jumpResult) {
@@ -4986,6 +5072,7 @@ final class EBookNativeSlideCoordinator {
                    !Task.isCancelled,
                    self.activeSession?.seq == seq,
                    self.activeSession?.isLiveUnderneathRevealed != true,
+                   self.activeSession?.destinationImage == nil,
                    let ctx = lookupContext,
                    let fallback = self.ringBuffer.matchingEntry(
                        forPage: targetPage,
@@ -4998,7 +5085,7 @@ final class EBookNativeSlideCoordinator {
                     }
                     self.overlayView.updateNeighborImage(fallback, direction: 1)
                 }
-                Self.trace("liveJump ABORT seq=\(seq) p=\(targetPage) ms=\(jumpMs) ok=\(jumpResult?["ok"] ?? false)")
+                Self.trace("liveJump ABORT seq=\(seq) p=\(targetPage) ms=\(jumpMs) attempts=\(attempts) reason=\(jumpResult?["reason"] ?? "-") ok=\(jumpResult?["ok"] ?? false)")
                 return
             }
             jumpSucceeded = true
@@ -5007,7 +5094,7 @@ final class EBookNativeSlideCoordinator {
                 self.activeSession = currentSession
             }
             self.overlayView.revealLiveWebViewUnderneath(direction: 1)
-            Self.trace("liveJump OK seq=\(seq) p=\(targetPage) ms=\(jumpMs) canSkip=\(jumpResult?["traceCanSkip"] ?? "-") domMs=\(jumpResult?["traceDomMs"] ?? "-") rafMs=\(jumpResult?["traceRafMs"] ?? "-")")
+            Self.trace("liveJump OK seq=\(seq) p=\(targetPage) ms=\(jumpMs) attempts=\(attempts) canSkip=\(jumpResult?["traceCanSkip"] ?? "-") domMs=\(jumpResult?["traceDomMs"] ?? "-") rafMs=\(jumpResult?["traceRafMs"] ?? "-")")
         }
     }
 
@@ -5330,7 +5417,7 @@ final class EBookNativeSlideCoordinator {
                 requiredNavHidden: outgoingNavHidden,
                 requiredTrackingSignature: matchingKnownState?.trackingSignature
             )?.image
-        } ?? outgoingSession.destinationImage
+        } ?? (outgoingSession.isLiveUnderneathRevealed ? nil : outgoingSession.destinationImage)
         let outgoingFallbackView: AnyObject? = {
             guard exactOutgoingImage == nil,
                   outgoingSession.isLiveUnderneathRevealed,
@@ -5343,10 +5430,11 @@ final class EBookNativeSlideCoordinator {
         }()
         let candidateCurrentImage = exactOutgoingImage ?? (
             outgoingFallbackView == nil
-                ? context.flatMap {
-                    ringBuffer.matchingEntry(forPage: basePage, context: $0, requiredNavHidden: outgoingNavHidden)?.image
-                        ?? ringBuffer.matchingEntry(forPage: basePage, context: $0)?.image
-                }
+                ? (outgoingSession.destinationImage
+                    ?? context.flatMap {
+                        ringBuffer.matchingEntry(forPage: basePage, context: $0, requiredNavHidden: outgoingNavHidden)?.image
+                            ?? ringBuffer.matchingEntry(forPage: basePage, context: $0)?.image
+                    })
                 : nil
         )
         guard candidateCurrentImage != nil || outgoingFallbackView != nil else {
@@ -5426,19 +5514,12 @@ final class EBookNativeSlideCoordinator {
         currentTouchOwnedByNativeChain = true
 
         let paper = resolvePaperStyle(themeBackground: themeBackground, webView: webView)
-        let canStartLiveUnderneathJump = kind == .sameSection
-            && direction > 0
-            && webView.window != nil
-            && webView.bounds.width >= 2
-            && webView.bounds.height >= 2
-            && EBookSlideSnapshotRingBuffer<WebViewSnapshotPlatformImage>.isValidReadablePage(targetPage, totalPages: totalPages)
         let neighborResolution = resolveNeighborSnapshot(
             forPage: targetPage,
             direction: direction,
             kind: kind,
             context: context,
-            requiredTrackingSignature: matchingKnownState?.trackingSignature,
-            preferLiveMissOverStaleForward: canStartLiveUnderneathJump
+            requiredTrackingSignature: matchingKnownState?.trackingSignature
         )
         let neighborImage = neighborResolution.image
         let neighborNeedsLiveRefresh = !neighborResolution.isExactMatch
@@ -5507,15 +5588,13 @@ final class EBookNativeSlideCoordinator {
            webView.bounds.height >= 2,
            EBookSlideSnapshotRingBuffer<WebViewSnapshotPlatformImage>.isValidReadablePage(targetPage, totalPages: totalPages) {
             if direction > 0 {
-                if neighborImage == nil {
-                    startLiveUnderneathJump(
-                        seq: seq,
-                        targetPage: targetPage,
-                        lookupContext: context,
-                        curtainFallback: resolvedCurrentImage,
-                        webView: webView
-                    )
-                }
+                startLiveUnderneathJump(
+                    seq: seq,
+                    targetPage: targetPage,
+                    lookupContext: context,
+                    curtainFallback: resolvedCurrentImage,
+                    webView: webView
+                )
             } else if !harvestGate.isPeekActive || pendingPeekRestoreTask != nil {
                 startLiveTouchNeighborCapture(
                     seq: seq,
@@ -5693,22 +5772,12 @@ final class EBookNativeSlideCoordinator {
         currentTouchOwnedByNativeChain = true
 
         let paper = resolvePaperStyle(themeBackground: state.themeBackground, webView: webView)
-        let canStartLiveUnderneathJump = kind == .sameSection
-            && direction > 0
-            && webView.window != nil
-            && webView.bounds.width >= 2
-            && webView.bounds.height >= 2
-            && EBookSlideSnapshotRingBuffer<WebViewSnapshotPlatformImage>.isValidReadablePage(
-                targetPage,
-                totalPages: totalPages
-            )
         let neighborResolution = resolveNeighborSnapshot(
             forPage: targetPage,
             direction: direction,
             kind: kind,
             context: context,
-            requiredTrackingSignature: state.trackingSignature,
-            preferLiveMissOverStaleForward: canStartLiveUnderneathJump
+            requiredTrackingSignature: state.trackingSignature
         )
         let neighborImage = neighborResolution.image
         let neighborNeedsLiveRefresh = !neighborResolution.isExactMatch
@@ -5780,15 +5849,13 @@ final class EBookNativeSlideCoordinator {
                totalPages: totalPages
            ) {
             if direction > 0 {
-                if neighborImage == nil {
-                    startLiveUnderneathJump(
-                        seq: seq,
-                        targetPage: targetPage,
-                        lookupContext: context,
-                        curtainFallback: currentImage,
-                        webView: webView
-                    )
-                }
+                startLiveUnderneathJump(
+                    seq: seq,
+                    targetPage: targetPage,
+                    lookupContext: context,
+                    curtainFallback: currentImage,
+                    webView: webView
+                )
             } else if !harvestGate.isPeekActive || pendingPeekRestoreTask != nil {
                 startLiveTouchNeighborCapture(
                     seq: seq,
@@ -6292,6 +6359,21 @@ final class EBookNativeSlideCoordinator {
             while !Task.isCancelled,
                   self.inFlightJSCommitID == taskID,
                   let nextCommit = self.pendingChainedCommit {
+                if nextCommit.kind == .sameSection,
+                   let currentSession = self.activeSession,
+                   currentSession.seq != nextCommit.sessionSeq,
+                   currentSession.sectionIndex == nextCommit.sectionIndex,
+                   currentSession.kind == .sameSection,
+                   currentSession.didStartLiveUnderneathJump,
+                   !currentSession.isLiveUnderneathRevealed,
+                   !(currentSession.isSettling && !currentSession.shouldCommit),
+                   let liveJumpTask = self.pendingTouchNeighborSnapshotTask {
+                    await liveJumpTask.value
+                    guard !Task.isCancelled, self.inFlightJSCommitID == taskID else { return }
+                    if self.pendingChainedCommit?.sessionSeq != nextCommit.sessionSeq {
+                        continue
+                    }
+                }
                 self.pendingChainedCommit = nil
                 self.cancelPendingPeekRestore(hideCurtain: true)
                 guard !Task.isCancelled, self.inFlightJSCommitID == taskID else {
@@ -6660,7 +6742,7 @@ final class EBookNativeSlideCoordinator {
             dispatchJSCancelOnly(seq: pending.seq)
             return false
         }
-        handleBegin(pending.body, webView: webView)
+        handleBegin(pending.body, webView: webView, isChainedContinuation: true)
         guard activeSession?.seq == pending.seq else {
             return activeSession != nil
         }
@@ -7066,9 +7148,9 @@ final class EBookNativeSlideCoordinator {
             if (typeof window.reader?.canRunSilentSnapshotHarvest !== 'function') {
                 return { ok: false, reason: 'missingReaderMethod' };
             }
-            return window.reader.canRunSilentSnapshotHarvest();
+            return window.reader.canRunSilentSnapshotHarvest({ includeExpandDiag: includeExpandDiag });
             """,
-            arguments: [:],
+            arguments: ["includeExpandDiag": Self.isSlideTraceEnabled],
             in: webView
         ) as? [String: Any]
         guard let preflight = rawPreflight, (preflight["ok"] as? Bool) == true else {
@@ -7100,6 +7182,9 @@ final class EBookNativeSlideCoordinator {
         let sectionEdges = resolvedSectionEdges(from: preflight, sectionIndex: sectionIndex)
         let hasPrevSection = sectionEdges.hasPrevSection
         let hasNextSection = sectionEdges.hasNextSection
+        if let expandDiag = preflight["expandDiag"] as? String, !expandDiag.isEmpty {
+            Self.trace("harvestExpandDiag s=\(sectionIndex) p=\(currentPage)/\(totalPages) \(expandDiag)")
+        }
         guard EBookSlideSnapshotRingBuffer<WebViewSnapshotPlatformImage>.isValidReadablePage(currentPage, totalPages: totalPages) else {
             return
         }
