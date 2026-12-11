@@ -1199,8 +1199,10 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             cancelLookupCount += 1
         }
 
+        var onSlideTransitionActiveChanged: ((Bool) -> Void)?
         func notifySlideTransitionActiveChanged(_ isActive: Bool) {
             slideTransitionActiveEvents.append(isActive)
+            onSlideTransitionActiveChanged?(isActive)
         }
 
         var returnRealDisplayLink = false
@@ -4850,6 +4852,107 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         // Multi-touch cancels the tracked touch without firing onTouchEnded.
         tracker.onMultiTouch?()
         XCTAssertTrue(coordinator.canStartNativeIdleSlideNow())
+    }
+
+    @MainActor
+    func testOverlayRevealLiveWebViewPinsUnderSheetAndUpdateNeighborImageResumesParallax() {
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
+        overlay.layoutIfNeeded()
+        let currentImage = makeTestImage(color: .systemRed)
+        let neighborImage = makeTestImage(color: .systemGreen)
+
+        overlay.beginSlide(
+            direction: 1,
+            reading: .ltr,
+            kind: .sameSection,
+            currentImage: currentImage,
+            neighborImage: nil,
+            paperColor: EBookSlideRGBA(r: 1, g: 1, b: 1, a: 1),
+            paperLiftMax: 0.125,
+            isNearBlackPaper: false
+        )
+
+        // Before revealLiveWebViewUnderneath, underSheetView uses normal parallax.
+        overlay.updatePose(progress: 0.5, direction: 1, reading: .ltr, kind: .sameSection)
+        XCTAssertEqual(overlay.underSheetView.transform.tx, 70, accuracy: 0.5)
+
+        // Revealing live WebView pins underSheetView at identity across subsequent updatePose calls.
+        overlay.revealLiveWebViewUnderneath(direction: 1)
+        XCTAssertEqual(overlay.underSheetView.transform, .identity)
+        overlay.updatePose(progress: 0.75, direction: 1, reading: .ltr, kind: .sameSection)
+        XCTAssertEqual(overlay.underSheetView.transform, .identity)
+
+        // Replacing the neighbor sheet with an opaque image restores normal parallax on updatePose.
+        overlay.updateNeighborImage(neighborImage, direction: 1)
+        overlay.updatePose(progress: 0.5, direction: 1, reading: .ltr, kind: .sameSection)
+        XCTAssertEqual(overlay.underSheetView.transform.tx, 70, accuracy: 0.5)
+
+        // hideSlideLayers resets state cleanly.
+        overlay.hideSlideLayers()
+        XCTAssertTrue(overlay.isHidden)
+    }
+
+    @MainActor
+    func testReentrantSlideStartDuringTransitionInactiveCallbackPreservesNewOverlayLayers() {
+        let host = MockSlideHost()
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        overlay.layoutIfNeeded()
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(
+            host: host,
+            overlayView: overlay,
+            touchTracker: tracker
+        )
+        defer { coordinator.teardown() }
+
+        let img = makeTestImage()
+        coordinator.handleMessage([
+            "action": "begin",
+            "seq": 1,
+            "sectionIndex": 0,
+            "page": 2,
+            "targetPage": 3,
+            "totalPages": 6,
+            "direction": 1,
+            "reading": "ltr",
+            "kind": "sameSection",
+            "isTouch": false,
+            "hasPrevSection": false,
+            "hasNextSection": false,
+            "themeBackground": "#ffffff",
+            "progress": 0.2,
+        ], webView: host.webView)
+        XCTAssertEqual(coordinator.activeSessionSeqForTesting, 1)
+        XCTAssertFalse(overlay.isHidden)
+
+        // When session 1 ends and publishes inactive, synchronously start session 2 from the callback.
+        var startedReentrant = false
+        host.onSlideTransitionActiveChanged = { isActive in
+            guard !isActive, !startedReentrant else { return }
+            startedReentrant = true
+            coordinator.handleMessage([
+                "action": "begin",
+                "seq": 2,
+                "sectionIndex": 0,
+                "page": 2,
+                "targetPage": 3,
+                "totalPages": 6,
+                "direction": 1,
+                "reading": "ltr",
+                "kind": "sameSection",
+                "isTouch": false,
+                "hasPrevSection": false,
+                "hasNextSection": false,
+                "themeBackground": "#ffffff",
+                "progress": 0.1,
+            ], webView: host.webView)
+            overlay.updateNeighborImage(img, direction: 1)
+        }
+
+        coordinator.handleMessage(["action": "cancel", "seq": 1], webView: host.webView)
+        XCTAssertTrue(startedReentrant)
+        XCTAssertEqual(coordinator.activeSessionSeqForTesting, 2)
+        XCTAssertFalse(overlay.isHidden, "Hiding session 1 must not hide overlay layers belonging to re-entrant session 2")
     }
 #endif
 }

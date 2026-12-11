@@ -2084,6 +2084,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
 
     private var spinnerHostSheet: SlideSheetLayerView?
     private var slideLayersActive = false
+    private var isUnderSheetTransparentForLiveWebView = false
     private var currentPaperLiftMax: Double = 0
     private var explicitContainerCornerRadii: EBookSlideCornerRadii?
     private var resolvedSheetCornerRadii: EBookSlideCornerRadii = .zero
@@ -2226,6 +2227,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         let fallbackUIView = currentFallbackView as? UIView
         currentPaperLiftMax = paperLiftMax
         slideLayersActive = true
+        isUnderSheetTransparentForLiveWebView = false
         isHidden = false
         curtainImageView.isHidden = true
         spinnerView.stopAnimating()
@@ -2351,7 +2353,9 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
             )
             if direction > 0 {
                 overSheetView.transform = CGAffineTransform(translationX: pose.currentX, y: 0)
-                underSheetView.transform = CGAffineTransform(translationX: pose.neighborX, y: 0)
+                underSheetView.transform = isUnderSheetTransparentForLiveWebView
+                    ? .identity
+                    : CGAffineTransform(translationX: pose.neighborX, y: 0)
                 overSheetView.setOverlayAlphas(lift: CGFloat(pose.currentLift), shade: CGFloat(pose.currentShade))
                 underSheetView.setOverlayAlphas(lift: CGFloat(pose.neighborLift), shade: CGFloat(pose.neighborShade))
                 let shouldHideUnder = pose.progress <= 0
@@ -2404,6 +2408,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
     func updateNeighborImage(_ image: UIImage, direction: Int) {
         guard slideLayersActive else { return }
         if direction > 0 {
+            isUnderSheetTransparentForLiveWebView = false
             underSheetView.updateImage(image)
         } else {
             overSheetView.updateImage(image)
@@ -2412,8 +2417,10 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
 
     func revealLiveWebViewUnderneath(direction: Int) {
         guard slideLayersActive, direction > 0 else { return }
+        isUnderSheetTransparentForLiveWebView = true
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        underSheetView.transform = .identity
         underSheetView.setTransparentForLiveWebView(true)
         CATransaction.commit()
     }
@@ -2444,6 +2451,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
 
     func hideSlideLayers() {
         slideLayersActive = false
+        isUnderSheetTransparentForLiveWebView = false
         currentPaperLiftMax = 0
         spinnerView.stopAnimating()
         spinnerView.removeFromSuperview()
@@ -6903,8 +6911,10 @@ final class EBookNativeSlideCoordinator {
                     }
                 }
             } else {
-                self.overlayView.hideSlideLayers()
                 self.setSlideTransitionActivePublished(false)
+                if self.activeSession == nil {
+                    self.overlayView.hideSlideLayers()
+                }
                 let allowHarvest = self.drainPendingPurgeIfIdle()
                 if !self.replayPendingBeginIfAvailable(), allowHarvest {
                     self.schedulePostTurnHarvest()
@@ -7329,8 +7339,10 @@ final class EBookNativeSlideCoordinator {
                     Self.trace("overlayHide seq=\(endedSession.seq) p->\(endedSession.targetPage) coverHoldMs=\(coverMs) nbrWasNil=\(endedSession.destinationImage == nil)")
                 }
                 lastCoverLockedAt = 0
-                overlayView.hideSlideLayers()
                 setSlideTransitionActivePublished(false)
+                if activeSession == nil {
+                    overlayView.hideSlideLayers()
+                }
             }
         }
         return drainPendingPurgeIfIdle()
@@ -7448,8 +7460,10 @@ final class EBookNativeSlideCoordinator {
                 if self.activeSession == nil,
                    self.inFlightJSCommitTask == nil,
                    self.pendingChainedCommit == nil {
-                    self.overlayView.hideSlideLayers()
                     self.setSlideTransitionActivePublished(false)
+                    if self.activeSession == nil {
+                        self.overlayView.hideSlideLayers()
+                    }
                 }
                 return
             }
@@ -7469,8 +7483,10 @@ final class EBookNativeSlideCoordinator {
             if self.activeSession == nil,
                self.inFlightJSCommitTask == nil,
                self.pendingChainedCommit == nil {
-                self.overlayView.hideSlideLayers()
                 self.setSlideTransitionActivePublished(false)
+                if self.activeSession == nil {
+                    self.overlayView.hideSlideLayers()
+                }
             }
         }
     }
