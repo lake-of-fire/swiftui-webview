@@ -5733,6 +5733,11 @@ public class WebViewNavigator: NSObject, ObservableObject {
         case issued(NavigationDispatchReceipt)
     }
 
+    /// Identity of the last accepted URL request, including requests queued
+    /// before attachment. Unlike the resolver intent, this survives WebKit's
+    /// policy acknowledgment. It is not evidence of a commit or successful load.
+    @MainActor public private(set) var latestRequestReceipt: NavigationDispatchReceipt?
+
     private let navigationIntentOwner = UUID()
     @MainActor private var navigationIntentID = UUID()
 
@@ -6406,9 +6411,12 @@ public class WebViewNavigator: NSObject, ObservableObject {
         guard ownsBoundWebView(sourceWebView) else { return nil }
         beginNavigationIntent()
         retireIssuedDataNavigation()
+        let previousRequest = latestRequestReceipt
         guard let navigation = start(),
               issuedDataNavigationIdentity == nil,
-              ownsBoundWebView(sourceWebView) else { return nil }
+              ownsBoundWebView(sourceWebView),
+              latestRequestReceipt == previousRequest else { return nil }
+        latestRequestReceipt = nil
         beginPooledContentUnkeyedNavigation(
             sourceWebView,
             navigation: navigation
@@ -7026,6 +7034,7 @@ public class WebViewNavigator: NSObject, ObservableObject {
 
     @MainActor
     private func loadRequest(_ request: URLRequest) {
+        latestRequestReceipt = NavigationDispatchReceipt(intent: navigationIntent)
         retireIssuedDataNavigation()
         lastLoadedRequest = request
         lastLoadedHTML = nil
@@ -7047,6 +7056,7 @@ public class WebViewNavigator: NSObject, ObservableObject {
     @MainActor
     public func load(_ data: Data, mimeType: String, characterEncodingName: String, baseURL: URL) {
         beginNavigationIntent()
+        latestRequestReceipt = nil
         let issuedIdentity = recordIssuedDataNavigation()
         lastLoadedDataLoad = (data: data, mimeType: mimeType, characterEncodingName: characterEncodingName, baseURL: baseURL)
         lastLoadedRequest = nil
@@ -7133,6 +7143,7 @@ public class WebViewNavigator: NSObject, ObservableObject {
         contentID: WebViewPoolContentID? = nil
     ) {
         beginNavigationIntent()
+        latestRequestReceipt = nil
         retireIssuedDataNavigation()
         //                debugPrint("# WebViewNavigator.loadHTML(...)", html.prefix(100), baseURL)
         lastLoadedHTML = (html: html, baseURL: baseURL)

@@ -20,6 +20,39 @@ final class WebViewNavigationIntentTests: XCTestCase {
         XCTAssertEqual(navigator.debugLoadSnapshot.lastRequestURL, url.absoluteString)
     }
 
+    func testRequestReceiptSurvivesPolicyHandoffButNotAnotherAcceptedSameURLRequest() throws {
+        let navigator = WebViewNavigator()
+        let reserved = navigator.beginNavigationIntent()
+        guard case .issued(let receipt) = navigator.dispatch(URLRequest(url: url), for: reserved) else {
+            return XCTFail("The initial restore must queue before attachment")
+        }
+        XCTAssertEqual(navigator.latestRequestReceipt, receipt)
+        navigator.beginNavigationIntent() // Main-frame policy acknowledges the issued request.
+        XCTAssertFalse(navigator.isCurrent(receipt))
+        XCTAssertEqual(navigator.latestRequestReceipt, receipt)
+        XCTAssertEqual(navigator.dispatch(URLRequest(url: url), for: reserved), .refused)
+        XCTAssertEqual(navigator.latestRequestReceipt, receipt)
+
+        navigator.load(URLRequest(url: url))
+        let replacement = try XCTUnwrap(navigator.latestRequestReceipt)
+        XCTAssertNotEqual(replacement, receipt)
+        XCTAssertEqual(navigator.debugLoadSnapshot.lastRequestURL, url.absoluteString)
+        navigator.reloadLast()
+        XCTAssertNotEqual(navigator.latestRequestReceipt, replacement)
+    }
+
+    func testHTMLAndDataRetireTheAcceptedRequestEvenAtTheSameBaseURL() {
+        let navigator = WebViewNavigator()
+        navigator.load(URLRequest(url: url))
+        XCTAssertNotNil(navigator.latestRequestReceipt)
+        navigator.loadHTML("<p>Saved</p>", baseURL: url)
+        XCTAssertNil(navigator.latestRequestReceipt)
+        navigator.load(URLRequest(url: url))
+        XCTAssertNotNil(navigator.latestRequestReceipt)
+        navigator.load(Data("Saved".utf8), mimeType: "text/plain", characterEncodingName: "utf-8", baseURL: url)
+        XCTAssertNil(navigator.latestRequestReceipt)
+    }
+
     func testRefusedAndReplayedReservationsCannotChangeActualRequest() {
         let navigator = WebViewNavigator()
         let old = navigator.beginNavigationIntent()
