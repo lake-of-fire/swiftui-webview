@@ -84,23 +84,41 @@ public struct EBookSlideSheetLabels: Equatable, Sendable {
     public let bottomPercentText: String
     public let topInset: CGFloat
     public let bottomPadding: CGFloat
+    public let showsMarkReadButton: Bool
+    public let markReadIsRead: Bool
+    public let markReadNavHidden: Bool
+    public let markReadBottomPadding: CGFloat
+    public let isDarkMode: Bool
 
     public init(
         topPrimaryText: String = "",
         topSecondaryText: String = "",
         bottomPercentText: String = "",
         topInset: CGFloat = 0,
-        bottomPadding: CGFloat = 73
+        bottomPadding: CGFloat = 73,
+        showsMarkReadButton: Bool = false,
+        markReadIsRead: Bool = false,
+        markReadNavHidden: Bool = false,
+        markReadBottomPadding: CGFloat = 27,
+        isDarkMode: Bool = false
     ) {
         self.topPrimaryText = topPrimaryText
         self.topSecondaryText = topSecondaryText
         self.bottomPercentText = bottomPercentText
         self.topInset = topInset.isFinite ? max(0, topInset) : 0
         self.bottomPadding = bottomPadding.isFinite ? max(0, bottomPadding) : 73
+        self.showsMarkReadButton = showsMarkReadButton
+        self.markReadIsRead = markReadIsRead
+        self.markReadNavHidden = markReadNavHidden
+        self.markReadBottomPadding = markReadBottomPadding.isFinite ? max(0, markReadBottomPadding) : 27
+        self.isDarkMode = isDarkMode
     }
 
     public var isEmpty: Bool {
-        topPrimaryText.isEmpty && topSecondaryText.isEmpty && bottomPercentText.isEmpty
+        topPrimaryText.isEmpty
+            && topSecondaryText.isEmpty
+            && bottomPercentText.isEmpty
+            && !showsMarkReadButton
     }
 }
 
@@ -118,6 +136,11 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
     public let bottomPadding: CGFloat
     public let sectionIndex: Int?
     public let sectionPageIndex: Int?
+    public let showsMarkReadButton: Bool
+    public let hidesMarkReadWhenNavHidden: Bool
+    public let currentPageIsRead: Bool
+    public let markReadBottomPadding: CGFloat
+    public let isDarkMode: Bool
 
     public init(
         bookTitleLabel: String,
@@ -132,7 +155,12 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
         topInset: CGFloat,
         bottomPadding: CGFloat,
         sectionIndex: Int? = nil,
-        sectionPageIndex: Int? = nil
+        sectionPageIndex: Int? = nil,
+        showsMarkReadButton: Bool = false,
+        hidesMarkReadWhenNavHidden: Bool = false,
+        currentPageIsRead: Bool = false,
+        markReadBottomPadding: CGFloat = 27,
+        isDarkMode: Bool = false
     ) {
         self.bookTitleLabel = bookTitleLabel
         self.pagesLeftLabel = pagesLeftLabel
@@ -147,6 +175,11 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
         self.bottomPadding = bottomPadding.isFinite ? max(0, bottomPadding) : 73
         self.sectionIndex = sectionIndex
         self.sectionPageIndex = sectionPageIndex
+        self.showsMarkReadButton = showsMarkReadButton
+        self.hidesMarkReadWhenNavHidden = hidesMarkReadWhenNavHidden
+        self.currentPageIsRead = currentPageIsRead
+        self.markReadBottomPadding = markReadBottomPadding.isFinite ? max(0, markReadBottomPadding) : 27
+        self.isDarkMode = isDarkMode
     }
 
     public static func formattedPercent(currentPageNumber: Int, totalPages: Int) -> String {
@@ -174,10 +207,27 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
         navHidden: Bool,
         kind: EBookSlideKind,
         isCurrentSheet: Bool,
-        direction: Int = 1
+        direction: Int = 1,
+        pageIsReadOverride: Bool? = nil
     ) -> EBookSlideSheetLabels {
         let anchorPage = (self.sectionIndex == currentSectionIndex ? self.sectionPageIndex : nil) ?? sourcePage
         let pageDelta = pageIndex - anchorPage
+        let resolvedMarkRead: (visible: Bool, isRead: Bool) = {
+            guard showsMarkReadButton else { return (false, false) }
+            if hidesMarkReadWhenNavHidden && navHidden {
+                return (false, false)
+            }
+            if kind == .crossChapter && !isCurrentSheet {
+                return (false, false)
+            }
+            if let pageIsReadOverride {
+                return (true, pageIsReadOverride)
+            }
+            if pageDelta == 0 {
+                return (true, currentPageIsRead)
+            }
+            return (false, false)
+        }()
         let resolvedPercent: String = {
             guard !bottomPercentText.isEmpty else { return "" }
             if kind == .crossChapter && !isCurrentSheet {
@@ -214,7 +264,12 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
                 topSecondaryText: "",
                 bottomPercentText: resolvedPercent,
                 topInset: topInset,
-                bottomPadding: bottomPadding
+                bottomPadding: bottomPadding,
+                showsMarkReadButton: resolvedMarkRead.visible,
+                markReadIsRead: resolvedMarkRead.isRead,
+                markReadNavHidden: navHidden,
+                markReadBottomPadding: markReadBottomPadding,
+                isDarkMode: isDarkMode
             )
         }
         guard showTop else {
@@ -223,12 +278,25 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
                 topSecondaryText: "",
                 bottomPercentText: resolvedPercent,
                 topInset: topInset,
-                bottomPadding: bottomPadding
+                bottomPadding: bottomPadding,
+                showsMarkReadButton: resolvedMarkRead.visible,
+                markReadIsRead: resolvedMarkRead.isRead,
+                markReadNavHidden: navHidden,
+                markReadBottomPadding: markReadBottomPadding,
+                isDarkMode: isDarkMode
             )
         }
         let resolvedPagesLeft: String = {
-            if usesPhoneTopLayout && !showsPagesLeft {
-                return ""
+            if usesPhoneTopLayout {
+                let isSheetRead = pageIsReadOverride ?? (pageDelta == 0 ? currentPageIsRead : false)
+                if isSheetRead {
+                    return ""
+                }
+                let allowsPagesLeftOnUnreadSheet = showsPagesLeft
+                    || (pageIsReadOverride == false && currentPageIsRead && !pagesLeftLabel.isEmpty)
+                if !allowsPagesLeftOnUnreadSheet {
+                    return ""
+                }
             }
             if isCurrentSheet && pageDelta == 0 {
                 return pagesLeftLabel
@@ -246,7 +314,12 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
             topSecondaryText: topSecondary,
             bottomPercentText: resolvedPercent,
             topInset: topInset,
-            bottomPadding: bottomPadding
+            bottomPadding: bottomPadding,
+            showsMarkReadButton: resolvedMarkRead.visible,
+            markReadIsRead: resolvedMarkRead.isRead,
+            markReadNavHidden: navHidden,
+            markReadBottomPadding: markReadBottomPadding,
+            isDarkMode: isDarkMode
         )
     }
 }
@@ -1379,6 +1452,10 @@ internal protocol EBookSlideOverlayControlling: AnyObject {
         direction: Int,
         kind: EBookSlideKind
     )
+    func updateNeighborChromeLabels(
+        _ neighbor: EBookSlideSheetLabels?,
+        direction: Int
+    )
     func updatePose(
         progress: Double,
         direction: Int,
@@ -1399,6 +1476,10 @@ extension EBookSlideOverlayControlling {
         neighbor _: EBookSlideSheetLabels?,
         direction _: Int,
         kind _: EBookSlideKind
+    ) {}
+    func updateNeighborChromeLabels(
+        _ _: EBookSlideSheetLabels?,
+        direction _: Int
     ) {}
 }
 
@@ -1457,6 +1538,9 @@ internal final class SlideSheetLayerView: UIView {
     let topPrimaryLabel = UILabel()
     let topSecondaryLabel = UILabel()
     let bottomPercentLabel = UILabel()
+    let markReadContainerView = UIView()
+    let markReadCircleView = UIView()
+    let markReadIconView = UIImageView()
     let liftView = UIView()
     let shadeView = UIView()
     private var fallbackSnapshotView: UIView?
@@ -1493,6 +1577,15 @@ internal final class SlideSheetLayerView: UIView {
         bottomPercentLabel.minimumScaleFactor = 0.8
         bottomPercentLabel.isHidden = true
 
+        markReadContainerView.isUserInteractionEnabled = false
+        markReadContainerView.isHidden = true
+        markReadCircleView.isUserInteractionEnabled = false
+        markReadCircleView.layer.masksToBounds = true
+        markReadIconView.isUserInteractionEnabled = false
+        markReadIconView.contentMode = .scaleAspectFit
+        markReadCircleView.addSubview(markReadIconView)
+        markReadContainerView.addSubview(markReadCircleView)
+
         liftView.isUserInteractionEnabled = false
         liftView.backgroundColor = .white
         liftView.alpha = 0
@@ -1504,6 +1597,7 @@ internal final class SlideSheetLayerView: UIView {
         addSubview(topPrimaryLabel)
         addSubview(topSecondaryLabel)
         addSubview(bottomPercentLabel)
+        addSubview(markReadContainerView)
         addSubview(liftView)
         addSubview(shadeView)
     }
@@ -1542,6 +1636,21 @@ internal final class SlideSheetLayerView: UIView {
             let percentY = bounds.height - labels.bottomPadding - percentHeight
             bottomPercentLabel.frame = CGRect(x: percentX, y: percentY, width: percentWidth, height: percentHeight)
         }
+        if labels.showsMarkReadButton {
+            let controlSize: CGFloat = 43
+            let containerX = (bounds.width - controlSize) * 0.5
+            let containerY = bounds.height - labels.markReadBottomPadding - controlSize
+            markReadContainerView.frame = CGRect(x: containerX, y: containerY, width: controlSize, height: controlSize)
+            let circleSize: CGFloat = labels.markReadIsRead
+                ? 23
+                : (labels.markReadNavHidden ? 31 : 43)
+            let circleOffset = (controlSize - circleSize) * 0.5
+            markReadCircleView.frame = CGRect(x: circleOffset, y: circleOffset, width: circleSize, height: circleSize)
+            markReadCircleView.layer.cornerRadius = circleSize * 0.5
+            let iconSize: CGFloat = max(8, 17 * (circleSize / controlSize))
+            let iconOffset = (circleSize - iconSize) * 0.5
+            markReadIconView.frame = CGRect(x: iconOffset, y: iconOffset, width: iconSize, height: iconSize)
+        }
     }
 
     func applyLabels(_ labels: EBookSlideSheetLabels?) {
@@ -1554,6 +1663,42 @@ internal final class SlideSheetLayerView: UIView {
             topSecondaryLabel.isHidden = normalized.topSecondaryText.isEmpty
             bottomPercentLabel.text = normalized.bottomPercentText
             bottomPercentLabel.isHidden = normalized.bottomPercentText.isEmpty
+            markReadContainerView.isHidden = !normalized.showsMarkReadButton
+            if normalized.showsMarkReadButton {
+                let symbolWeight: UIImage.SymbolWeight = normalized.markReadIsRead ? .semibold : .medium
+                let config = UIImage.SymbolConfiguration(pointSize: 15, weight: symbolWeight)
+                markReadIconView.image = UIImage(systemName: "checkmark", withConfiguration: config)
+                if normalized.markReadIsRead {
+                    markReadCircleView.backgroundColor = UIColor(red: 0.188, green: 0.553, blue: 0.376, alpha: 1.0)
+                    markReadCircleView.layer.borderWidth = 0
+                    markReadCircleView.layer.borderColor = nil
+                    markReadIconView.tintColor = .white
+                    markReadContainerView.alpha = 1.0
+                } else {
+                    let isDark = normalized.isDarkMode
+                    let isHidden = normalized.markReadNavHidden
+                    if #available(iOS 26.0, *) {
+                        markReadCircleView.backgroundColor = isDark
+                            ? UIColor(white: 1.0, alpha: isHidden ? 0.08 : 0.14)
+                            : UIColor(white: 0.0, alpha: isHidden ? 0.04 : 0.06)
+                        markReadCircleView.layer.borderWidth = 0.5
+                        markReadCircleView.layer.borderColor = (isDark
+                            ? UIColor(white: 1.0, alpha: isHidden ? 0.14 : 0.22)
+                            : UIColor(white: 0.0, alpha: isHidden ? 0.10 : 0.14)).cgColor
+                    } else {
+                        markReadCircleView.backgroundColor = .clear
+                        markReadCircleView.layer.borderWidth = 1.0
+                        markReadCircleView.layer.borderColor = UIColor(
+                            white: 0.65,
+                            alpha: isHidden ? 0.35 : 0.65
+                        ).cgColor
+                    }
+                    markReadIconView.tintColor = isHidden
+                        ? (isDark ? UIColor(white: 1.0, alpha: 0.55) : UIColor(white: 0.0, alpha: 0.32))
+                        : (isDark ? UIColor(white: 1.0, alpha: 0.92) : UIColor(white: 0.0, alpha: 0.85))
+                    markReadContainerView.alpha = (isDark && isHidden) ? 0.52 : 1.0
+                }
+            }
             layoutChromeLabels()
         } else {
             topPrimaryLabel.text = nil
@@ -1562,6 +1707,7 @@ internal final class SlideSheetLayerView: UIView {
             topSecondaryLabel.isHidden = true
             bottomPercentLabel.text = nil
             bottomPercentLabel.isHidden = true
+            markReadContainerView.isHidden = true
         }
     }
 
@@ -2056,6 +2202,18 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
             underSheetView.applyLabels(neighbor)
         } else {
             underSheetView.applyLabels(current)
+            overSheetView.applyLabels(neighbor)
+        }
+    }
+
+    func updateNeighborChromeLabels(
+        _ neighbor: EBookSlideSheetLabels?,
+        direction: Int
+    ) {
+        guard slideLayersActive else { return }
+        if direction > 0 {
+            underSheetView.applyLabels(neighbor)
+        } else {
             overSheetView.applyLabels(neighbor)
         }
     }
@@ -3453,6 +3611,7 @@ final class EBookNativeSlideCoordinator {
     private var inFlightJSCommitID: UUID?
     private var pendingChainedCommit: PendingChainedCommit?
     private var currentTouchOwnedByNativeChain = false
+    private var currentTouchBeganWhileSlideDisabled = false
     private var lastNativeChainedTouchEndUptime: CFTimeInterval = 0
     private var harvestPreflightRetryCount = 0
     private var safetyTimeoutTask: Task<Void, Never>?
@@ -3468,7 +3627,63 @@ final class EBookNativeSlideCoordinator {
     private var lastCoverLockedAt: CFTimeInterval = 0
     private var isSlideTransitionActivePublished = false
     private var chromeLabelsAnchor: (chrome: EBookSlideChromeLabels, sectionIndex: Int, pageIndex: Int)?
+    private var pageReadStatesByPage: [Int: Bool] = [:]
+    private var pageReadStatesContext: EBookSlideSnapshotContext?
+    private var pageReadStatesTrackingSignature: String = ""
     nonisolated(unsafe) private var notificationTokens: [NSObjectProtocol] = []
+
+    private func recordPageReadState(
+        _ isRead: Bool,
+        forPage pageIndex: Int,
+        context: EBookSlideSnapshotContext?,
+        trackingSignature: String?
+    ) {
+        guard let context else { return }
+        let normalizedSignature = trackingSignature ?? knownState?.trackingSignature ?? ""
+        if pageReadStatesContext != context || pageReadStatesTrackingSignature != normalizedSignature {
+            pageReadStatesByPage.removeAll(keepingCapacity: true)
+            pageReadStatesContext = context
+            pageReadStatesTrackingSignature = normalizedSignature
+        }
+        pageReadStatesByPage[pageIndex] = isRead
+    }
+
+    private func cachedPageReadState(
+        forPage pageIndex: Int,
+        context: EBookSlideSnapshotContext?,
+        trackingSignature: String?
+    ) -> Bool? {
+        guard let context, pageReadStatesContext == context else { return nil }
+        let normalizedSignature = trackingSignature ?? knownState?.trackingSignature ?? ""
+        if !normalizedSignature.isEmpty && pageReadStatesTrackingSignature != normalizedSignature {
+            return nil
+        }
+        return pageReadStatesByPage[pageIndex]
+    }
+
+    private func updateNeighborMarkReadLabelIfNeeded(
+        pageIsRead: Bool,
+        forSession session: ActiveSession
+    ) {
+        guard session.kind == .sameSection,
+              let anchor = chromeLabelsAnchor,
+              anchor.sectionIndex == session.sectionIndex else {
+            return
+        }
+        let neighborLabels = anchor.chrome.resolvedLabels(
+            forPage: session.targetPage,
+            sourcePage: anchor.pageIndex,
+            sectionIndex: session.sectionIndex,
+            totalSectionPages: session.totalPages,
+            hasNextSection: session.hasNextSection,
+            navHidden: session.direction > 0,
+            kind: session.kind,
+            isCurrentSheet: false,
+            direction: session.direction,
+            pageIsReadOverride: pageIsRead
+        )
+        overlayView.updateNeighborChromeLabels(neighborLabels, direction: session.direction)
+    }
 
     private func setSlideTransitionActivePublished(_ active: Bool) {
         guard isSlideTransitionActivePublished != active else { return }
@@ -3505,6 +3720,32 @@ final class EBookNativeSlideCoordinator {
             anchorPage = page
             chromeLabelsAnchor = (chrome: resolvedChrome, sectionIndex: sectionIndex, pageIndex: page)
         }
+        let lookupContext = knownState?.context.sectionIndex == sectionIndex ? knownState?.context : nil
+        let trackingSig = knownState?.trackingSignature
+        var currentPageReadOverride = cachedPageReadState(
+            forPage: page,
+            context: lookupContext,
+            trackingSignature: trackingSig
+        )
+        if !isChainedContinuation,
+           currentPageReadOverride == nil,
+           chrome.showsMarkReadButton,
+           let lookupContext {
+            recordPageReadState(
+                chrome.currentPageIsRead,
+                forPage: page,
+                context: lookupContext,
+                trackingSignature: trackingSig
+            )
+            currentPageReadOverride = chrome.currentPageIsRead
+        }
+        let neighborPageReadOverride = kind == .sameSection
+            ? cachedPageReadState(
+                forPage: targetPage,
+                context: lookupContext,
+                trackingSignature: trackingSig
+            )
+            : nil
         let currentLabels = chrome.resolvedLabels(
             forPage: page,
             sourcePage: anchorPage,
@@ -3514,7 +3755,8 @@ final class EBookNativeSlideCoordinator {
             navHidden: sourceNavHidden,
             kind: kind,
             isCurrentSheet: true,
-            direction: direction
+            direction: direction,
+            pageIsReadOverride: currentPageReadOverride
         )
         let neighborLabels: EBookSlideSheetLabels? = kind == .rubberBand
             ? nil
@@ -3524,10 +3766,11 @@ final class EBookNativeSlideCoordinator {
                 sectionIndex: sectionIndex,
                 totalSectionPages: totalPages,
                 hasNextSection: hasNextSection,
-                navHidden: sourceNavHidden,
+                navHidden: direction > 0,
                 kind: kind,
                 isCurrentSheet: false,
-                direction: direction
+                direction: direction,
+                pageIsReadOverride: neighborPageReadOverride
             )
         overlayView.setChromeLabels(
             current: currentLabels,
@@ -3660,6 +3903,7 @@ final class EBookNativeSlideCoordinator {
         inFlightJSCommitID = nil
         pendingChainedCommit = nil
         currentTouchOwnedByNativeChain = false
+        currentTouchBeganWhileSlideDisabled = false
     }
 
     private func cancelOrRestoreActiveSessionForInterruption() {
@@ -3857,6 +4101,9 @@ final class EBookNativeSlideCoordinator {
     private func purgeRingBuffer() {
         cancelDisplayPreparationTasks()
         ringBuffer.purgeAll()
+        pageReadStatesByPage.removeAll(keepingCapacity: false)
+        pageReadStatesContext = nil
+        pageReadStatesTrackingSignature = ""
     }
 
     func teardown() {
@@ -4177,6 +4424,14 @@ final class EBookNativeSlideCoordinator {
                 hasPrevSection: hasPrevSection,
                 hasNextSection: hasNextSection
             )
+            if let currentPageIsRead = body["currentPageIsRead"] as? Bool {
+                recordPageReadState(
+                    currentPageIsRead,
+                    forPage: pageIndex,
+                    context: context,
+                    trackingSignature: trackingSignature
+                )
+            }
             let needsCurrent = ringBuffer.matchingEntry(
                 forPage: pageIndex,
                 context: context,
@@ -4585,61 +4840,75 @@ final class EBookNativeSlideCoordinator {
                 if needsOnDemandNeighbor,
                    resolvedNeighbor == nil,
                    let curtain = resolvedCurrent,
-                   !self.harvestGate.isHarvesting,
-                   !self.harvestGate.isPeekActive,
-                   self.pendingPeekRestoreTask == nil,
-                   let peekToken = self.harvestGate.tryBeginHarvest() {
-                    if self.harvestGate.markPeekEntered(for: peekToken) {
-                        startedOnDemandPeek = true
-                        self.overlayView.showCurtain(curtain)
-                        CATransaction.flush()
-                        let peekResult = await self.callAsyncJS(
-                            """
-                            if (typeof window.reader?.beginSilentSnapshotPeek !== 'function') {
-                                return { ok: false };
-                            }
-                            return await window.reader.beginSilentSnapshotPeek({
-                                page: page,
-                                simulatedNavHidden: simulatedNavHidden
-                            });
-                            """,
-                            arguments: [
-                                "page": targetPage,
-                                "simulatedNavHidden": direction > 0,
-                            ],
-                            in: webView
-                        ) as? [String: Any]
-                        if !Task.isCancelled,
-                           self.activeSession?.seq == seq,
-                           self.harvestGate.isCurrent(peekToken),
-                           (peekResult?["ok"] as? Bool) == true {
-#if os(iOS)
-                            webView.layoutIfNeeded()
-#elseif os(macOS)
-                            webView.layoutSubtreeIfNeeded()
-#endif
-                            if let snapped = await self.takeFullBoundsSnapshot(of: webView),
-                               !Task.isCancelled,
-                               self.activeSession?.seq == seq {
-                                resolvedNeighbor = snapped
-                                if let ctx = lookupContext {
-                                    let slot: EBookSlideSnapshotRingBuffer<WebViewSnapshotPlatformImage>.Slot = direction > 0 ? .next : .prev
-                                    let key = EBookSlideSnapshotCacheKey(
-                                        context: ctx,
-                                        pageIndex: targetPage,
-                                        capturedNavHidden: direction > 0,
-                                        trackingSignature: self.knownState?.trackingSignature ?? ""
+                   self.pendingPeekRestoreTask == nil {
+                    if self.harvestGate.isHarvesting && !self.harvestGate.isPeekActive {
+                        _ = self.harvestGate.cancelForInvalidation()
+                        self.activeHarvestTask?.cancel()
+                        self.activeHarvestTask = nil
+                    }
+                    if !self.harvestGate.isHarvesting,
+                       !self.harvestGate.isPeekActive,
+                       let peekToken = self.harvestGate.tryBeginHarvest() {
+                        if self.harvestGate.markPeekEntered(for: peekToken) {
+                            startedOnDemandPeek = true
+                            self.overlayView.showCurtain(curtain)
+                            CATransaction.flush()
+                            let peekResult = await self.callAsyncJS(
+                                """
+                                if (typeof window.reader?.beginSilentSnapshotPeek !== 'function') {
+                                    return { ok: false };
+                                }
+                                return await window.reader.beginSilentSnapshotPeek({
+                                    page: page,
+                                    simulatedNavHidden: simulatedNavHidden
+                                });
+                                """,
+                                arguments: [
+                                    "page": targetPage,
+                                    "simulatedNavHidden": direction > 0,
+                                ],
+                                in: webView
+                            ) as? [String: Any]
+                            if !Task.isCancelled,
+                               self.activeSession?.seq == seq,
+                               self.harvestGate.isCurrent(peekToken),
+                               (peekResult?["ok"] as? Bool) == true {
+                                if let peekPageIsRead = peekResult?["pageIsRead"] as? Bool {
+                                    self.recordPageReadState(
+                                        peekPageIsRead,
+                                        forPage: targetPage,
+                                        context: lookupContext,
+                                        trackingSignature: self.knownState?.trackingSignature
                                     )
-                                    _ = self.storeInRingBuffer(snapped, for: key, in: slot)
+                                }
+#if os(iOS)
+                                webView.layoutIfNeeded()
+#elseif os(macOS)
+                                webView.layoutSubtreeIfNeeded()
+#endif
+                                if let snapped = await self.takeFullBoundsSnapshot(of: webView),
+                                   !Task.isCancelled,
+                                   self.activeSession?.seq == seq {
+                                    resolvedNeighbor = snapped
+                                    if let ctx = lookupContext {
+                                        let slot: EBookSlideSnapshotRingBuffer<WebViewSnapshotPlatformImage>.Slot = direction > 0 ? .next : .prev
+                                        let key = EBookSlideSnapshotCacheKey(
+                                            context: ctx,
+                                            pageIndex: targetPage,
+                                            capturedNavHidden: direction > 0,
+                                            trackingSignature: self.knownState?.trackingSignature ?? ""
+                                        )
+                                        _ = self.storeInRingBuffer(snapped, for: key, in: slot)
+                                    }
                                 }
                             }
                         }
-                    }
-                    self.harvestGate.finishHarvest(for: peekToken)
-                    if startedOnDemandPeek {
-                        // Restore the live DOM asynchronously behind the opaque slide layers;
-                        // dispatchJSCompletion awaits pendingPeekRestoreTask before committing.
-                        self.triggerPeekRestoreIfNeeded()
+                        self.harvestGate.finishHarvest(for: peekToken)
+                        if startedOnDemandPeek {
+                            // Restore the live DOM asynchronously behind the opaque slide layers;
+                            // dispatchJSCompletion awaits pendingPeekRestoreTask before committing.
+                            self.triggerPeekRestoreIfNeeded()
+                        }
                     }
                 }
                 guard !Task.isCancelled,
@@ -4737,7 +5006,6 @@ final class EBookNativeSlideCoordinator {
            kind == .sameSection,
            (neighborImage == nil || neighborNeedsLiveRefresh),
            (currentImage != nil || currentFallbackView != nil),
-           !harvestGate.isHarvesting,
            webView.window != nil,
            webView.bounds.width >= 2,
            webView.bounds.height >= 2,
@@ -4750,7 +5018,7 @@ final class EBookNativeSlideCoordinator {
                     curtainFallback: currentImage,
                     webView: webView
                 )
-            } else if !harvestGate.isPeekActive || pendingPeekRestoreTask != nil {
+            } else {
                 startLiveTouchNeighborCapture(
                     seq: seq,
                     direction: direction,
@@ -5089,6 +5357,17 @@ final class EBookNativeSlideCoordinator {
                 return
             }
             jumpSucceeded = true
+            if let jumpPageIsRead = jumpResult?["pageIsRead"] as? Bool {
+                self.recordPageReadState(
+                    jumpPageIsRead,
+                    forPage: targetPage,
+                    context: lookupContext,
+                    trackingSignature: self.knownState?.trackingSignature
+                )
+                if let currentSession = self.activeSession, currentSession.seq == seq {
+                    self.updateNeighborMarkReadLabelIfNeeded(pageIsRead: jumpPageIsRead, forSession: currentSession)
+                }
+            }
             if var currentSession = self.activeSession, currentSession.seq == seq {
                 currentSession.isLiveUnderneathRevealed = true
                 self.activeSession = currentSession
@@ -5108,7 +5387,16 @@ final class EBookNativeSlideCoordinator {
     ) {
         let restoreToAwait = pendingPeekRestoreTask
         let immediatePeekToken: UInt64?
+        let preemptedActivePeekImmediately: Bool
         if restoreToAwait == nil {
+            preemptedActivePeekImmediately = harvestGate.isPeekActive
+            if harvestGate.isHarvesting || harvestGate.isPeekActive {
+                _ = harvestGate.cancelForInvalidation()
+                activeHarvestTask?.cancel()
+                activeHarvestTask = nil
+                harvestGate.markPeekRestored()
+                overlayView.hideCurtain()
+            }
             guard let token = harvestGate.tryBeginHarvest() else { return }
             guard harvestGate.markPeekEntered(for: token) else {
                 harvestGate.finishHarvest(for: token)
@@ -5118,6 +5406,7 @@ final class EBookNativeSlideCoordinator {
             activeTouchPeekCurtainImage = curtainFallback
         } else {
             immediatePeekToken = nil
+            preemptedActivePeekImmediately = false
         }
         pendingTouchNeighborSnapshotTask?.cancel()
         pendingTouchNeighborSnapshotTaskID &+= 1
@@ -5126,6 +5415,7 @@ final class EBookNativeSlideCoordinator {
             var acquiredToken = immediatePeekToken
             var liveCapSucceeded = false
             var jsDidNotEnterPeek = false
+            var jsHasOpenPeekFromPreemption = preemptedActivePeekImmediately
             defer {
                 if let self {
                     if !liveCapSucceeded {
@@ -5156,12 +5446,24 @@ final class EBookNativeSlideCoordinator {
             guard let self, let webView,
                   !Task.isCancelled,
                   self.activeSession?.seq == seq,
-                  self.activeSession?.jsCommitDispatched != true,
+                  (self.activeSession?.jsCommitDispatched != true || (direction < 0 && self.activeSession?.shouldCommit == true)),
                   !(self.activeSession?.isSettling == true && self.activeSession?.shouldCommit == false) else {
-                jsDidNotEnterPeek = true
+                if !jsHasOpenPeekFromPreemption {
+                    jsDidNotEnterPeek = true
+                }
                 return
             }
             if acquiredToken == nil {
+                if self.harvestGate.isPeekActive {
+                    jsHasOpenPeekFromPreemption = true
+                }
+                if self.harvestGate.isHarvesting || self.harvestGate.isPeekActive {
+                    _ = self.harvestGate.cancelForInvalidation()
+                    self.activeHarvestTask?.cancel()
+                    self.activeHarvestTask = nil
+                    self.harvestGate.markPeekRestored()
+                    self.overlayView.hideCurtain()
+                }
                 guard let token = self.harvestGate.tryBeginHarvest() else { return }
                 guard self.harvestGate.markPeekEntered(for: token) else {
                     self.harvestGate.finishHarvest(for: token)
@@ -5179,7 +5481,8 @@ final class EBookNativeSlideCoordinator {
                 }
                 return await window.reader.beginSilentSnapshotPeek({
                     page: page,
-                    simulatedNavHidden: simulatedNavHidden
+                    simulatedNavHidden: simulatedNavHidden,
+                    allowDuringCovering: true
                 });
                 """,
                 arguments: [
@@ -5189,15 +5492,28 @@ final class EBookNativeSlideCoordinator {
                 in: webView
             ) as? [String: Any]
             let ok = (peekResult?["ok"] as? Bool) == true
-            if !ok, Self.isNoActivePeekFailure(peekResult) {
+            if !ok, !jsHasOpenPeekFromPreemption, Self.isNoActivePeekFailure(peekResult) {
                 jsDidNotEnterPeek = true
             }
+            let allowPostPeekCommitHandoff = direction < 0
+                && self.activeSession?.shouldCommit == true
             guard !Task.isCancelled,
                   self.activeSession?.seq == seq,
-                  self.activeSession?.jsCommitDispatched != true,
+                  (self.activeSession?.jsCommitDispatched != true || allowPostPeekCommitHandoff),
                   self.harvestGate.isCurrent(peekToken),
                   ok else {
                 return
+            }
+            if let peekPageIsRead = peekResult?["pageIsRead"] as? Bool {
+                self.recordPageReadState(
+                    peekPageIsRead,
+                    forPage: targetPage,
+                    context: lookupContext,
+                    trackingSignature: self.knownState?.trackingSignature
+                )
+                if let currentSession = self.activeSession, currentSession.seq == seq {
+                    self.updateNeighborMarkReadLabelIfNeeded(pageIsRead: peekPageIsRead, forSession: currentSession)
+                }
             }
             webView.layoutIfNeeded()
             let liveCapSnapStartedAt = CACurrentMediaTime()
@@ -5289,6 +5605,7 @@ final class EBookNativeSlideCoordinator {
 
     private func handleTouchesBegan() {
         currentTouchOwnedByNativeChain = false
+        currentTouchBeganWhileSlideDisabled = (knownState?.enabled != true)
         if let pending = pendingClearJSDeferredSwipe, pending.suppressActivePointer {
             // Downgrade any unsent clear for a previous touch so it still clears JS's stale
             // deferred flick (bounded by maxTouchStartEpochMs) without suppressing this new touch.
@@ -5595,7 +5912,7 @@ final class EBookNativeSlideCoordinator {
                     curtainFallback: resolvedCurrentImage,
                     webView: webView
                 )
-            } else if !harvestGate.isPeekActive || pendingPeekRestoreTask != nil {
+            } else {
                 startLiveTouchNeighborCapture(
                     seq: seq,
                     direction: direction,
@@ -5643,6 +5960,7 @@ final class EBookNativeSlideCoordinator {
               !host.isWebTextSelectionActiveForSlide,
               !host.isNativeLookupPresentedForSlide,
               !pendingPurgeAfterActiveSession,
+              !currentTouchBeganWhileSlideDisabled,
               activeSession == nil,
               inFlightJSCommitTask == nil,
               pendingChainedCommit == nil,
@@ -5856,7 +6174,7 @@ final class EBookNativeSlideCoordinator {
                     curtainFallback: currentImage,
                     webView: webView
                 )
-            } else if !harvestGate.isPeekActive || pendingPeekRestoreTask != nil {
+            } else {
                 startLiveTouchNeighborCapture(
                     seq: seq,
                     direction: direction,
@@ -5951,6 +6269,7 @@ final class EBookNativeSlideCoordinator {
                 lastNativeChainedTouchEndUptime = CACurrentMediaTime()
             }
             currentTouchOwnedByNativeChain = false
+            currentTouchBeganWhileSlideDisabled = false
         }
         if !cancelled,
            let tracker = touchTracker,
@@ -6009,6 +6328,8 @@ final class EBookNativeSlideCoordinator {
     }
 
     private func handleMultiTouchCancel() {
+        currentTouchOwnedByNativeChain = false
+        currentTouchBeganWhileSlideDisabled = false
         cancelOrRestoreActiveSessionForInterruption()
     }
 #endif
@@ -6274,13 +6595,52 @@ final class EBookNativeSlideCoordinator {
     }
 
     private func startCommitPipelineTask(initialSession: ActiveSession?, committed: Bool) {
+        if committed,
+           let snapshot = initialSession,
+           snapshot.kind == .sameSection,
+           snapshot.direction > 0,
+           let sourceImage = snapshot.sourceImage,
+           let ctx = snapshot.commitContext {
+            let trackingSig = knownState?.trackingSignature ?? ""
+            if ringBuffer.matchingEntry(
+                forPage: snapshot.page,
+                context: ctx,
+                requiredNavHidden: snapshot.sourceNavHidden,
+                requiredTrackingSignature: trackingSig
+            ) == nil {
+                let sourceKey = EBookSlideSnapshotCacheKey(
+                    context: ctx,
+                    pageIndex: snapshot.page,
+                    capturedNavHidden: snapshot.sourceNavHidden,
+                    trackingSignature: trackingSig
+                )
+                _ = storeInRingBuffer(sourceImage, for: sourceKey, anchorPage: snapshot.targetPage)
+            }
+            if cachedPageReadState(forPage: snapshot.page, context: ctx, trackingSignature: trackingSig) == nil,
+               let anchor = chromeLabelsAnchor,
+               anchor.sectionIndex == snapshot.sectionIndex,
+               anchor.pageIndex == snapshot.page,
+               anchor.chrome.showsMarkReadButton {
+                recordPageReadState(
+                    anchor.chrome.currentPageIsRead,
+                    forPage: snapshot.page,
+                    context: ctx,
+                    trackingSignature: trackingSig
+                )
+            }
+        }
         let neighborCaptureTask = pendingTouchNeighborSnapshotTask
         let activeUsesLiveUnderneathJump = committed && activeSession?.ownsLiveUnderneathJump == true
-        if !activeUsesLiveUnderneathJump {
+        let preserveBackwardNeighborCapture = committed
+            && activeSession?.kind == .sameSection
+            && (activeSession?.direction ?? 0) < 0
+            && activeSession?.destinationImage == nil
+            && neighborCaptureTask != nil
+        if !activeUsesLiveUnderneathJump && !preserveBackwardNeighborCapture {
             neighborCaptureTask?.cancel()
             pendingTouchNeighborSnapshotTask = nil
         }
-        if committed {
+        if committed && !preserveBackwardNeighborCapture {
             cancelPendingPeekRestore(hideCurtain: true)
         }
 
@@ -6296,12 +6656,16 @@ final class EBookNativeSlideCoordinator {
             if !activeUsesLiveUnderneathJump, let neighborCaptureTask {
                 await neighborCaptureTask.value
             }
-            if !committed, let pendingRestore = self?.pendingPeekRestoreTask {
+            guard let self, !Task.isCancelled, self.inFlightJSCommitID == taskID else { return }
+            if committed && preserveBackwardNeighborCapture {
+                self.cancelPendingPeekRestore(hideCurtain: true)
+            }
+            if !committed, let pendingRestore = self.pendingPeekRestoreTask {
                 let waitStart = CACurrentMediaTime()
                 await pendingRestore.value
                 Self.trace("commit waited pendingPeekRestore ms=\(Int((CACurrentMediaTime() - waitStart) * 1000.0))")
             }
-            guard let self else { return }
+            guard !Task.isCancelled, self.inFlightJSCommitID == taskID else { return }
 
             if let snapshot = initialSession {
                 guard let webView = self.host?.webView,
@@ -7340,6 +7704,14 @@ final class EBookNativeSlideCoordinator {
                 Self.trace("harvestPage ABORT_PEEK p=\(target.pageIndex) peekMs=\(peekMs) ok=\(peekResult?["ok"] ?? false)")
                 completedFullBatch = false
                 break
+            }
+            if let peekPageIsRead = peekResult?["pageIsRead"] as? Bool {
+                recordPageReadState(
+                    peekPageIsRead,
+                    forPage: target.pageIndex,
+                    context: context,
+                    trackingSignature: trackingSignature
+                )
             }
 #if os(iOS)
             webView.layoutIfNeeded()

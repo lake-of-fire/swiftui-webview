@@ -4536,5 +4536,320 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         overlay.hideSlideLayers()
         XCTAssertTrue(overlay.edgeShadowView.isHidden)
     }
+
+    @MainActor
+    func testSlideChromeLabelsResolvePerSheetMarkReadButtonIndependently() {
+        let chrome = EBookSlideChromeLabels(
+            bookTitleLabel: "Test Book",
+            pagesLeftLabel: "5 pages left in chapter",
+            showsTopLabels: true,
+            showsPagesLeft: false,
+            allowsTopLabelsWhenNavVisible: true,
+            usesPhoneTopLayout: true,
+            bottomPercentText: "20%",
+            currentPageNumber: 21,
+            totalBookPages: 101,
+            topInset: 59,
+            bottomPadding: 73,
+            showsMarkReadButton: true,
+            hidesMarkReadWhenNavHidden: false,
+            currentPageIsRead: true,
+            markReadBottomPadding: 27,
+            isDarkMode: false
+        )
+
+        let outgoing = chrome.resolvedLabels(
+            forPage: 3,
+            sourcePage: 3,
+            sectionIndex: 0,
+            totalSectionPages: 10,
+            hasNextSection: true,
+            navHidden: false,
+            kind: .sameSection,
+            isCurrentSheet: true,
+            direction: 1
+        )
+        let incomingUnread = chrome.resolvedLabels(
+            forPage: 4,
+            sourcePage: 3,
+            sectionIndex: 0,
+            totalSectionPages: 10,
+            hasNextSection: true,
+            navHidden: true,
+            kind: .sameSection,
+            isCurrentSheet: false,
+            direction: 1,
+            pageIsReadOverride: false
+        )
+        let incomingUnknown = chrome.resolvedLabels(
+            forPage: 4,
+            sourcePage: 3,
+            sectionIndex: 0,
+            totalSectionPages: 10,
+            hasNextSection: true,
+            navHidden: true,
+            kind: .sameSection,
+            isCurrentSheet: false,
+            direction: 1,
+            pageIsReadOverride: nil
+        )
+        let incomingCrossChapter = chrome.resolvedLabels(
+            forPage: 1,
+            sourcePage: 3,
+            sectionIndex: 0,
+            totalSectionPages: 10,
+            hasNextSection: true,
+            navHidden: true,
+            kind: .crossChapter,
+            isCurrentSheet: false,
+            direction: 1,
+            pageIsReadOverride: true
+        )
+
+        XCTAssertTrue(outgoing.showsMarkReadButton)
+        XCTAssertTrue(outgoing.markReadIsRead)
+        XCTAssertFalse(outgoing.markReadNavHidden)
+
+        XCTAssertTrue(incomingUnread.showsMarkReadButton)
+        XCTAssertFalse(incomingUnread.markReadIsRead)
+        XCTAssertTrue(incomingUnread.markReadNavHidden)
+
+        XCTAssertFalse(incomingUnknown.showsMarkReadButton)
+        XCTAssertFalse(incomingCrossChapter.showsMarkReadButton)
+
+        // Two buttons can render simultaneously on overSheetView and underSheetView during slide.
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        overlay.layoutIfNeeded()
+        overlay.beginSlide(
+            direction: 1,
+            reading: .ltr,
+            kind: .sameSection,
+            currentImage: makeTestImage(),
+            neighborImage: makeTestImage(),
+            paperColor: EBookSlideRGBA(r: 1, g: 1, b: 1),
+            paperLiftMax: 0,
+            isNearBlackPaper: false
+        )
+        overlay.setChromeLabels(current: outgoing, neighbor: incomingUnread, direction: 1, kind: .sameSection)
+        overlay.layoutIfNeeded()
+        XCTAssertFalse(overlay.overSheetView.markReadContainerView.isHidden)
+        XCTAssertFalse(overlay.underSheetView.markReadContainerView.isHidden)
+        XCTAssertEqual(overlay.overSheetView.markReadCircleView.frame.width, 23, accuracy: 0.5)
+        XCTAssertEqual(overlay.underSheetView.markReadCircleView.frame.width, 31, accuracy: 0.5)
+
+        // Updating neighbor labels dynamically reflects newly-discovered read state.
+        let incomingRead = chrome.resolvedLabels(
+            forPage: 4,
+            sourcePage: 3,
+            sectionIndex: 0,
+            totalSectionPages: 10,
+            hasNextSection: true,
+            navHidden: true,
+            kind: .sameSection,
+            isCurrentSheet: false,
+            direction: 1,
+            pageIsReadOverride: true
+        )
+        overlay.updateNeighborChromeLabels(incomingRead, direction: 1)
+        overlay.layoutIfNeeded()
+        XCTAssertEqual(overlay.underSheetView.markReadCircleView.frame.width, 23, accuracy: 0.5)
+        overlay.hideSlideLayers()
+    }
+
+    func testSlideChromeLabelsHandleChainedUnknownReadStateAndPerSheetPagesLeft() {
+        // Starting on a read page (showsPagesLeft == false):
+        let readChrome = EBookSlideChromeLabels(
+            bookTitleLabel: "Test Book",
+            pagesLeftLabel: "5 pages left in chapter",
+            showsTopLabels: true,
+            showsPagesLeft: false,
+            allowsTopLabelsWhenNavVisible: true,
+            usesPhoneTopLayout: true,
+            bottomPercentText: "20%",
+            currentPageNumber: 21,
+            totalBookPages: 101,
+            topInset: 59,
+            bottomPadding: 73,
+            showsMarkReadButton: true,
+            hidesMarkReadWhenNavHidden: false,
+            currentPageIsRead: true,
+            markReadBottomPadding: 27,
+            isDarkMode: false
+        )
+        // Chained outgoing sheet for page 4 (anchor was page 3) with unknown read state must NOT inherit page 3's isRead.
+        let chainedOutgoingUnknown = readChrome.resolvedLabels(
+            forPage: 4,
+            sourcePage: 3,
+            sectionIndex: 0,
+            totalSectionPages: 10,
+            hasNextSection: true,
+            navHidden: true,
+            kind: .sameSection,
+            isCurrentSheet: true,
+            direction: 1,
+            pageIsReadOverride: nil
+        )
+        XCTAssertFalse(chainedOutgoingUnknown.showsMarkReadButton)
+
+        // Incoming unread sheet from a read page restores "pages left" on iPhone.
+        let incomingUnreadFromRead = readChrome.resolvedLabels(
+            forPage: 4,
+            sourcePage: 3,
+            sectionIndex: 0,
+            totalSectionPages: 10,
+            hasNextSection: true,
+            navHidden: false,
+            kind: .sameSection,
+            isCurrentSheet: false,
+            direction: 1,
+            pageIsReadOverride: false
+        )
+        XCTAssertEqual(incomingUnreadFromRead.topSecondaryText, "4 pages left in chapter")
+
+        // Starting on an unread page (showsPagesLeft == true), sliding backward to a read page hides "pages left".
+        let unreadChrome = EBookSlideChromeLabels(
+            bookTitleLabel: "Test Book",
+            pagesLeftLabel: "4 pages left in chapter",
+            showsTopLabels: true,
+            showsPagesLeft: true,
+            allowsTopLabelsWhenNavVisible: true,
+            usesPhoneTopLayout: true,
+            bottomPercentText: "21%",
+            currentPageNumber: 22,
+            totalBookPages: 101,
+            topInset: 59,
+            bottomPadding: 73,
+            showsMarkReadButton: true,
+            hidesMarkReadWhenNavHidden: false,
+            currentPageIsRead: false,
+            markReadBottomPadding: 27,
+            isDarkMode: false
+        )
+        let incomingReadFromUnread = unreadChrome.resolvedLabels(
+            forPage: 3,
+            sourcePage: 4,
+            sectionIndex: 0,
+            totalSectionPages: 10,
+            hasNextSection: true,
+            navHidden: false,
+            kind: .sameSection,
+            isCurrentSheet: false,
+            direction: -1,
+            pageIsReadOverride: true
+        )
+        XCTAssertTrue(incomingReadFromUnread.showsMarkReadButton)
+        XCTAssertTrue(incomingReadFromUnread.markReadIsRead)
+        XCTAssertEqual(incomingReadFromUnread.topSecondaryText, "")
+    }
+
+    @MainActor
+    func testTouchStartedWhileSlideDisabledDoesNotTriggerExtraPageTurnWhenReenabledMidSwipe() {
+        let host = MockSlideHost()
+        host.enablesImmediateNativeIdleTouchSlide = true
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        overlay.layoutIfNeeded()
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(
+            host: host,
+            overlayView: overlay,
+            touchTracker: tracker
+        )
+        defer { coordinator.teardown() }
+
+        // End of Book active -> native slide disabled.
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": false,
+            "reason": "book-endcap",
+        ], webView: host.webView)
+
+        // User begins swiping backward on End of Book.
+        tracker.beginSyntheticTouchForTesting(x: 200, y: 300, timeMs: 0, startUptime: 20.0)
+
+        // Mid-swipe, End of Book leaves and re-enables native slide on the last page (page 8 of 10).
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": true,
+            "reason": "book-endcap",
+            "packageURL": "ebook://endcap-swipe",
+            "sectionIndex": 0,
+            "pageIndex": 8,
+            "totalPages": 10,
+            "liveNavHidden": false,
+            "presentationSignature": "dark",
+            "trackingSignature": "sig-1",
+            "themeBackground": "#000000",
+            "reading": "rtl",
+            "hasPrevSection": false,
+            "hasNextSection": false,
+        ], webView: host.webView)
+        let ctx = EBookSlideSnapshotContext(
+            packageURL: "ebook://endcap-swipe",
+            sectionIndex: 0,
+            totalPages: 10,
+            presentationSignature: "dark",
+            viewportSize: host.webView.bounds.size
+        )
+        let img = makeTestImage()
+        coordinator.storeSnapshotForTesting(img, for: .init(context: ctx, pageIndex: 8, capturedNavHidden: false, trackingSignature: "sig-1"), anchorPage: 8)
+        coordinator.storeSnapshotForTesting(img, for: .init(context: ctx, pageIndex: 7, capturedNavHidden: false, trackingSignature: "sig-1"), anchorPage: 8)
+
+        // Continuing and releasing that SAME swipe must NOT start a second backward slide to page 7.
+        tracker.moveSyntheticTouchForTesting(x: 120, y: 300, timeMs: 24, nowUptime: 20.024)
+        XCTAssertNil(coordinator.activeSessionSeqForTesting)
+        tracker.endSyntheticTouchForTesting(x: 80, y: 300, timeMs: 40, cancelled: false)
+        XCTAssertNil(coordinator.activeSessionSeqForTesting)
+
+        // A subsequent fresh touch on the last page MUST slide backward normally.
+        XCTAssertTrue(coordinator.canStartNativeIdleSlideNow())
+        tracker.beginSyntheticTouchForTesting(x: 200, y: 300, timeMs: 200, startUptime: 20.2)
+        tracker.moveSyntheticTouchForTesting(x: 185, y: 300, timeMs: 216, nowUptime: 20.216)
+        XCTAssertNotNil(coordinator.activeSessionSeqForTesting)
+        XCTAssertEqual(coordinator.activeSessionDirectionForTesting, -1)
+    }
+
+    @MainActor
+    func testMultiTouchCancelClearsDisabledTouchGuardAfterEndcapReenable() {
+        let host = MockSlideHost()
+        host.enablesImmediateNativeIdleTouchSlide = true
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        overlay.layoutIfNeeded()
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(
+            host: host,
+            overlayView: overlay,
+            touchTracker: tracker
+        )
+        defer { coordinator.teardown() }
+
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": false,
+            "reason": "book-endcap",
+        ], webView: host.webView)
+
+        tracker.beginSyntheticTouchForTesting(x: 200, y: 300, timeMs: 0, startUptime: 30.0)
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": true,
+            "reason": "book-endcap",
+            "packageURL": "ebook://endcap-multitouch",
+            "sectionIndex": 0,
+            "pageIndex": 8,
+            "totalPages": 10,
+            "liveNavHidden": false,
+            "presentationSignature": "dark",
+            "trackingSignature": "sig-1",
+            "themeBackground": "#000000",
+            "reading": "rtl",
+            "hasPrevSection": false,
+            "hasNextSection": false,
+        ], webView: host.webView)
+
+        XCTAssertFalse(coordinator.canStartNativeIdleSlideNow())
+        // Multi-touch cancels the tracked touch without firing onTouchEnded.
+        tracker.onMultiTouch?()
+        XCTAssertTrue(coordinator.canStartNativeIdleSlideNow())
+    }
 #endif
 }

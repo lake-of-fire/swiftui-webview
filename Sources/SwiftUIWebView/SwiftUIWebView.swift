@@ -13022,6 +13022,9 @@ extension WebView {
         }
         if webView.navigationDelegate !== context.coordinator {
             webView.navigationDelegate = context.coordinator
+            if webView.window != nil && webView.superview != nil {
+                context.coordinator.navigator.handleWindowAttachmentChanged(webView: webView)
+            }
         }
         if webView.uiDelegate !== context.coordinator {
             webView.uiDelegate = context.coordinator
