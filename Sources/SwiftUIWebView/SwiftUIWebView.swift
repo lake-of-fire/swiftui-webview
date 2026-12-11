@@ -1942,10 +1942,18 @@ public final class WebViewNativeLookupHitTestStore {
         return true
     }
 
-    func suppressPairedWebTap() -> Bool {
-        // Native segment streams can produce multiple callbacks during the
-        // suppression window. Only the blank dismissal is a one-shot event.
-        defer { pendingBlankTapDeadline = 0 }
+    @MainActor
+    func handleUnhandledWebTap() -> Bool {
+        // A replacement lookup may already be active by the time WebKit
+        // reports the tap that dismissed its predecessor.
+        let pairedDismissal = Date().timeIntervalSinceReferenceDate < pendingBlankTapDeadline
+        pendingBlankTapDeadline = 0
+        if pairedDismissal || nativeTouchElementID != nil { return true }
+        if activeLookupElementID?() != nil {
+            closeActiveLookupFromBlankTap()
+            return true
+        }
+        // A native segment stream can produce several callbacks.
         return shouldSuppressUnhandledTapForNativeLookup
     }
 
@@ -4644,7 +4652,6 @@ extension WebViewCoordinator: WKScriptMessageHandler {
             newState.pageIconURL = imageURL
             webView.state = newState
         } else if message.name == "swiftUIWebViewUnhandledTap" {
-            let hasActiveLookup = navigator.nativeLookupHitTesting.activeLookupElementID?() != nil
             let requestedHideNavigation = (message.body as? [String: Any])?["hideNavigationDueToScroll"] as? Bool
             let isNavigationStateMessage = requestedHideNavigation != nil
             if isNavigationStateMessage {
@@ -4654,24 +4661,13 @@ extension WebViewCoordinator: WKScriptMessageHandler {
                requestedHideNavigation == currentHideNavigationDueToScroll {
                 return
             }
-            if hasActiveLookup,
-               !isNavigationStateMessage,
-               navigator.nativeLookupHitTesting.activeNativeTouchElementID == nil {
-                navigator.nativeLookupHitTesting.closeActiveLookupFromBlankTap()
-                return
-            }
-            if !isNavigationStateMessage,
-               navigator.nativeLookupHitTesting.suppressPairedWebTap() {
+            if !isNavigationStateMessage, navigator.nativeLookupHitTesting.handleUnhandledWebTap() {
                 return
             }
             if !isNavigationStateMessage,
                let body = message.body as? [String: Any],
                let targetClosestSegment = body["targetClosestSegment"] as? String,
                !targetClosestSegment.isEmpty {
-                return
-            }
-            if hasActiveLookup, !isNavigationStateMessage {
-                navigator.nativeLookupHitTesting.closeActiveLookupFromBlankTap()
                 return
             }
 #if DEBUG

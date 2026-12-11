@@ -167,15 +167,22 @@ final class WebViewNativeLookupHitTestStoreTests: XCTestCase {
         }
         store.updateWebTextSelection(active: true)
         XCTAssertFalse(store.closeActiveLookupFromBlankTapIfNeeded())
-        XCTAssertFalse(store.suppressPairedWebTap())
+        XCTAssertFalse(store.shouldSuppressUnhandledTapForNativeLookup)
         store.updateWebTextSelection(active: false)
         XCTAssertTrue(store.closeActiveLookupFromBlankTapIfNeeded())
         XCTAssertTrue(suppressedDuringDismissal)
-        XCTAssertTrue(store.suppressPairedWebTap())
-        XCTAssertFalse(store.suppressPairedWebTap())
+        var replacementDismissals = 0
+        store.activeLookupElementID = { "replacement" }
+        store.onActiveLookupBlankTap = { replacementDismissals += 1 }
+        XCTAssertTrue(store.handleUnhandledWebTap())
+        XCTAssertEqual(replacementDismissals, 0)
+        XCTAssertTrue(store.handleUnhandledWebTap())
+        XCTAssertEqual(replacementDismissals, 1)
 
         // A dismissal initiated by the web tap itself has no second event to consume.
-        store.closeActiveLookupFromBlankTap()
+        store.activeLookupElementID = { nil }
+        XCTAssertFalse(store.handleUnhandledWebTap())
+        store.activeLookupElementID = { "another" }
         XCTAssertFalse(store.shouldSuppressUnhandledTapForNativeLookup)
         XCTAssertTrue(store.closeActiveLookupFromBlankTapIfNeeded())
         store.removeAllTargets()
