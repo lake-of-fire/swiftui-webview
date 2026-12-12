@@ -48,8 +48,13 @@ private final class CurlPresentationProbe: NSObject {
             return
         }
         let progress = 0.06 + 0.87 * (0.5 - 0.5 * cos(seconds * 2 * .pi / 1.25))
-        if !surface.draw(amount: progress, rtl: true) { missed += 1 }
-        if firstReturnMS == nil { firstReturnMS = (CACurrentMediaTime() - start) * 1000 }
+        guard surface.draw(amount: progress, rtl: true) else {
+            missed += 1
+            return
+        }
+        if firstReturnMS == nil, let firstRequest {
+            firstReturnMS = (CACurrentMediaTime() - firstRequest) * 1000
+        }
     }
 }
 
