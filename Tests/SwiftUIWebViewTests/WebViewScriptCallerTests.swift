@@ -2391,6 +2391,16 @@ final class WebViewScriptCallerTests: XCTestCase {
         XCTAssertNil(caller.frame(for: URL(string: "ebook://book/unregistered.xhtml")))
     }
 
+    func testSelectionMessageDecodesClearSeparatelyFromMalformedPayload() throws {
+        XCTAssertTrue(WebViewCoordinator.textSelectionValue(from: NSNull()) == nil)
+        XCTAssertTrue(WebViewCoordinator.textSelectionValue(from: [:]) == nil)
+        XCTAssertTrue(WebViewCoordinator.textSelectionValue(from: ["text": 42]) == nil)
+        let text = try XCTUnwrap(WebViewCoordinator.textSelectionValue(from: ["text": "選択"]))
+        XCTAssertEqual(text, "選択")
+        let clear = try XCTUnwrap(WebViewCoordinator.textSelectionValue(from: ["text": NSNull()]))
+        XCTAssertNil(clear)
+    }
+
     func testMultiTargetEvaluationIncludesMainDocumentResult() async throws {
         let caller = WebViewScriptCaller()
         caller.asyncCaller = { script, arguments, frame, _ in
