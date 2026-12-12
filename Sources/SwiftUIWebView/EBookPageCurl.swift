@@ -208,6 +208,17 @@ final class CurlRenderer {
         var viewport: SIMD4<Float>
         var paper: SIMD4<Float>
         var chrome: SIMD4<Float>
+        var channels = SIMD2<UInt32>.zero
+    }
+
+    // UIKit may encode achromatic artwork as luminance or luminance/alpha.
+    // Metal samples those textures as R or RG, with missing RGB channels zero.
+    private static func channelCount(_ texture: MTLTexture) -> UInt32 {
+        switch texture.pixelFormat {
+        case .r8Unorm, .r16Unorm, .r16Float, .r32Float: return 1
+        case .rg8Unorm, .rg16Unorm, .rg16Float, .rg32Float: return 2
+        default: return 4
+        }
     }
 
     func encode(page: MTLTexture, labels: MTLTexture?, frame: Frame, target: MTLTexture) -> MTLCommandBuffer? {
@@ -218,6 +229,7 @@ final class CurlRenderer {
         guard let buffer = queue.makeCommandBuffer(),
               let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { return nil }
         var uniforms = frame
+        uniforms.channels = SIMD2(Self.channelCount(page), labels.map(Self.channelCount) ?? 4)
         encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentTexture(page, index: 0)
         encoder.setFragmentTexture(labels ?? page, index: 1)
@@ -233,7 +245,7 @@ final class CurlRenderer {
     private static let shader = """
     #include <metal_stdlib>
     using namespace metal;
-    struct Frame { float4 geometry, viewport, paper, chrome; };
+    struct Frame { float4 geometry, viewport, paper, chrome; uint2 channels; };
 
     vertex float4 curlVertex(uint i [[vertex_id]]) {
         return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0.0, 1.0);
@@ -244,17 +256,23 @@ final class CurlRenderer {
         return min(d.x, d.y);
     }
 
+    float4 rgba(float4 sampleColor, uint channels) {
+        if (channels == 1) return float4(sampleColor.rrr, 1.0);
+        if (channels == 2) return float4(sampleColor.rrr, sampleColor.g);
+        return sampleColor;
+    }
+
     float3 ink(float2 p, constant Frame &u, texture2d<float> page, texture2d<float> labels) {
         constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
         if (u.viewport.z < 0) p.x = u.viewport.x - p.x;
-        float4 c = page.sample(s, p / u.viewport.xy);
+        float4 c = rgba(page.sample(s, p / u.viewport.xy), u.channels.x);
         float3 color = c.rgb + (1.0 - c.a) * u.paper.rgb;
         if (u.chrome.w > 0) {
             float2 labelUV = float2((p.x - u.chrome.x) / u.chrome.y, p.y / u.chrome.w);
             if (p.y >= u.chrome.z) labelUV.y = (p.y - u.chrome.z) / u.chrome.w + 0.5;
             if (labelUV.x >= 0 && labelUV.x <= 1 && labelUV.y >= 0 && labelUV.y < 1 &&
                 (p.y < u.chrome.w * 0.5 || p.y >= u.chrome.z)) {
-                float4 l = labels.sample(s, labelUV);
+                float4 l = rgba(labels.sample(s, labelUV), u.channels.y);
                 color = l.rgb + color * (1.0 - l.a);
             }
         }
@@ -265,7 +283,9 @@ final class CurlRenderer {
                                  texture2d<float> page [[texture(0)]], texture2d<float> labels [[texture(1)]]) {
         float2 size = u.viewport.xy;
         float px = u.viewport.w;
-        float2 p = position.xy * px;
+        // WebKit rounds each snapshot dimension independently. Map both
+        // axes back to points so the bottom margin stays aligned.
+        float2 p = position.xy * (size / float2(page.get_width(), page.get_height()));
         if (u.viewport.z < 0) p.x = size.x - p.x;
         float2 n = u.geometry.xy;
         float r = u.geometry.w;
@@ -287,6 +307,11 @@ final class CurlRenderer {
         face *= 1.0 - 0.23 * bend - (0.12 + light * 0.17) * cast;
         float3 bleed = mix(u.paper.rgb, ink(back, u, page, labels), 0.085 + 0.075 * light);
         float3 reverse = bleed * (0.975 - 0.29 * bend) + (0.019 + light * 0.08) * sin(2.0 * arc);
+        // A shadow alone cannot separate two black sheets. Give the reverse
+        // face a low reflected light and pick out the free edge in pixels.
+        float dark = 1.0 - smoothstep(0.015, 0.23, light);
+        float rim = 1.0 - smoothstep(0.0, 1.5 * px, backEdge);
+        reverse += dark * (0.038 + 0.035 * sin(2.0 * arc) + 0.028 * bend + 0.075 * rim);
         float4 sheet = mix(mix(below, float4(face, 1), frontCoverage), float4(reverse, 1), backCoverage);
         return mix(below, sheet, edge);
     }

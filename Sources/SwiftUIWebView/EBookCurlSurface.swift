@@ -13,12 +13,13 @@ final class EBookCurlSurface: UIView {
     private let renderer: CurlRenderer
     private let paper: SIMD4<Float>
     private let startY: CGFloat
-    private let started = CACurrentMediaTime()
     private var page: MTLTexture
     private var labels: MTLTexture?
     private var labelBounds = SIMD4<Float>.zero
-    private var firstFrame = true
     private var previousTime: CFTimeInterval = 0
+#if !targetEnvironment(simulator)
+    private var pendingReveal: CFTimeInterval?
+#endif
     var currentY: CGFloat
     // Tests can observe actual submissions without running another render loop.
     var observeSubmission: ((CAMetalDrawable, MTLCommandBuffer) -> Void)?
@@ -78,15 +79,21 @@ final class EBookCurlSurface: UIView {
     }
 
     func draw(amount: Double, rtl: Bool, incoming: Bool = false) -> Bool {
+        let firstRequest = isHidden ? CACurrentMediaTime() : nil
         let fold = CurlFold(size: bounds.size, amount: amount, startY: startY, currentY: currentY, incoming: incoming)
         let frame = CurlRenderer.Frame(
             geometry: SIMD4(fold.normal.x, fold.normal.y, fold.tangent, fold.radius),
             viewport: SIMD4(Float(bounds.width), Float(bounds.height), rtl ? -1 : 1, Float(bounds.width) / Float(page.width)),
             paper: paper, chrome: labelBounds
         )
-        // The first visible drawable must join the transaction that hides the
-        // static UIKit sheet. Later frames can present independently.
+        // Keep the UIKit handoff ordered. Switching to asynchronous presentation
+        // before the first drawable is visible lets a later submission overtake it.
+#if targetEnvironment(simulator)
         let revealing = isHidden
+#else
+        if let firstRequest { pendingReveal = firstRequest }
+        let revealing = isHidden || (window != nil && pendingReveal != nil)
+#endif
         if metal.presentsWithTransaction != revealing {
             metal.presentsWithTransaction = revealing
         }
@@ -97,18 +104,25 @@ final class EBookCurlSurface: UIView {
             os_signpost(.event, log: CurlMetrics.log, name: "Frame interval", "%.2f ms", (now - previousTime) * 1000)
         }
         previousTime = now
-        if firstFrame {
-            firstFrame = false
 #if targetEnvironment(simulator)
-            buffer.addCompletedHandler { [started] _ in
-                os_signpost(.event, log: CurlMetrics.log, name: "First GPU completion (simulator)", "%.2f ms", (CACurrentMediaTime() - started) * 1000)
+        if let requested = firstRequest {
+            buffer.addCompletedHandler { _ in
+                os_signpost(.event, log: CurlMetrics.log, name: "First GPU completion (simulator)", "%.2f ms", (CACurrentMediaTime() - requested) * 1000)
             }
-#else
-            drawable.addPresentedHandler { [started] drawable in
-                os_signpost(.event, log: CurlMetrics.log, name: "First frame", "%.2f ms", (drawable.presentedTime - started) * 1000)
-            }
-#endif
         }
+#else
+        if let requested = pendingReveal {
+            drawable.addPresentedHandler { [weak self] drawable in
+                let presented = drawable.presentedTime
+                guard presented >= requested else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.pendingReveal == requested else { return }
+                    self.pendingReveal = nil
+                    os_signpost(.event, log: CurlMetrics.log, name: "First frame", "%.2f ms", (presented - requested) * 1000)
+                }
+            }
+        }
+#endif
         observeSubmission?(drawable, buffer)
         if revealing {
             buffer.commit()
