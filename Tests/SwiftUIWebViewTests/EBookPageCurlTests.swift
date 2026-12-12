@@ -20,17 +20,44 @@ final class EBookPageCurlTests: XCTestCase {
         XCTAssertEqual(fold(12, 12).tangent, top.tangent)
     }
 
+    func testIncomingCornerAndVerticalSteering() {
+        let size = CGSize(width: 390, height: 844)
+        for incoming in [false, true] {
+            func fold(_ y: CGFloat, _ current: CGFloat) -> CurlFold {
+                CurlFold(size: size, amount: 0.5, startY: y, currentY: current, incoming: incoming)
+            }
+            // Intersect the cylindrical silhouette with each horizontal edge.
+            // The incoming material occupies the other side of the silhouette.
+            func topLead(_ f: CurlFold) -> Float {
+                let top = (f.tangent + f.radius) / f.normal.x
+                let bottom = (f.tangent + f.radius - 844 * f.normal.y) / f.normal.x
+                return incoming ? top - bottom : bottom - top
+            }
+            XCTAssertGreaterThan(topLead(fold(12, 12)), 0)
+            XCTAssertLessThan(topLead(fold(832, 832)), 0)
+            // Project a material point beyond the cylinder onto the back plane.
+            // Horizontal mirroring for RTL leaves its vertical coordinate intact.
+            func projectedY(_ f: CurlFold) -> Float {
+                let distance = 390 * f.normal.x + 422 * f.normal.y - f.tangent
+                XCTAssertGreaterThan(distance, Float.pi * f.radius)
+                return 422 - (2 * distance - Float.pi * f.radius) * f.normal.y
+            }
+            XCTAssertGreaterThan(projectedY(fold(422, 512)), 422)
+            XCTAssertLessThan(projectedY(fold(422, 332)), 422)
+        }
+    }
+
     @MainActor
     func testTextureEvictionAndLateUploadAfterPurge() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
         let cache = CurlTextures(device: device)
         let images = (0..<5).map { PageCurlFixtures.page(dark: false, index: $0 % 2) }
-        for (index, image) in images.enumerated() { cache.prepare(image, entryID: UInt64(index)) }
+        cache.prepareWindow([4, 3, 2, 1, 0].map { (images[$0], UInt64($0)) })
         XCTAssertEqual(cache.count, 3)
         cache.discard([3])
         XCTAssertEqual(cache.count, 2)
         cache.discard()
-        cache.prepare(images[4], entryID: 5)
+        cache.prepareWindow([(images[4], 5)])
         for _ in 0..<100 where cache.texture(for: images[4]) == nil {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
@@ -42,6 +69,31 @@ final class EBookPageCurlTests: XCTestCase {
     }
 
     @MainActor
+    func testReversalRetainsOverlappingTexturesAndPrioritizesCurrentPage() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let images = (0...3).map { PageCurlFixtures.page(dark: true, index: $0) }
+        let cache = CurlTextures(device: device)
+        cache.prepareWindow([2, 1, 3].map { (images[$0], UInt64($0)) })
+        for _ in 0..<100 where cache.texture(for: images[3]) == nil {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        let one = try XCTUnwrap(cache.texture(for: images[1]))
+        let two = try XCTUnwrap(cache.texture(for: images[2]))
+        cache.prepareWindow([1, 0, 2].map { (images[$0], UInt64($0)) })
+        XCTAssertTrue(cache.texture(for: images[1]) === one)
+        XCTAssertTrue(cache.texture(for: images[2]) === two)
+        XCTAssertNil(cache.texture(for: images[3]))
+        let constrained = CurlTextures(device: device, budget: one.allocatedSize)
+        constrained.prepareWindow([(images[1], 1), (images[0], 0)])
+        for _ in 0..<100 where constrained.texture(for: images[1]) == nil {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertNotNil(constrained.texture(for: images[1]))
+        XCTAssertEqual(constrained.count, 1)
+        XCTAssertLessThanOrEqual(constrained.bytes, one.allocatedSize)
+    }
+
+    @MainActor
     func testStationaryBackwardCurlRedrawsOnlyWhileVisible() throws {
         guard MTLCreateSystemDefaultDevice() != nil, !UIAccessibility.isReduceMotionEnabled else {
             throw XCTSkip("Interactive Metal curl unavailable")
@@ -49,11 +101,16 @@ final class EBookPageCurlTests: XCTestCase {
         let current = PageCurlFixtures.page(dark: true, index: 1)
         let neighbor = PageCurlFixtures.page(dark: true, index: 0)
         let overlay = SlideTransitionOverlayView(frame: CGRect(origin: .zero, size: current.size))
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        overlay.curlTouch = tracker
+        tracker.beginSyntheticTouchForTesting(x: 200, y: 30, timeMs: 0)
+        tracker.moveSyntheticTouchForTesting(x: 150, y: 48, timeMs: 20)
         overlay.curlEnabled = true
         overlay.beginSlide(direction: -1, reading: .rtl, kind: .sameSection, currentImage: current,
                            neighborImage: neighbor, paperColor: EBookSlideRGBA(r: 0.08, g: 0.1, b: 0.14),
                            paperLiftMax: 0, isNearBlackPaper: true)
         let surface = try XCTUnwrap(overlay.curlSurface)
+        XCTAssertEqual(surface.currentY, 48)
         var submissions = 0
         surface.observeSubmission = { _, _ in submissions += 1 }
         overlay.updatePose(progress: 0.42, direction: -1, reading: .rtl, kind: .sameSection)
@@ -63,7 +120,12 @@ final class EBookPageCurlTests: XCTestCase {
         XCTAssertEqual(submissions, 2)
         overlay.updateNeighborChromeLabels(nil, direction: -1)
         XCTAssertEqual(submissions, 3)
+        tracker.endSyntheticTouchForTesting(x: 100, y: 70, timeMs: 50)
+        XCTAssertEqual(surface.currentY, 70)
+        tracker.beginSyntheticTouchForTesting(x: 210, y: 280, timeMs: 60)
+        tracker.moveSyntheticTouchForTesting(x: 190, y: 292, timeMs: 70)
         overlay.updatePose(progress: 0, direction: -1, reading: .rtl, kind: .sameSection)
+        XCTAssertEqual(surface.currentY, 70)
         overlay.updateNeighborImage(neighbor, direction: -1)
         XCTAssertEqual(submissions, 3)
         XCTAssertTrue(surface.isHidden)

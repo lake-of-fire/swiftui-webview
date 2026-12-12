@@ -19,7 +19,7 @@ struct CurlFold {
     let tangent: Float
     let radius: Float
 
-    init(size: CGSize, amount: Double, startY: CGFloat, currentY: CGFloat) {
+    init(size: CGSize, amount: Double, startY: CGFloat, currentY: CGFloat, incoming: Bool = false) {
         let width = Float(size.width), height = max(1, Float(size.height))
         let t = Float(min(1, max(0, amount)))
         let grab = min(1, max(-1, 2 * Float(startY) / height - 1))
@@ -27,7 +27,10 @@ struct CurlFold {
         let lift = sin(Float.pi * t)
         // Limit the corner lead on tall/narrow windows and flatten at the
         // spine. The extreme point is the grabbed corner, not the page centre.
-        let slope = min(0.52, max(-0.52, 0.38 * grab - 0.85 * steering))
+        // An incoming sheet unfolds from the opposite edge. Reverse the
+        // corner bias only. The reflected free edge moves against the normal.
+        let corner = incoming ? -grab : grab
+        let slope = min(0.52, max(-0.52, 0.38 * corner + 0.85 * steering))
             * min(1, 1.6 * width / height) * min(1, lift * 4) * (1 - t)
         let n = SIMD2<Float>(1, slope) / sqrt(1 + slope * slope)
         normal = n
@@ -54,16 +57,21 @@ final class CurlTextures {
     private struct Slot {
         let image: UIImage
         let entryID: UInt64
+        let request = UUID()
         var texture: MTLTexture?
     }
     private var slots: [Slot] = []
+    private var uploading = false
     private let loader: MTKTextureLoader
+    fileprivate var onFirstReady: ((MTLTexture) -> Void)?
     static let byteBudget = 64 * 1024 * 1024
+    private let budget: Int
     var count: Int { slots.count }
     var bytes: Int { slots.reduce(0) { $0 + ($1.texture?.allocatedSize ?? 0) } }
 
-    init(device: MTLDevice) {
+    init(device: MTLDevice, budget: Int? = nil) {
         loader = MTKTextureLoader(device: device)
+        self.budget = budget ?? Self.byteBudget
     }
 
     func discard(_ ids: [UInt64]? = nil) {
@@ -75,23 +83,61 @@ final class CurlTextures {
         slots.first { $0.image === image }?.texture
     }
 
-    func prepare(_ image: UIImage, entryID: UInt64) {
-        guard let cgImage = image.cgImage, !slots.contains(where: { $0.entryID == entryID }) else { return }
-        slots.append(Slot(image: image, entryID: entryID))
-        if slots.count > 3 { slots.removeFirst() }
+    // Reconcile the entire window before uploading. Sliding back one page
+    // should retain both shared textures, regardless of their insertion order.
+    func prepareWindow(_ pages: [(image: UIImage, entryID: UInt64)]) {
+        let previous = slots
+        slots = pages.prefix(3).compactMap { page in
+            guard page.image.cgImage != nil else { return nil }
+            return previous.first { $0.entryID == page.entryID && $0.image === page.image }
+                ?? Slot(image: page.image, entryID: page.entryID)
+        }
+        trimToBudget()
+        uploadNext()
+    }
+
+    private func trimToBudget() {
+        var remaining = budget
+        for (index, slot) in slots.enumerated() {
+            guard let image = slot.image.cgImage else { continue }
+            // Reserve at least RGBA8 before upload. Respect device allocation
+            // granularity as soon as a real texture is available.
+            let cost = slot.texture?.allocatedSize ?? (image.width * image.height * 4)
+            if cost > remaining {
+                slots.removeSubrange(index...)
+                return
+            }
+            remaining -= cost
+        }
+    }
+
+    // At most one upload is outstanding even across repeated generation
+    // changes. An evicted request can finish but cannot publish its result.
+    private func uploadNext() {
+        guard !uploading, let next = slots.first(where: { $0.texture == nil }),
+              let cgImage = next.image.cgImage else { return }
+        uploading = true
+        let request = next.request
         let id = OSSignpostID(log: CurlMetrics.log)
         os_signpost(.begin, log: CurlMetrics.log, name: "Texture upload", signpostID: id)
         loader.newTexture(cgImage: cgImage, options: [.SRGB: false]) { [weak self] texture, _ in
             let upload = Upload(texture: texture)
             os_signpost(.end, log: CurlMetrics.log, name: "Texture upload", signpostID: id)
             Task { @MainActor in
-                guard let self, let slot = self.slots.firstIndex(where: { $0.entryID == entryID && $0.image === image }) else { return }
+                guard let self else { return }
+                self.uploading = false
+                defer { self.uploadNext() }
+                guard let slot = self.slots.firstIndex(where: { $0.request == request }) else { return }
                 guard let texture = upload.texture else {
                     self.slots.remove(at: slot)
                     return
                 }
                 self.slots[slot].texture = texture
-                while self.bytes > Self.byteBudget, !self.slots.isEmpty { self.slots.removeFirst() }
+                self.trimToBudget()
+                if self.slots.indices.contains(slot) {
+                    self.onFirstReady?(texture)
+                    self.onFirstReady = nil
+                }
                 os_signpost(.event, log: CurlMetrics.log, name: "Resident texture bytes", "%d", self.bytes)
             }
         }
@@ -133,6 +179,24 @@ final class CurlRenderer {
         device = pipeline.device
         self.queue = queue
         textures = CurlTextures(device: pipeline.device)
+        textures.onFirstReady = { [weak self] page in
+            self?.warmPipeline(with: page)
+        }
+    }
+
+    // Creating the pipeline alone leaves the driver's first submission on
+    // the drag path. Submit one offscreen pixel with the first idle upload.
+    // The command owns its resources until completion and never presents.
+    private func warmPipeline(with page: MTLTexture) {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: 1, height: 1, mipmapped: false
+        )
+        descriptor.storageMode = .private
+        descriptor.usage = .renderTarget
+        guard let target = device.makeTexture(descriptor: descriptor) else { return }
+        let pose = Frame(geometry: SIMD4(1, 0, 0.45, 0.1), viewport: SIMD4(1, 1, 1, 1),
+                         paper: SIMD4(repeating: 1), chrome: .zero)
+        encode(page: page, labels: nil, frame: pose, target: target)?.commit()
     }
 
     struct Frame {

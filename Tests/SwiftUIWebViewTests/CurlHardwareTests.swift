@@ -10,6 +10,8 @@ import XCTest
 private final class CurlPresentationProbe: NSObject {
     let surface: EBookCurlSurface
     var firstRequest: CFTimeInterval?
+    var firstSubmissionMS: Double?
+    var firstReturnMS: Double?
     var presentations: [CFTimeInterval] = []
     var gpuTimes: [Double] = []
     var submitted = 0
@@ -20,6 +22,9 @@ private final class CurlPresentationProbe: NSObject {
         self.surface = surface
         super.init()
         surface.observeSubmission = { [weak self] drawable, command in
+            if let self, self.submitted == 0, let start = self.firstRequest {
+                self.firstSubmissionMS = (CACurrentMediaTime() - start) * 1000
+            }
             self?.submitted += 1
             drawable.addPresentedHandler { [weak self] drawable in
                 let timestamp = drawable.presentedTime
@@ -43,7 +48,13 @@ private final class CurlPresentationProbe: NSObject {
             return
         }
         let progress = 0.06 + 0.87 * (0.5 - 0.5 * cos(seconds * 2 * .pi / 1.25))
-        if !surface.draw(amount: progress, rtl: true) { missed += 1 }
+        guard surface.draw(amount: progress, rtl: true) else {
+            missed += 1
+            return
+        }
+        if firstReturnMS == nil, let firstRequest {
+            firstReturnMS = (CACurrentMediaTime() - firstRequest) * 1000
+        }
     }
 }
 
@@ -64,7 +75,7 @@ final class CurlHardwareTests: XCTestCase {
         }
         let renderer = try XCTUnwrap(CurlRenderer())
         let start = CACurrentMediaTime()
-        renderer.textures.prepare(pages[0], entryID: 1)
+        renderer.textures.prepareWindow([(image: pages[0], entryID: 1)])
         for _ in 0..<200 where renderer.textures.texture(for: pages[0]) == nil {
             try await Task.sleep(nanoseconds: 1_000_000)
         }
@@ -96,6 +107,8 @@ final class CurlHardwareTests: XCTestCase {
         let first = try XCTUnwrap(times.first)
         let last = try XCTUnwrap(times.last)
         let requested = try XCTUnwrap(probe.firstRequest)
+        let acquired = try XCTUnwrap(probe.firstSubmissionMS)
+        let returned = try XCTUnwrap(probe.firstReturnMS)
         let intervals: [Double] = zip(times.dropFirst(), times).map { ($0 - $1) * 1000 }.sorted()
         let gpu = probe.gpuTimes.sorted()
         XCTAssertGreaterThan(times.count, 2)
@@ -104,7 +117,8 @@ final class CurlHardwareTests: XCTestCase {
         \(page.width)x\(page.height), screen \(hz) Hz, low power \(ProcessInfo.processInfo.isLowPowerModeEnabled)
         Submitted \(probe.submitted), presented \(times.count), drawable misses \(probe.missed)
         Presented FPS \(Double(times.count - 1) / (last - first))
-        Presentation interval ms, median \(intervals[intervals.count/2]), p95 \(intervals[intervals.count*95/100])
+        Presentation interval ms, median \(intervals[intervals.count/2]), p95 \(intervals[intervals.count*95/100]), worst \(intervals[intervals.count-1])
+        First draw ms, through drawable and encode \(acquired), through schedule and present call \(returned)
         GPU ms, median \(gpu[gpu.count/2]), p95 \(gpu[gpu.count*95/100])
         Initial upload incl polling ms \(uploadMS), prepared first request to presentation ms \((first-requested)*1000)
         Texture allocation bytes \(renderer.textures.bytes)

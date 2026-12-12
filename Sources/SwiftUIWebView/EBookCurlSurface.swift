@@ -77,8 +77,8 @@ final class EBookCurlSurface: UIView {
         if labels != nil { labelBounds = SIMD4(Float(x), Float(width), Float(bounds.height - height), Float(height * 2)) }
     }
 
-    func draw(amount: Double, rtl: Bool) -> Bool {
-        let fold = CurlFold(size: bounds.size, amount: amount, startY: startY, currentY: currentY)
+    func draw(amount: Double, rtl: Bool, incoming: Bool = false) -> Bool {
+        let fold = CurlFold(size: bounds.size, amount: amount, startY: startY, currentY: currentY, incoming: incoming)
         let frame = CurlRenderer.Frame(
             geometry: SIMD4(fold.normal.x, fold.normal.y, fold.tangent, fold.radius),
             viewport: SIMD4(Float(bounds.width), Float(bounds.height), rtl ? -1 : 1, Float(bounds.width) / Float(page.width)),

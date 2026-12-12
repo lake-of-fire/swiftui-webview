@@ -2125,11 +2125,8 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
     private func applyCurl(progress: Double, direction: Int, reading: EBookSlideReadingDirection, kind: EBookSlideKind) -> Bool {
         guard let curlSurface else { return false }
         let amount = direction > 0 ? progress : 1 - progress
-        if curlTouch?.hasActiveTouch == true, let touch = curlTouch {
-            curlSurface.currentY = touch.latestY
-        }
         if amount > 0 && amount < 1 {
-            guard curlSurface.draw(amount: amount, rtl: reading == .rtl) else {
+            guard curlSurface.draw(amount: amount, rtl: reading == .rtl, incoming: direction < 0) else {
                 endCurl()
                 overSheetView.isHidden = false
                 underSheetView.isHidden = false
@@ -2345,9 +2342,17 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         if kind != .rubberBand, let image = overSheetView.imageView.image,
            let renderer = prepareCurlRenderer() {
             let touch = curlTouch
-            let y = touch?.hasActiveTouch == true ? touch?.startY : touch?.recentEndedTouch()?.startY
+            let active = touch?.hasActiveTouch == true
+            let ended = active ? nil : touch?.recentEndedTouch()
+            let y = active ? touch?.startY : ended?.startY
             if let surface = EBookCurlSurface(bounds: bounds, renderer: renderer, image: image,
                                               paper: rgba, startY: y ?? bounds.height * 0.5) {
+                if let touch, active {
+                    touch.curlTarget = surface
+                    surface.currentY = touch.latestY
+                } else if let ended {
+                    surface.currentY = ended.endY
+                }
                 overSheetView.transform = .identity
                 underSheetView.transform = .identity
                 overSheetView.setOverlayAlphas(lift: 0, shade: 0)
@@ -2608,6 +2613,11 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
     static let maxTouchClaimDelaySeconds: CFTimeInterval = 0.45
 
     private var trackedTouchID: ObjectIdentifier?
+#if DEBUG
+    // Bind vertical samples to the accepted contact. A later gesture must
+    // never steer the outgoing turn while its spring is still settling.
+    weak var curlTarget: EBookCurlSurface?
+#endif
     private var suppressUntilAllTouchesEnd = false
     private(set) var startX: CGFloat = 0
     private(set) var latestX: CGFloat = 0
@@ -2720,6 +2730,9 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         startEpochMs: Double
     ) {
         trackedTouchID = id
+#if DEBUG
+        curlTarget = nil
+#endif
         startX = x
         latestX = x
         startY = y
@@ -2750,6 +2763,9 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         maxAbsDeltaY = max(maxAbsDeltaY, abs(y - startY))
         evaluateHorizontalClaimLatch(dx: x - startX, dy: y - startY, nowUptime: nowUptime)
         recordSample(x: x, timeMs: timeMs)
+#if DEBUG
+        curlTarget?.currentY = y
+#endif
         onTouchMoved?(x, timeMs)
     }
 
@@ -2790,6 +2806,10 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         trackedTouchID = nil
         maxAbsDeltaX = 0
         maxAbsDeltaY = 0
+#if DEBUG
+        curlTarget?.currentY = y
+        curlTarget = nil
+#endif
         onTouchEnded?(x, timeMs, cancelled)
     }
 
@@ -4324,10 +4344,12 @@ final class EBookNativeSlideCoordinator {
 #if DEBUG && os(iOS)
     private func prepareCurlWindow(around page: Int, context: EBookSlideSnapshotContext) {
         guard let renderer = (overlayView as? SlideTransitionOverlayView)?.prepareCurlRenderer() else { return }
+        // Forward curls use the current sheet, backward curls the previous.
+        // The next page is useful for chaining when all three fit in memory.
         let entries = ringBuffer.entriesWithin(radius: 1, of: page, context: context)
-        for entry in entries where preparedDisplayEntryIDs.contains(entry.entryID) {
-            renderer.textures.prepare(entry.image, entryID: entry.entryID)
-        }
+            .filter { preparedDisplayEntryIDs.contains($0.entryID) }
+            .sorted { abs($0.key.pageIndex - page) < abs($1.key.pageIndex - page) }
+        renderer.textures.prepareWindow(entries.map { (image: $0.image, entryID: $0.entryID) })
     }
 #endif
 
