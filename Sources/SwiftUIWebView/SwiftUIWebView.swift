@@ -8233,6 +8233,10 @@ public class WebViewScriptCaller: /*Equatable,*/ Identifiable, ObservableObject 
                 guard let self, self.asyncCallerReadinessGeneration == generation else { return }
                 if self.hasAsyncCaller != isReady {
                     self.hasAsyncCaller = isReady
+                } else if isReady {
+                    // A replacement can bind before the previous clear publishes.
+                    // Recompute document-bound tasks without emitting a false readiness transition.
+                    self.objectWillChange.send()
                 }
             }
         }
