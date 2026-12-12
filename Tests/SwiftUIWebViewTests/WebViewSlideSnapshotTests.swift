@@ -4202,7 +4202,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             return ["ok": true]
         }
         for cancel in [true, false] {
-            tracker.beginSyntheticTouchForTesting(x: 18, y: 54, timeMs: 0, startUptime: 10)
+            beginEligibleSlideTouch(tracker, coordinator, host.webView, x: 18, y: 54, timeMs: 0, startUptime: 10)
             tracker.moveSyntheticTouchForTesting(x: 24, y: 54, timeMs: 10, nowUptime: 10.01)
             XCTAssertEqual(coordinator.activeSessionDirectionForTesting, 1)
             if !UIAccessibility.isReduceMotionEnabled && MTLCreateSystemDefaultDevice() != nil {
