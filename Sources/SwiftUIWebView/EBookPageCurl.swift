@@ -59,6 +59,13 @@ final class CurlTextures {
         let entryID: UInt64
         let request = UUID()
         var texture: MTLTexture?
+
+        // Some Metal implementations report zero or less than one RGBA8
+        // image. Keep the same reservation before and after the upload.
+        var byteCost: Int {
+            guard let pixels = image.cgImage else { return 0 }
+            return max(pixels.width * pixels.height * 4, texture?.allocatedSize ?? 0)
+        }
     }
     private var slots: [Slot] = []
     private var uploading = false
@@ -67,7 +74,7 @@ final class CurlTextures {
     static let byteBudget = 64 * 1024 * 1024
     private let budget: Int
     var count: Int { slots.count }
-    var bytes: Int { slots.reduce(0) { $0 + ($1.texture?.allocatedSize ?? 0) } }
+    var bytes: Int { slots.reduce(0) { $0 + ($1.texture == nil ? 0 : $1.byteCost) } }
 
     init(device: MTLDevice, budget: Int? = nil) {
         loader = MTKTextureLoader(device: device)
@@ -99,10 +106,7 @@ final class CurlTextures {
     private func trimToBudget() {
         var remaining = budget
         for (index, slot) in slots.enumerated() {
-            guard let image = slot.image.cgImage else { continue }
-            // Reserve at least RGBA8 before upload. Respect device allocation
-            // granularity as soon as a real texture is available.
-            let cost = slot.texture?.allocatedSize ?? (image.width * image.height * 4)
+            let cost = slot.byteCost
             if cost > remaining {
                 slots.removeSubrange(index...)
                 return

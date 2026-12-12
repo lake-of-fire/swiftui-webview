@@ -4191,17 +4191,22 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             coordinator.storeSnapshotForTesting(PageCurlFixtures.page(dark: true, index: page - 3), for: key, anchorPage: 3)
         }
         var commits = [Int]()
-        var covering = false
+        let synchronization = AsyncStream<Void>.makeStream()
+        defer { synchronization.continuation.finish() }
         coordinator.callAsyncJSOverrideForTesting = { body, args in
             if body.contains("manabiCommitNativeChainedTurn") {
                 commits.append(args["targetPage"] as? Int ?? -1)
-                covering = !overlay.isHidden && !overlay.underSheetView.isHidden && overlay.curlSurface == nil
+                for await _ in synchronization.stream { break }
                 return ["ok": true, "committed": true, "moved": true, "sectionIndex": 0, "pageIndex": 4,
                         "totalPages": 10, "liveNavHidden": true, "reading": "rtl", "trackingSignature": "a"]
             }
             return ["ok": true]
         }
         for cancel in [true, false] {
+            // Display preparation can replace the cached image between drags.
+            let destination = try XCTUnwrap(coordinator.resolveNeighborSnapshot(
+                forPage: 4, direction: 1, kind: .sameSection, context: ctx, requiredTrackingSignature: "a"
+            ).image)
             beginEligibleSlideTouch(tracker, coordinator, host.webView, x: 18, y: 54, timeMs: 0, startUptime: 10)
             tracker.moveSyntheticTouchForTesting(x: 24, y: 54, timeMs: 10, nowUptime: 10.01)
             XCTAssertEqual(coordinator.activeSessionDirectionForTesting, 1)
@@ -4210,14 +4215,30 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             }
             tracker.moveSyntheticTouchForTesting(x: 278, y: 82, timeMs: 118, nowUptime: 10.118)
             tracker.endSyntheticTouchForTesting(x: 302, y: 82, timeMs: 130, nowUptime: 10.13, cancelled: cancel)
-            for _ in 0..<100 where coordinator.hasCommitPipelineWorkForTesting {
-                try await Task.sleep(nanoseconds: 1_000_000)
+            if !cancel {
+                for _ in 0..<200 where commits.isEmpty {
+                    try await Task.sleep(nanoseconds: 5_000_000)
+                }
+                XCTAssertEqual(commits, [4])
+                XCTAssertTrue(coordinator.hasCommitPipelineWorkForTesting)
+                XCTAssertNil(overlay.curlSurface)
+                XCTAssertFalse(overlay.isHidden)
+                XCTAssertFalse(overlay.underSheetView.isHidden)
+                XCTAssertFalse(overlay.underSheetView.imageView.isHidden)
+                XCTAssertTrue(overlay.underSheetView.imageView.image === destination)
+                XCTAssertTrue(overlay.overSheetView.isHidden)
+                synchronization.continuation.finish()
             }
+            for _ in 0..<200 where coordinator.hasCommitPipelineWorkForTesting {
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            XCTAssertFalse(coordinator.hasCommitPipelineWorkForTesting)
+            XCTAssertTrue(overlay.isHidden)
+            XCTAssertNil(overlay.underSheetView.imageView.image)
             XCTAssertNil(overlay.curlSurface)
             XCTAssertEqual(coordinator.knownStatePageIndexForTesting, cancel ? 3 : 4)
             XCTAssertEqual(commits, cancel ? [] : [4])
         }
-        XCTAssertTrue(covering)
         XCTAssertEqual(host.slideTransitionActiveEvents, [true, false, true, false])
     }
 #endif

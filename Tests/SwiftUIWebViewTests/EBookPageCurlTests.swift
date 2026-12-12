@@ -83,14 +83,22 @@ final class EBookPageCurlTests: XCTestCase {
         XCTAssertTrue(cache.texture(for: images[1]) === one)
         XCTAssertTrue(cache.texture(for: images[2]) === two)
         XCTAssertNil(cache.texture(for: images[3]))
-        let constrained = CurlTextures(device: device, budget: one.allocatedSize)
+        let pixels = try XCTUnwrap(images[1].cgImage)
+        let rgbaBytes = pixels.width * pixels.height * 4
+        let tooSmall = CurlTextures(device: device, budget: rgbaBytes - 1)
+        tooSmall.prepareWindow([(images[1], 1)])
+        XCTAssertEqual(tooSmall.count, 0)
+
+        let onePageBudget = max(rgbaBytes, one.allocatedSize)
+        let constrained = CurlTextures(device: device, budget: onePageBudget)
         constrained.prepareWindow([(images[1], 1), (images[0], 0)])
         for _ in 0..<100 where constrained.texture(for: images[1]) == nil {
             try await Task.sleep(nanoseconds: 5_000_000)
         }
         XCTAssertNotNil(constrained.texture(for: images[1]))
         XCTAssertEqual(constrained.count, 1)
-        XCTAssertLessThanOrEqual(constrained.bytes, one.allocatedSize)
+        XCTAssertGreaterThanOrEqual(constrained.bytes, rgbaBytes)
+        XCTAssertLessThanOrEqual(constrained.bytes, onePageBudget)
     }
 
     @MainActor
