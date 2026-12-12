@@ -224,9 +224,8 @@ final class WebViewURLTransitionIntentTests: XCTestCase {
         var successor: WebViewNavigator.IssuedDataNavigationIdentity?
         source.onIssuedData = {
             older = navigator.issuedDataNavigationIdentity
-            navigator.load(Data("successor".utf8), mimeType: "text/plain",
+            successor = navigator.loadPreparedData(Data("successor".utf8), mimeType: "text/plain",
                 characterEncodingName: "utf-8", baseURL: url)
-            successor = navigator.issuedDataNavigationIdentity
         }
         defer {
             source.onIssuedData = nil
@@ -235,10 +234,12 @@ final class WebViewURLTransitionIntentTests: XCTestCase {
             coordinator.tearDownBindingsForDetachedWebView(source)
         }
         if !queuedBeforeAttachment { coordinator.setWebView(source) }
-        navigator.load(Data("original".utf8), mimeType: "text/plain",
+        let receipt = navigator.loadPreparedData(Data("original".utf8), mimeType: "text/plain",
             characterEncodingName: "utf-8", baseURL: url)
         if queuedBeforeAttachment { coordinator.setWebView(source) }
         let olderIdentity = try XCTUnwrap(older)
+        XCTAssertEqual(receipt, queuedBeforeAttachment ? olderIdentity : nil,
+            "The original call may only return its queued identity or report displacement")
         let successorIdentity = try XCTUnwrap(successor)
         XCTAssertNotEqual(olderIdentity, successorIdentity)
         XCTAssertFalse(navigator.isCurrent(olderIdentity))

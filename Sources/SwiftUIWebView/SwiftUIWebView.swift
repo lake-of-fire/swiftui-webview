@@ -7305,6 +7305,15 @@ public class WebViewNavigator: NSObject, ObservableObject {
     
     @MainActor
     public func load(_ data: Data, mimeType: String, characterEncodingName: String, baseURL: URL) {
+        _ = loadPreparedData(data, mimeType: mimeType, characterEncodingName: characterEncodingName, baseURL: baseURL)
+    }
+
+    /// The caller must never sample a successor's identity after a reentrant
+    /// WebKit load. A queued document also owns an identity before attachment.
+    @MainActor
+    public func loadPreparedData(
+        _ data: Data, mimeType: String, characterEncodingName: String, baseURL: URL
+    ) -> IssuedDataNavigationIdentity? {
         beginNavigationIntent()
         let issuedIdentity = recordIssuedNavigation(isPreparedData: true)
         lastLoadedDataLoad = (data: data, mimeType: mimeType, characterEncodingName: characterEncodingName, baseURL: baseURL)
@@ -7339,12 +7348,12 @@ public class WebViewNavigator: NSObject, ObservableObject {
                 "bytes": "\(data.count)"
             ]
         )
-        guard isCurrent(issuedIdentity) else { return }
+        guard isCurrent(issuedIdentity) else { return nil }
         guard let webView else {
             pendingDataLoad = (data: data, mimeType: mimeType, characterEncodingName: characterEncodingName, baseURL: baseURL)
-            return
+            return issuedIdentity
         }
-        guard ownsBoundWebView(webView) else { return }
+        guard ownsBoundWebView(webView) else { return nil }
         clearPoolContentState(on: webView)
 #if DEBUG
         debugPrint(
@@ -7363,14 +7372,14 @@ public class WebViewNavigator: NSObject, ObservableObject {
                 "hasWindow": "\(webView.window != nil)"
             ]
         )
-        guard isCurrent(issuedIdentity), ownsBoundWebView(webView) else { return }
+        guard isCurrent(issuedIdentity), ownsBoundWebView(webView) else { return nil }
         let navigation = webView.load(
             data,
             mimeType: mimeType,
             characterEncodingName: characterEncodingName,
             baseURL: baseURL
         )
-        guard rememberIssuedNavigation(navigation, in: webView, for: issuedIdentity) else { return }
+        guard rememberIssuedNavigation(navigation, in: webView, for: issuedIdentity) else { return nil }
         beginPooledContentUnkeyedNavigation(
             webView,
             navigation: navigation
@@ -7383,6 +7392,7 @@ public class WebViewNavigator: NSObject, ObservableObject {
                 "elapsedSinceDataLoadIssued": readerLoadElapsedString(since: readerLoadIssuedAt, now: readerLoadDirectDataReturnedAt ?? Date())
             ]
         )
+        return isCurrent(issuedIdentity) ? issuedIdentity : nil
     }
 
     @MainActor
