@@ -1,0 +1,227 @@
+#if DEBUG && os(iOS)
+import UIKit
+import MetalKit
+import OSLog
+
+public enum EBookPageCurlPreference {
+    public static let key = "debug.ebookPageCurl"
+    static var isEnabled: Bool { UserDefaults.standard.bool(forKey: key) }
+}
+
+enum CurlMetrics {
+    static let log = OSLog(subsystem: "io.manabi.reader", category: "PageCurl")
+}
+
+// The top sheet is always bound on the reading side. A previous-page turn
+// unrolls the incoming sheet over the current one, reversing the same curve.
+struct CurlFold {
+    let normal: SIMD2<Float>
+    let tangent: Float
+    let radius: Float
+
+    init(size: CGSize, amount: Double, startY: CGFloat, currentY: CGFloat) {
+        let width = Float(size.width), height = max(1, Float(size.height))
+        let t = Float(min(1, max(0, amount)))
+        let grab = min(1, max(-1, 2 * Float(startY) / height - 1))
+        let steering = Float(startY - currentY) / height
+        let lift = sin(Float.pi * t)
+        // Limit the corner lead on tall/narrow windows and flatten at the
+        // spine. The extreme point is the grabbed corner, not the page centre.
+        let slope = min(0.52, max(-0.52, 0.38 * grab - 0.85 * steering))
+            * min(1, 1.6 * width / height) * min(1, lift * 4) * (1 - t)
+        let n = SIMD2<Float>(1, slope) / sqrt(1 + slope * slope)
+        normal = n
+        radius = max(0.01, width * (0.086 - 0.024 * abs(grab)) * min(1, lift * 2.8))
+        let farCorner = width * n.x + height * max(0, n.y)
+        let span = width * n.x + height * abs(n.y)
+        // Beyond the half cylinder the sheet doubles back. Accounting for
+        // the arc length pins its loose edge to the drag before it accelerates
+        // offscreen near completion.
+        tangent = farCorner - 0.5 * (span * t * (1 + t * t) + Float.pi * radius)
+    }
+}
+
+// A texture is usable only for the exact UIImage accepted by the slide ring.
+// An evicted upload cannot publish into a replacement, even for the same page.
+@MainActor
+final class CurlTextures {
+    // The loader has finished writing before its callback. We only sample
+    // this texture after the handoff, and never expose a writable alias.
+    private struct Upload: @unchecked Sendable {
+        let texture: MTLTexture?
+    }
+
+    private struct Slot {
+        let image: UIImage
+        let entryID: UInt64
+        var texture: MTLTexture?
+    }
+    private var slots: [Slot] = []
+    private let loader: MTKTextureLoader
+    static let byteBudget = 64 * 1024 * 1024
+    var count: Int { slots.count }
+    var bytes: Int { slots.reduce(0) { $0 + ($1.texture?.allocatedSize ?? 0) } }
+
+    init(device: MTLDevice) {
+        loader = MTKTextureLoader(device: device)
+    }
+
+    func discard(_ ids: [UInt64]? = nil) {
+        if let ids { slots.removeAll { ids.contains($0.entryID) } }
+        else { slots.removeAll() }
+    }
+
+    func texture(for image: UIImage) -> MTLTexture? {
+        slots.first { $0.image === image }?.texture
+    }
+
+    func prepare(_ image: UIImage, entryID: UInt64) {
+        guard let cgImage = image.cgImage, !slots.contains(where: { $0.entryID == entryID }) else { return }
+        slots.append(Slot(image: image, entryID: entryID))
+        if slots.count > 3 { slots.removeFirst() }
+        let id = OSSignpostID(log: CurlMetrics.log)
+        os_signpost(.begin, log: CurlMetrics.log, name: "Texture upload", signpostID: id)
+        loader.newTexture(cgImage: cgImage, options: [.SRGB: false]) { [weak self] texture, _ in
+            let upload = Upload(texture: texture)
+            os_signpost(.end, log: CurlMetrics.log, name: "Texture upload", signpostID: id)
+            Task { @MainActor in
+                guard let self, let slot = self.slots.firstIndex(where: { $0.entryID == entryID && $0.image === image }) else { return }
+                guard let texture = upload.texture else {
+                    self.slots.remove(at: slot)
+                    return
+                }
+                self.slots[slot].texture = texture
+                while self.bytes > Self.byteBudget, !self.slots.isEmpty { self.slots.removeFirst() }
+                os_signpost(.event, log: CurlMetrics.log, name: "Resident texture bytes", "%d", self.bytes)
+            }
+        }
+    }
+
+    // A just-promoted or freshly enabled page can predate texture preparation.
+    // Never wait for WebKit or capture the live hierarchy on this path.
+    func load(_ image: UIImage) -> MTLTexture? {
+        if let prepared = texture(for: image) { return prepared }
+        guard let cgImage = image.cgImage else { return nil }
+        return try? loader.newTexture(cgImage: cgImage, options: [.SRGB: false])
+    }
+}
+
+@MainActor
+final class CurlRenderer {
+    let device: MTLDevice
+    let queue: MTLCommandQueue
+    let pipeline: MTLRenderPipelineState
+    let textures: CurlTextures
+    static let sharedPipeline: MTLRenderPipelineState? = {
+        guard let device = MTLCreateSystemDefaultDevice() else { return nil }
+        do {
+            let library = try device.makeLibrary(source: shader, options: nil)
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.vertexFunction = library.makeFunction(name: "curlVertex")
+            descriptor.fragmentFunction = library.makeFunction(name: "curlFragment")
+            descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+            return try device.makeRenderPipelineState(descriptor: descriptor)
+        } catch {
+            Logger(subsystem: "io.manabi.reader", category: "PageCurl").error("Pipeline failed: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }()
+
+    init?() {
+        guard let pipeline = Self.sharedPipeline, let queue = pipeline.device.makeCommandQueue() else { return nil }
+        self.pipeline = pipeline
+        device = pipeline.device
+        self.queue = queue
+        textures = CurlTextures(device: pipeline.device)
+    }
+
+    struct Frame {
+        var geometry: SIMD4<Float>
+        var viewport: SIMD4<Float>
+        var paper: SIMD4<Float>
+        var chrome: SIMD4<Float>
+    }
+
+    func encode(page: MTLTexture, labels: MTLTexture?, frame: Frame, target: MTLTexture) -> MTLCommandBuffer? {
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = target
+        pass.colorAttachments[0].loadAction = .dontCare
+        pass.colorAttachments[0].storeAction = .store
+        guard let buffer = queue.makeCommandBuffer(),
+              let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { return nil }
+        var uniforms = frame
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setFragmentTexture(page, index: 0)
+        encoder.setFragmentTexture(labels ?? page, index: 1)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Frame>.stride, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+        return buffer
+    }
+
+    // Inverse-map a half cylinder and the two tangent planes. Test the back
+    // first at each pixel. The curved silhouette and the four free edges have
+    // independent coverage, so corner grabs can uncover the page below.
+    private static let shader = """
+    #include <metal_stdlib>
+    using namespace metal;
+    struct Frame { float4 geometry, viewport, paper, chrome; };
+
+    vertex float4 curlVertex(uint i [[vertex_id]]) {
+        return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0.0, 1.0);
+    }
+
+    float edgeDistance(float2 point, float2 size) {
+        float2 d = min(point, size - point);
+        return min(d.x, d.y);
+    }
+
+    float3 ink(float2 p, constant Frame &u, texture2d<float> page, texture2d<float> labels) {
+        constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+        if (u.viewport.z < 0) p.x = u.viewport.x - p.x;
+        float4 c = page.sample(s, p / u.viewport.xy);
+        float3 color = c.rgb + (1.0 - c.a) * u.paper.rgb;
+        if (u.chrome.w > 0) {
+            float2 labelUV = float2((p.x - u.chrome.x) / u.chrome.y, p.y / u.chrome.w);
+            if (p.y >= u.chrome.z) labelUV.y = (p.y - u.chrome.z) / u.chrome.w + 0.5;
+            if (labelUV.x >= 0 && labelUV.x <= 1 && labelUV.y >= 0 && labelUV.y < 1 &&
+                (p.y < u.chrome.w * 0.5 || p.y >= u.chrome.z)) {
+                float4 l = labels.sample(s, labelUV);
+                color = l.rgb + color * (1.0 - l.a);
+            }
+        }
+        return color;
+    }
+
+    fragment float4 curlFragment(float4 position [[position]], constant Frame &u [[buffer(0)]],
+                                 texture2d<float> page [[texture(0)]], texture2d<float> labels [[texture(1)]]) {
+        float2 size = u.viewport.xy;
+        float px = u.viewport.w;
+        float2 p = position.xy * px;
+        if (u.viewport.z < 0) p.x = size.x - p.x;
+        float2 n = u.geometry.xy;
+        float r = u.geometry.w;
+        float d = dot(p, n) - u.geometry.z;
+        float light = u.paper.w;
+        float shadow = (0.20 + 0.22 * light) * exp(-max(0.0, d - r) / (0.85 * r + px));
+        float4 below = float4(0, 0, 0, shadow);
+        if (d >= r + px) return below;
+        float arc = asin(clamp(d / r, 0.0, 1.0));
+        float2 back = p + n * (r * (M_PI_F - arc) - d - min(0.0, d));
+        float2 front = p + n * (r * arc - max(0.0, d));
+        float backEdge = edgeDistance(back, size);
+        float edge = smoothstep(-px * 0.5, px * 0.5, r - d);
+        float backCoverage = smoothstep(-px * 0.5, px * 0.5, backEdge);
+        float frontCoverage = smoothstep(-px * 0.5, px * 0.5, edgeDistance(front, size));
+        float3 face = ink(front, u, page, labels);
+        float bend = 1.0 - cos(arc);
+        float cast = exp(min(0.0, backEdge) / (r * 0.66 + px));
+        face *= 1.0 - 0.23 * bend - (0.12 + light * 0.17) * cast;
+        float3 bleed = mix(u.paper.rgb, ink(back, u, page, labels), 0.085 + 0.075 * light);
+        float3 reverse = bleed * (0.975 - 0.29 * bend) + (0.019 + light * 0.08) * sin(2.0 * arc);
+        float4 sheet = mix(mix(below, float4(face, 1), frontCoverage), float4(reverse, 1), backCoverage);
+        return mix(below, sheet, edge);
+    }
+    """
+}
+#endif

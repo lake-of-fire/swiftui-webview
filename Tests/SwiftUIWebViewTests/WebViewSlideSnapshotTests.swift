@@ -3,6 +3,9 @@ import WebKit
 import XCTest
 #if os(iOS)
 import UIKit
+#if DEBUG
+import Metal
+#endif
 #elseif os(macOS)
 import AppKit
 #endif
@@ -4164,6 +4167,60 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertEqual(flickOrigin, 296, accuracy: 0.001)
         XCTAssertEqual(abs(280 - flickOrigin), 16, accuracy: 0.001)
     }
+
+#if DEBUG
+    @MainActor
+    func testDebugCurlUsesOneRTLCommitAndHoldsTheDestinationUntilSynchronization() async throws {
+        let host = MockSlideHost()
+        host.enablesImmediateNativeIdleTouchSlide = true
+        let overlay = SlideTransitionOverlayView(frame: host.webView.bounds)
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
+        defer { coordinator.teardown() }
+        overlay.curlEnabled = true
+        let ctx = makeContext(packageURL: "ebook://curl", sectionIndex: 0, totalPages: 10,
+                              presentationSignature: "vertical", viewportSize: host.webView.bounds.size)
+        coordinator.handleMessage([
+            "action": "stateReady", "enabled": true, "sectionIndex": 0, "pageIndex": 3, "totalPages": 10,
+            "packageURL": ctx.packageURL, "presentationSignature": "vertical", "trackingSignature": "a",
+            "liveNavHidden": false, "themeBackground": "#141924", "reading": "rtl",
+        ], webView: host.webView)
+        for page in 3...4 {
+            let key = EBookSlideSnapshotCacheKey(context: ctx, pageIndex: page, capturedNavHidden: page == 4,
+                                                trackingSignature: "a")
+            coordinator.storeSnapshotForTesting(PageCurlFixtures.page(dark: true, index: page - 3), for: key, anchorPage: 3)
+        }
+        var commits = [Int]()
+        var covering = false
+        coordinator.callAsyncJSOverrideForTesting = { body, args in
+            if body.contains("manabiCommitNativeChainedTurn") {
+                commits.append(args["targetPage"] as? Int ?? -1)
+                covering = !overlay.isHidden && !overlay.underSheetView.isHidden && overlay.curlSurface == nil
+                return ["ok": true, "committed": true, "moved": true, "sectionIndex": 0, "pageIndex": 4,
+                        "totalPages": 10, "liveNavHidden": true, "reading": "rtl", "trackingSignature": "a"]
+            }
+            return ["ok": true]
+        }
+        for cancel in [true, false] {
+            tracker.beginSyntheticTouchForTesting(x: 18, y: 54, timeMs: 0, startUptime: 10)
+            tracker.moveSyntheticTouchForTesting(x: 24, y: 54, timeMs: 10, nowUptime: 10.01)
+            XCTAssertEqual(coordinator.activeSessionDirectionForTesting, 1)
+            if !UIAccessibility.isReduceMotionEnabled && MTLCreateSystemDefaultDevice() != nil {
+                XCTAssertNotNil(overlay.curlSurface)
+            }
+            tracker.moveSyntheticTouchForTesting(x: 278, y: 82, timeMs: 118, nowUptime: 10.118)
+            tracker.endSyntheticTouchForTesting(x: 302, y: 82, timeMs: 130, nowUptime: 10.13, cancelled: cancel)
+            for _ in 0..<100 where coordinator.hasCommitPipelineWorkForTesting {
+                try await Task.sleep(nanoseconds: 1_000_000)
+            }
+            XCTAssertNil(overlay.curlSurface)
+            XCTAssertEqual(coordinator.knownStatePageIndexForTesting, cancel ? 3 : 4)
+            XCTAssertEqual(commits, cancel ? [] : [4])
+        }
+        XCTAssertTrue(covering)
+        XCTAssertEqual(host.slideTransitionActiveEvents, [true, false, true, false])
+    }
+#endif
 
     @MainActor
     func testImmediateNativeIdleTouchSlideStartsAt4ptWithZeroJumpAndSlidingChromeLabels() async {

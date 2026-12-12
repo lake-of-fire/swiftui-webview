@@ -1,0 +1,184 @@
+#if DEBUG && os(iOS)
+import Metal
+import UIKit
+import XCTest
+@testable import SwiftUIWebView
+
+final class EBookPageCurlTests: XCTestCase {
+    func testCornerSteeringAndReversal() {
+        let size = CGSize(width: 390, height: 844)
+        func fold(_ y: CGFloat, _ current: CGFloat, _ amount: Double = 0.45) -> CurlFold {
+            CurlFold(size: size, amount: amount, startY: y, currentY: current)
+        }
+        let top = fold(12, 12), bottom = fold(832, 832), middle = fold(422, 422)
+        XCTAssertLessThan(top.normal.y, 0)
+        XCTAssertEqual(top.normal.y, -bottom.normal.y, accuracy: 0.0001)
+        XCTAssertEqual(middle.normal.y, 0)
+        XCTAssertLessThan(top.radius, middle.radius)
+        XCTAssertNotEqual(top.normal.y, fold(12, 86).normal.y)
+        XCTAssertGreaterThan(fold(12, 12, 0.2).tangent, top.tangent)
+        XCTAssertEqual(fold(12, 12).tangent, top.tangent)
+    }
+
+    @MainActor
+    func testTextureEvictionAndLateUploadAfterPurge() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let cache = CurlTextures(device: device)
+        let images = (0..<5).map { PageCurlFixtures.page(dark: false, index: $0 % 2) }
+        for (index, image) in images.enumerated() { cache.prepare(image, entryID: UInt64(index)) }
+        XCTAssertEqual(cache.count, 3)
+        cache.discard([3])
+        XCTAssertEqual(cache.count, 2)
+        cache.discard()
+        cache.prepare(images[4], entryID: 5)
+        for _ in 0..<100 where cache.texture(for: images[4]) == nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(cache.count, 1)
+        XCTAssertNotNil(cache.texture(for: images[4]))
+        XCTAssertNil(cache.texture(for: images[3]))
+        XCTAssertNil(cache.texture(for: images[0]))
+        XCTAssertLessThanOrEqual(cache.bytes, CurlTextures.byteBudget)
+    }
+
+    @MainActor
+    func testStationaryBackwardCurlRedrawsOnlyWhileVisible() throws {
+        guard MTLCreateSystemDefaultDevice() != nil, !UIAccessibility.isReduceMotionEnabled else {
+            throw XCTSkip("Interactive Metal curl unavailable")
+        }
+        let current = PageCurlFixtures.page(dark: true, index: 1)
+        let neighbor = PageCurlFixtures.page(dark: true, index: 0)
+        let overlay = SlideTransitionOverlayView(frame: CGRect(origin: .zero, size: current.size))
+        overlay.curlEnabled = true
+        overlay.beginSlide(direction: -1, reading: .rtl, kind: .sameSection, currentImage: current,
+                           neighborImage: neighbor, paperColor: EBookSlideRGBA(r: 0.08, g: 0.1, b: 0.14),
+                           paperLiftMax: 0, isNearBlackPaper: true)
+        let surface = try XCTUnwrap(overlay.curlSurface)
+        var submissions = 0
+        surface.observeSubmission = { _, _ in submissions += 1 }
+        overlay.updatePose(progress: 0.42, direction: -1, reading: .rtl, kind: .sameSection)
+        XCTAssertTrue((surface.layer as? CAMetalLayer)?.presentsWithTransaction == true)
+        XCTAssertEqual(submissions, 1)
+        overlay.updateNeighborImage(PageCurlFixtures.page(dark: false, index: 0), direction: -1)
+        XCTAssertEqual(submissions, 2)
+        overlay.updateNeighborChromeLabels(nil, direction: -1)
+        XCTAssertEqual(submissions, 3)
+        overlay.updatePose(progress: 0, direction: -1, reading: .rtl, kind: .sameSection)
+        overlay.updateNeighborImage(neighbor, direction: -1)
+        XCTAssertEqual(submissions, 3)
+        XCTAssertTrue(surface.isHidden)
+        XCTAssertFalse(overlay.underSheetView.isHidden)
+    }
+
+    @MainActor
+    func testMetalCurlReferenceFrames() throws {
+        try render(samples: PageCurlFixtures.samples, recordMotion: false)
+    }
+
+    /// Offline visual comparison. Both pages use the same touch trajectory
+    /// and the real spring, including reversal, cancellation, and a fast fling.
+    @MainActor
+    func testCaptureCurlMotion() throws {
+        let fps = 60.0
+        var samples = [(progress: Double, grabY: Double)]()
+        for (amount, goal, speed, y) in [(0.25, 0.0, -0.0006, 0.1), (0.58, 1.0, 0.0017, 0.9)] {
+            let duration = EBookSlideGeometry.settleDurationMs(start: amount, end: goal, velocity: speed)
+            for i in 0..<48 {
+                let t = Double(i) / 48
+                let progress = amount * (goal == 0 ? sin(t * 2.1) / sin(2.1) : t * t * (2 - t))
+                samples.append((progress, y))
+            }
+            for i in 0...Int(ceil(duration * fps / 1000)) {
+                let t = Double(i) * 1000 / (fps * duration)
+                samples.append((EBookSlideGeometry.settleProgress(t: t, start: amount, end: goal,
+                                                                   velocity: speed, duration: duration), y))
+            }
+        }
+        try render(samples: samples, recordMotion: true)
+    }
+
+    @MainActor
+    private func render(samples: [(progress: Double, grabY: Double)], recordMotion: Bool) throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal unavailable") }
+        let renderer = try XCTUnwrap(CurlRenderer())
+        for dark in [false, true] {
+            let original = PageCurlFixtures.page(dark: dark, index: 0)
+            let destination = PageCurlFixtures.page(dark: dark, index: 1)
+            let page = try XCTUnwrap(renderer.textures.load(original))
+            let size = original.size
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .bgra8Unorm, width: page.width, height: page.height, mipmapped: false
+            )
+            descriptor.usage = [.renderTarget, .shaderRead]
+            descriptor.storageMode = .shared
+            let target = try XCTUnwrap(renderer.device.makeTexture(descriptor: descriptor))
+            var images = [UIImage]()
+            var frames = [Data]()
+            for sample in samples {
+                let y = sample.grabY * size.height
+                let fold = CurlFold(size: size, amount: sample.progress, startY: y, currentY: y)
+                let frame = CurlRenderer.Frame(
+                    geometry: SIMD4(fold.normal.x, fold.normal.y, fold.tangent, fold.radius),
+                    viewport: SIMD4(Float(size.width), Float(size.height), dark ? -1 : 1, 1),
+                    paper: dark ? SIMD4(0.08, 0.10, 0.14, 0.10) : SIMD4(0.98, 0.95, 0.87, 0.95),
+                    chrome: .zero
+                )
+                let buffer = try XCTUnwrap(renderer.encode(page: page, labels: nil, frame: frame, target: target))
+                buffer.commit()
+                buffer.waitUntilCompleted()
+                XCTAssertEqual(buffer.status, .completed, buffer.error?.localizedDescription ?? "")
+                var data = Data(count: target.width * target.height * 4)
+                data.withUnsafeMutableBytes {
+                    target.getBytes($0.baseAddress!, bytesPerRow: target.width * 4,
+                                    from: MTLRegionMake2D(0, 0, target.width, target.height), mipmapLevel: 0)
+                }
+                let provider = try XCTUnwrap(CGDataProvider(data: data as CFData))
+                let bitmap = CGBitmapInfo.byteOrder32Little.union(CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue))
+                let cg = try XCTUnwrap(CGImage(width: target.width, height: target.height, bitsPerComponent: 8,
+                    bitsPerPixel: 32, bytesPerRow: target.width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: bitmap, provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent))
+                images.append(UIImage(cgImage: cg))
+                if !recordMotion { frames.append(data) }
+            }
+            if recordMotion {
+                var stream = Data()
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = 1
+                format.opaque = true
+                let rasterizer = UIGraphicsImageRenderer(size: size, format: format)
+                for (sample, image) in zip(samples, images) {
+                    try autoreleasepool {
+                        let composite = rasterizer.image { _ in
+                            destination.draw(at: .zero)
+                            if sample.progress <= 0 { original.draw(at: .zero) }
+                            else if sample.progress < 1 { image.draw(at: .zero) }
+                        }
+                        stream.append(try XCTUnwrap(composite.pngData()))
+                    }
+                }
+                let movie = XCTAttachment(data: stream, uniformTypeIdentifier: "public.data")
+                movie.name = dark ? "curl-vertical.pngstream" : "curl-horizontal.pngstream"
+                movie.lifetime = .keepAlways
+                add(movie)
+                continue
+            }
+            XCTAssertTrue(frames.first == frames.last)
+            XCTAssertTrue(frames[1] != frames[2] && frames[2] != frames[3])
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            let strip = UIGraphicsImageRenderer(size: CGSize(width: size.width * CGFloat(images.count), height: size.height),
+                                               format: format).image { _ in
+                for (index, image) in images.enumerated() {
+                    let point = CGPoint(x: size.width * CGFloat(index), y: 0)
+                    destination.draw(at: point)
+                    image.draw(at: point)
+                }
+            }
+            let attachment = XCTAttachment(image: strip)
+            attachment.name = dark ? "Metal-vertical-rtl" : "Metal-illustrated-ltr"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+}
+#endif

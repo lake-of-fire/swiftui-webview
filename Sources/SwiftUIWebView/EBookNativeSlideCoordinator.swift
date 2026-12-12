@@ -2082,6 +2082,70 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
     let edgeShadowView = SlideEdgeShadowView()
     let spinnerView = UIActivityIndicatorView(style: .medium)
 
+#if DEBUG
+    weak var curlTouch: PassiveSlideTouchTrackerGestureRecognizer?
+    private(set) var curlSurface: EBookCurlSurface?
+    private var visibleCurlPose: (progress: Double, direction: Int, reading: EBookSlideReadingDirection, kind: EBookSlideKind)?
+    private(set) var curlRenderer: CurlRenderer?
+    var curlEnabled = EBookPageCurlPreference.isEnabled {
+        didSet {
+            if !curlEnabled { curlRenderer = nil }
+        }
+    }
+
+    func prepareCurlRenderer() -> CurlRenderer? {
+        guard curlEnabled, !UIAccessibility.isReduceMotionEnabled else { return nil }
+        if curlRenderer == nil { curlRenderer = CurlRenderer() }
+        return curlRenderer
+    }
+
+    private func endCurl() {
+        curlSurface?.removeFromSuperview()
+        curlSurface = nil
+        visibleCurlPose = nil
+    }
+
+    // A fenced replacement can arrive with the finger stationary. Repaint
+    // the displayed pose even if there is no subsequent gesture sample.
+    private func refreshCurl(replacing image: UIImage? = nil) {
+        guard let curlSurface else { return }
+        let pose = visibleCurlPose
+        if let image, !curlSurface.replacePage(image) {
+            endCurl()
+            if pose != nil {
+                overSheetView.isHidden = false
+                underSheetView.isHidden = false
+            }
+        }
+        if let pose {
+            updatePose(progress: pose.progress, direction: pose.direction, reading: pose.reading, kind: pose.kind)
+        }
+    }
+
+    private func applyCurl(progress: Double, direction: Int, reading: EBookSlideReadingDirection, kind: EBookSlideKind) -> Bool {
+        guard let curlSurface else { return false }
+        let amount = direction > 0 ? progress : 1 - progress
+        if curlTouch?.hasActiveTouch == true, let touch = curlTouch {
+            curlSurface.currentY = touch.latestY
+        }
+        if amount > 0 && amount < 1 {
+            guard curlSurface.draw(amount: amount, rtl: reading == .rtl) else {
+                endCurl()
+                overSheetView.isHidden = false
+                underSheetView.isHidden = false
+                return false
+            }
+            visibleCurlPose = (progress, direction, reading, kind)
+        } else {
+            visibleCurlPose = nil
+            curlSurface.isHidden = true
+        }
+        overSheetView.isHidden = amount > 0
+        underSheetView.isHidden = amount <= 0
+        return true
+    }
+#endif
+
     private var spinnerHostSheet: SlideSheetLayerView?
     private var slideLayersActive = false
     private var isUnderSheetTransparentForLiveWebView = false
@@ -2276,6 +2340,24 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
             setNeedsLayout()
             layoutIfNeeded()
         }
+#if DEBUG
+        endCurl()
+        if kind != .rubberBand, let image = overSheetView.imageView.image,
+           let renderer = prepareCurlRenderer() {
+            let touch = curlTouch
+            let y = touch?.hasActiveTouch == true ? touch?.startY : touch?.recentEndedTouch()?.startY
+            if let surface = EBookCurlSurface(bounds: bounds, renderer: renderer, image: image,
+                                              paper: rgba, startY: y ?? bounds.height * 0.5) {
+                overSheetView.transform = .identity
+                underSheetView.transform = .identity
+                overSheetView.setOverlayAlphas(lift: 0, shade: 0)
+                underSheetView.setOverlayAlphas(lift: 0, shade: 0)
+                edgeShadowView.isHidden = true
+                insertSubview(surface, aboveSubview: overSheetView)
+                curlSurface = surface
+            }
+        }
+#endif
     }
 
     func setChromeLabels(
@@ -2294,6 +2376,10 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
             underSheetView.applyLabels(current)
             overSheetView.applyLabels(neighbor)
         }
+#if DEBUG
+        curlSurface?.updateLabels(from: overSheetView)
+        refreshCurl()
+#endif
     }
 
     func updateNeighborChromeLabels(
@@ -2305,6 +2391,10 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
             underSheetView.applyLabels(neighbor)
         } else {
             overSheetView.applyLabels(neighbor)
+#if DEBUG
+            curlSurface?.updateLabels(from: overSheetView)
+            refreshCurl()
+#endif
         }
     }
 
@@ -2325,6 +2415,12 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         guard width > 0 else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+#if DEBUG
+        if applyCurl(progress: progress, direction: direction, reading: reading, kind: kind) {
+            CATransaction.commit()
+            return
+        }
+#endif
         if kind == .rubberBand {
             let offsetX = EBookSlideGeometry.edgeRubberBandOffset(
                 value: progress,
@@ -2412,6 +2508,9 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
             underSheetView.updateImage(image)
         } else {
             overSheetView.updateImage(image)
+#if DEBUG
+            refreshCurl(replacing: image)
+#endif
         }
     }
 
@@ -2426,6 +2525,9 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
     }
 
     func lockCommittedCover(direction: Int) {
+#if DEBUG
+        endCurl()
+#endif
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         edgeShadowView.setOpacityFactor(0)
@@ -2450,6 +2552,9 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
     }
 
     func hideSlideLayers() {
+#if DEBUG
+        endCurl()
+#endif
         slideLayersActive = false
         isUnderSheetTransparentForLiveWebView = false
         currentPaperLiftMax = 0
@@ -3940,6 +4045,22 @@ final class EBookNativeSlideCoordinator {
         self.host = host
         self.overlayView = overlayView
         self.touchTracker = touchTracker
+#if DEBUG
+        if let overlay = overlayView as? SlideTransitionOverlayView {
+            overlay.curlTouch = touchTracker
+            notificationTokens.append(NotificationCenter.default.addObserver(
+                forName: UserDefaults.didChangeNotification, object: UserDefaults.standard, queue: .main
+            ) { [weak self, weak overlay] _ in
+                Task { @MainActor in
+                    guard let self, let overlay, overlay.curlEnabled != EBookPageCurlPreference.isEnabled else { return }
+                    overlay.curlEnabled = EBookPageCurlPreference.isEnabled
+                    if let state = self.knownState {
+                        self.prepareCurlWindow(around: state.pageIndex, context: state.context)
+                    }
+                }
+            })
+        }
+#endif
 
         touchTracker.onTouchesBegan = { [weak self] in
             self?.handleTouchesBegan()
@@ -4087,6 +4208,9 @@ final class EBookNativeSlideCoordinator {
     }
 
     private func cancelDisplayPreparationTasks() {
+#if DEBUG && os(iOS)
+        (overlayView as? SlideTransitionOverlayView)?.curlRenderer?.textures.discard()
+#endif
         for task in displayPreparationTasks.values {
             task.cancel()
         }
@@ -4095,6 +4219,9 @@ final class EBookNativeSlideCoordinator {
     }
 
     private func cancelDisplayPreparationTasks(for entryIDs: [UInt64]) {
+#if DEBUG && os(iOS)
+        (overlayView as? SlideTransitionOverlayView)?.curlRenderer?.textures.discard(entryIDs)
+#endif
         for entryID in entryIDs {
             displayPreparationTasks.removeValue(forKey: entryID)?.cancel()
             preparedDisplayEntryIDs.remove(entryID)
@@ -4194,10 +4321,23 @@ final class EBookNativeSlideCoordinator {
         }
     }
 
+#if DEBUG && os(iOS)
+    private func prepareCurlWindow(around page: Int, context: EBookSlideSnapshotContext) {
+        guard let renderer = (overlayView as? SlideTransitionOverlayView)?.prepareCurlRenderer() else { return }
+        let entries = ringBuffer.entriesWithin(radius: 1, of: page, context: context)
+        for entry in entries where preparedDisplayEntryIDs.contains(entry.entryID) {
+            renderer.textures.prepare(entry.image, entryID: entry.entryID)
+        }
+    }
+#endif
+
     private func prepareNearWindowEntriesForDisplay(
         around anchorPage: Int,
         context: EBookSlideSnapshotContext
     ) {
+#if DEBUG && os(iOS)
+        prepareCurlWindow(around: anchorPage, context: context)
+#endif
 #if os(iOS)
         let radius = EBookSlideSnapshotRingBuffer<WebViewSnapshotPlatformImage>.displayPreparationRadius
         let nearEntries = ringBuffer.entriesWithin(radius: radius, of: anchorPage, context: context)
@@ -6722,6 +6862,9 @@ final class EBookNativeSlideCoordinator {
 
         // Cross-chapter commit: keep native spinner card covering webView while chapter loads & settles.
         session.enterCovering(isCrossChapter: true)
+#if DEBUG && os(iOS)
+        lastCoverLockedAt = CACurrentMediaTime()
+#endif
         activeSession = session
         overlayView.lockCommittedCover(direction: session.direction)
         purgeRingBuffer()
@@ -7397,6 +7540,11 @@ final class EBookNativeSlideCoordinator {
             if !keepSlideLayersUntilPeekRestore {
                 if let endedSession, endedSession.covering {
                     let coverMs = lastCoverLockedAt > 0 ? Int((CACurrentMediaTime() - lastCoverLockedAt) * 1000.0) : -1
+#if DEBUG && os(iOS)
+                    if (overlayView as? SlideTransitionOverlayView)?.curlEnabled == true {
+                        os_signpost(.event, log: CurlMetrics.log, name: "Destination synchronization", "%d ms", coverMs)
+                    }
+#endif
                     Self.trace("overlayHide seq=\(endedSession.seq) p->\(endedSession.targetPage) coverHoldMs=\(coverMs) nbrWasNil=\(endedSession.destinationImage == nil)")
                 }
                 lastCoverLockedAt = 0
@@ -7613,6 +7761,12 @@ final class EBookNativeSlideCoordinator {
                 expectedEntryID: entryID
             ) == true {
                 self?.preparedDisplayEntryIDs.insert(entryID)
+#if DEBUG
+                if let self, let state = self.knownState, key.context == state.context,
+                   abs(key.pageIndex - state.pageIndex) <= 1 {
+                    self.prepareCurlWindow(around: state.pageIndex, context: state.context)
+                }
+#endif
             }
         }
 #endif
@@ -7628,6 +7782,11 @@ final class EBookNativeSlideCoordinator {
         let configuration = WKSnapshotConfiguration()
         configuration.rect = webView.bounds
         configuration.afterScreenUpdates = true
+#if DEBUG && os(iOS)
+        let captureID = OSSignpostID(log: CurlMetrics.log)
+        os_signpost(.begin, log: CurlMetrics.log, name: "Snapshot", signpostID: captureID)
+        defer { os_signpost(.end, log: CurlMetrics.log, name: "Snapshot", signpostID: captureID) }
+#endif
         let rawImage: WebViewSnapshotPlatformImage? = await withCheckedContinuation { continuation in
             webView.takeSnapshot(with: configuration) { image, error in
 #if DEBUG
