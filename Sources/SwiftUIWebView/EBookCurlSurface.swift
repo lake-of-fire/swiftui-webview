@@ -13,11 +13,9 @@ final class EBookCurlSurface: UIView {
     private let renderer: CurlRenderer
     private let paper: SIMD4<Float>
     private let startY: CGFloat
-    private let started = CACurrentMediaTime()
     private var page: MTLTexture
     private var labels: MTLTexture?
     private var labelBounds = SIMD4<Float>.zero
-    private var firstFrame = true
     private var previousTime: CFTimeInterval = 0
     var currentY: CGFloat
     // Tests can observe actual submissions without running another render loop.
@@ -78,6 +76,7 @@ final class EBookCurlSurface: UIView {
     }
 
     func draw(amount: Double, rtl: Bool, incoming: Bool = false) -> Bool {
+        let firstRequest = previousTime == 0 ? CACurrentMediaTime() : nil
         let fold = CurlFold(size: bounds.size, amount: amount, startY: startY, currentY: currentY, incoming: incoming)
         let frame = CurlRenderer.Frame(
             geometry: SIMD4(fold.normal.x, fold.normal.y, fold.tangent, fold.radius),
@@ -97,15 +96,18 @@ final class EBookCurlSurface: UIView {
             os_signpost(.event, log: CurlMetrics.log, name: "Frame interval", "%.2f ms", (now - previousTime) * 1000)
         }
         previousTime = now
-        if firstFrame {
-            firstFrame = false
+        if let requested = firstRequest {
 #if targetEnvironment(simulator)
-            buffer.addCompletedHandler { [started] _ in
-                os_signpost(.event, log: CurlMetrics.log, name: "First GPU completion (simulator)", "%.2f ms", (CACurrentMediaTime() - started) * 1000)
+            buffer.addCompletedHandler { _ in
+                os_signpost(.event, log: CurlMetrics.log, name: "First GPU completion (simulator)", "%.2f ms", (CACurrentMediaTime() - requested) * 1000)
             }
 #else
-            drawable.addPresentedHandler { [started] drawable in
-                os_signpost(.event, log: CurlMetrics.log, name: "First frame", "%.2f ms", (drawable.presentedTime - started) * 1000)
+            drawable.addPresentedHandler { drawable in
+                guard drawable.presentedTime >= requested else {
+                    os_signpost(.event, log: CurlMetrics.log, name: "First drawable dropped")
+                    return
+                }
+                os_signpost(.event, log: CurlMetrics.log, name: "First frame", "%.2f ms", (drawable.presentedTime - requested) * 1000)
             }
 #endif
         }

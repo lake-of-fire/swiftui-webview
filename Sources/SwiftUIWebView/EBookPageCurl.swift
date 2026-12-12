@@ -261,7 +261,9 @@ final class CurlRenderer {
                                  texture2d<float> page [[texture(0)]], texture2d<float> labels [[texture(1)]]) {
         float2 size = u.viewport.xy;
         float px = u.viewport.w;
-        float2 p = position.xy * px;
+        // WebKit rounds each snapshot dimension independently. Map both
+        // axes back to points so the bottom margin stays aligned.
+        float2 p = position.xy * (size / float2(page.get_width(), page.get_height()));
         if (u.viewport.z < 0) p.x = size.x - p.x;
         float2 n = u.geometry.xy;
         float r = u.geometry.w;
@@ -283,6 +285,11 @@ final class CurlRenderer {
         face *= 1.0 - 0.23 * bend - (0.12 + light * 0.17) * cast;
         float3 bleed = mix(u.paper.rgb, ink(back, u, page, labels), 0.085 + 0.075 * light);
         float3 reverse = bleed * (0.975 - 0.29 * bend) + (0.019 + light * 0.08) * sin(2.0 * arc);
+        // A shadow alone cannot separate two black sheets. Give the reverse
+        // face a low reflected light and pick out the free edge in pixels.
+        float dark = 1.0 - smoothstep(0.015, 0.23, light);
+        float rim = 1.0 - smoothstep(0.0, 1.5 * px, backEdge);
+        reverse += dark * (0.038 + 0.035 * sin(2.0 * arc) + 0.028 * bend + 0.075 * rim);
         float4 sheet = mix(mix(below, float4(face, 1), frontCoverage), float4(reverse, 1), backCoverage);
         return mix(below, sheet, edge);
     }

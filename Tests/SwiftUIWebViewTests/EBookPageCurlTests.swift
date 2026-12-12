@@ -133,6 +133,61 @@ final class EBookPageCurlTests: XCTestCase {
     }
 
     @MainActor
+    func testReverseFaceKeepsBlackPaperVisibleAndTintedPaperWarmInBothDirections() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal unavailable") }
+        let renderer = try XCTUnwrap(CurlRenderer())
+        let width = 160, height = 100
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false
+        )
+        descriptor.storageMode = .shared
+        descriptor.usage = .renderTarget
+        let target = try XCTUnwrap(renderer.device.makeTexture(descriptor: descriptor))
+        for rtl in [false, true] {
+            let image = UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format).image { ctx in
+                UIColor.black.setFill()
+                ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+                // A single off-centre white mark must bleed through on the reflected side.
+                UIColor.white.setFill()
+                ctx.fill(CGRect(x: rtl ? 24 : 130, y: 0, width: 6, height: height))
+            }
+            let page = try XCTUnwrap(renderer.textures.load(image))
+            for dark in [true, false] {
+                let frame = CurlRenderer.Frame(
+                    geometry: SIMD4(1, 0, 90, 12), viewport: SIMD4(160, 100, rtl ? -1 : 1, 1),
+                    paper: dark ? .zero : SIMD4(0.9, 0.73, 0.45, 0.75), chrome: .zero
+                )
+                let command = try XCTUnwrap(renderer.encode(page: page, labels: nil, frame: frame, target: target))
+                command.commit()
+                command.waitUntilCompleted()
+                XCTAssertEqual(command.status, .completed)
+                func pixel(_ x: Int) -> SIMD4<UInt8> {
+                    var bgra = SIMD4<UInt8>.zero
+                    target.getBytes(&bgra, bytesPerRow: 4,
+                                    from: MTLRegionMake2D(rtl ? width - 1 - x : x, 50, 1, 1), mipmapLevel: 0)
+                    return bgra
+                }
+                // On the flat back, source x = 2 * tangent + pi * radius - screen x.
+                let back = pixel(72)
+                XCTAssertEqual(back.w, 255)
+                XCTAssertGreaterThan(pixel(85).y, back.y)
+                XCTAssertLessThan(pixel(140).w, 16)
+                if dark {
+                    XCTAssertGreaterThan(back.y, pixel(10).y)
+                    XCTAssertGreaterThan(pixel(58).y, back.y)
+                    XCTAssertLessThan(pixel(85).y, 50)
+                } else {
+                    XCTAssertGreaterThan(back.z, back.y)
+                    XCTAssertGreaterThan(back.y, back.x)
+                }
+            }
+        }
+    }
+
+    @MainActor
     func testMetalCurlReferenceFrames() throws {
         try render(samples: PageCurlFixtures.samples, recordMotion: false)
     }
