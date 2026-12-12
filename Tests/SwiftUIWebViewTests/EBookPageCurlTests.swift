@@ -148,11 +148,11 @@ final class EBookPageCurlTests: XCTestCase {
         let target = try XCTUnwrap(renderer.device.makeTexture(descriptor: descriptor))
         for rtl in [false, true] {
             let image = UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format).image { ctx in
-                UIColor.black.setFill()
-                ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+                ctx.cgContext.setFillColor(UIColor.black.cgColor)
+                ctx.cgContext.fill(CGRect(x: 0, y: 0, width: width, height: height))
                 // A single off-centre white mark must bleed through on the reflected side.
-                UIColor.white.setFill()
-                ctx.fill(CGRect(x: rtl ? 24 : 130, y: 0, width: 6, height: height))
+                ctx.cgContext.setFillColor(UIColor.white.cgColor)
+                ctx.cgContext.fill(CGRect(x: rtl ? 24 : 130, y: 0, width: 6, height: height))
             }
             let page = try XCTUnwrap(renderer.textures.load(image))
             for dark in [true, false] {
@@ -172,13 +172,23 @@ final class EBookPageCurlTests: XCTestCase {
                 }
                 // On the flat back, source x = 2 * tangent + pi * radius - screen x.
                 let back = pixel(72)
+                let mark = pixel(85)
+                let evidence = XCTAttachment(string: """
+                Image bits per pixel \(image.cgImage?.bitsPerPixel ?? 0), Metal format \(page.pixelFormat.rawValue)
+                BGRA back \(back), reflected mark \(mark), free edge \(pixel(58))
+                """)
+                evidence.name = "Reverse ink, rtl \(rtl), dark \(dark)"
+                evidence.lifetime = .keepAlways
+                add(evidence)
                 XCTAssertEqual(back.w, 255)
-                XCTAssertGreaterThan(pixel(85).y, back.y)
+                XCTAssertGreaterThan(mark.y, back.y)
                 XCTAssertLessThan(pixel(140).w, 16)
                 if dark {
                     XCTAssertGreaterThan(back.y, pixel(10).y)
                     XCTAssertGreaterThan(pixel(58).y, back.y)
-                    XCTAssertLessThan(pixel(85).y, 50)
+                    XCTAssertLessThan(mark.y, 50)
+                    XCTAssertEqual(mark.x, mark.y)
+                    XCTAssertEqual(mark.y, mark.z)
                 } else {
                     XCTAssertGreaterThan(back.z, back.y)
                     XCTAssertGreaterThan(back.y, back.x)
