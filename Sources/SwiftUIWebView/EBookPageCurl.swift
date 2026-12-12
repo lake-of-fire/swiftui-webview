@@ -45,6 +45,12 @@ struct CurlFold {
 // An evicted upload cannot publish into a replacement, even for the same page.
 @MainActor
 final class CurlTextures {
+    // The loader has finished writing before its callback. We only sample
+    // this texture after the handoff, and never expose a writable alias.
+    private struct Upload: @unchecked Sendable {
+        let texture: MTLTexture?
+    }
+
     private struct Slot {
         let image: UIImage
         let entryID: UInt64
@@ -76,12 +82,17 @@ final class CurlTextures {
         let id = OSSignpostID(log: CurlMetrics.log)
         os_signpost(.begin, log: CurlMetrics.log, name: "Texture upload", signpostID: id)
         loader.newTexture(cgImage: cgImage, options: [.SRGB: false]) { [weak self] texture, _ in
+            let upload = Upload(texture: texture)
             os_signpost(.end, log: CurlMetrics.log, name: "Texture upload", signpostID: id)
             Task { @MainActor in
-                guard let self, let slot = slots.firstIndex(where: { $0.entryID == entryID && $0.image === image }) else { return }
-                slots[slot].texture = texture
-                while bytes > Self.byteBudget, !slots.isEmpty { slots.removeFirst() }
-                os_signpost(.event, log: CurlMetrics.log, name: "Resident texture bytes", "%d", bytes)
+                guard let self, let slot = self.slots.firstIndex(where: { $0.entryID == entryID && $0.image === image }) else { return }
+                guard let texture = upload.texture else {
+                    self.slots.remove(at: slot)
+                    return
+                }
+                self.slots[slot].texture = texture
+                while self.bytes > Self.byteBudget, !self.slots.isEmpty { self.slots.removeFirst() }
+                os_signpost(.event, log: CurlMetrics.log, name: "Resident texture bytes", "%d", self.bytes)
             }
         }
     }

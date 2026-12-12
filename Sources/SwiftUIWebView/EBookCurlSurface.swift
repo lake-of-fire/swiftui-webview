@@ -91,9 +91,15 @@ final class EBookCurlSurface: UIView {
         previousTime = now
         if firstFrame {
             firstFrame = false
+#if targetEnvironment(simulator)
+            buffer.addCompletedHandler { [started] _ in
+                os_signpost(.event, log: CurlMetrics.log, name: "First GPU completion (simulator)", "%.2f ms", (CACurrentMediaTime() - started) * 1000)
+            }
+#else
             drawable.addPresentedHandler { [started] drawable in
                 os_signpost(.event, log: CurlMetrics.log, name: "First frame", "%.2f ms", (drawable.presentedTime - started) * 1000)
             }
+#endif
         }
         buffer.present(drawable)
         buffer.commit()

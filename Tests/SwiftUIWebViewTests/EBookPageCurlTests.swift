@@ -43,6 +43,33 @@ final class EBookPageCurlTests: XCTestCase {
 
     @MainActor
     func testMetalCurlReferenceFrames() throws {
+        try render(samples: PageCurlFixtures.samples, recordMotion: false)
+    }
+
+    /// Offline visual comparison. Both pages use the same touch trajectory
+    /// and the real spring, including reversal, cancellation, and a fast fling.
+    @MainActor
+    func testCaptureCurlMotion() throws {
+        let fps = 60.0
+        var samples = [(progress: Double, grabY: Double)]()
+        for (amount, goal, speed, y) in [(0.25, 0.0, -0.0006, 0.1), (0.58, 1.0, 0.0017, 0.9)] {
+            let duration = EBookSlideGeometry.settleDurationMs(start: amount, end: goal, velocity: speed)
+            for i in 0..<48 {
+                let t = Double(i) / 48
+                let progress = amount * (goal == 0 ? sin(t * 2.1) / sin(2.1) : t * t * (2 - t))
+                samples.append((progress, y))
+            }
+            for i in 0...Int(ceil(duration * fps / 1000)) {
+                let t = Double(i) * 1000 / (fps * duration)
+                samples.append((EBookSlideGeometry.settleProgress(t: t, start: amount, end: goal,
+                                                                   velocity: speed, duration: duration), y))
+            }
+        }
+        try render(samples: samples, recordMotion: true)
+    }
+
+    @MainActor
+    private func render(samples: [(progress: Double, grabY: Double)], recordMotion: Bool) throws {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal unavailable") }
         let renderer = try XCTUnwrap(CurlRenderer())
         for dark in [false, true] {
@@ -58,7 +85,7 @@ final class EBookPageCurlTests: XCTestCase {
             let target = try XCTUnwrap(renderer.device.makeTexture(descriptor: descriptor))
             var images = [UIImage]()
             var frames = [Data]()
-            for sample in PageCurlFixtures.samples {
+            for sample in samples {
                 let y = sample.grabY * size.height
                 let fold = CurlFold(size: size, amount: sample.progress, startY: y, currentY: y)
                 let frame = CurlRenderer.Frame(
@@ -82,7 +109,29 @@ final class EBookPageCurlTests: XCTestCase {
                     bitsPerPixel: 32, bytesPerRow: target.width * 4, space: CGColorSpaceCreateDeviceRGB(),
                     bitmapInfo: bitmap, provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent))
                 images.append(UIImage(cgImage: cg))
-                frames.append(data)
+                if !recordMotion { frames.append(data) }
+            }
+            if recordMotion {
+                var stream = Data()
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = 1
+                format.opaque = true
+                let rasterizer = UIGraphicsImageRenderer(size: size, format: format)
+                for (sample, image) in zip(samples, images) {
+                    try autoreleasepool {
+                        let composite = rasterizer.image { _ in
+                            destination.draw(at: .zero)
+                            if sample.progress <= 0 { original.draw(at: .zero) }
+                            else if sample.progress < 1 { image.draw(at: .zero) }
+                        }
+                        stream.append(try XCTUnwrap(composite.pngData()))
+                    }
+                }
+                let movie = XCTAttachment(data: stream, uniformTypeIdentifier: "public.data")
+                movie.name = dark ? "curl-vertical.pngstream" : "curl-horizontal.pngstream"
+                movie.lifetime = .keepAlways
+                add(movie)
+                continue
             }
             XCTAssertTrue(frames.first == frames.last)
             XCTAssertTrue(frames[1] != frames[2] && frames[2] != frames[3])
