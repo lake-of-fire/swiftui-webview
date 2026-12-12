@@ -6,8 +6,16 @@ import WebKit
 extension WebViewCoordinator: UIScrollViewDelegate {
     public func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         guard let webView = navigator.webView, webView.scrollView === scrollView else { return }
-        navigator.scrollViewSuppressingNavigationReveal = nil
+        navigator.navigationScrollGesture = nil
         let ownsCallback = beginScrollCallback(for: webView)
+        let startOffset = scrollView.contentOffset
+        let shouldDeferHide = shouldSuppressNativeDownwardNavigationHide?() == true
+        guard ownsCallback() else { return }
+        if let document = captureDocumentCallbackContext(for: webView) {
+            navigator.navigationScrollGesture = WebViewNavigator.NavigationScrollGesture(
+                coordinator: self, document: document, startOffset: startOffset, defersHide: shouldDeferHide
+            )
+        }
         publishScrollBottomState(for: scrollView)
         guard ownsCallback() else { return }
         lastContentOffset = scrollView.contentOffset
@@ -15,26 +23,111 @@ extension WebViewCoordinator: UIScrollViewDelegate {
         refreshNavigationScrollSemantics(scrollView)
     }
 
+    public func scrollViewWillEndDragging(
+        _ scrollView: UIScrollView,
+        withVelocity _: CGPoint,
+        targetContentOffset: UnsafeMutablePointer<CGPoint>
+    ) {
+        guard let webView = navigator.webView, webView.scrollView === scrollView,
+              let drag = ownedNavigationScrollGesture, drag.defersHide else { return }
+
+        let projectedTargetY = targetContentOffset.pointee.y
+        guard projectedTargetY.isFinite else { return }
+
+        // The native projection can veto a hide if momentum will reach the end.
+        // Measure the downward travel only at settlement, using the actual offset.
+        let offsets = verticalScrollOffsets(in: scrollView)
+        let projectedBottom = Self.verticalScrollOffsetIsAtEnd(projectedTargetY, offsets: offsets)
+        drag.projectsShortOfBottom = !projectedBottom
+    }
+
     public func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
         guard let webView = navigator.webView, webView.scrollView === scrollView else { return }
-        navigator.scrollViewSuppressingNavigationReveal = nil
-        let ownsCallback = beginScrollCallback(for: webView)
-        publishScrollBottomState(for: scrollView)
-        guard ownsCallback() else { return }
-        guard !decelerate else { return }
-        accumulatedScrollOffset = 0
-        lastContentOffset = scrollView.contentOffset
-        refreshPaginationReadback(reason: "scroll.endDrag")
+        let gesture = ownedNavigationScrollGesture
+        if decelerate {
+            gesture?.awaitsDeceleration = true
+            _ = beginScrollCallback(for: webView)
+            publishScrollBottomState(for: scrollView)
+        } else {
+            finishScrollGesture(for: webView, reason: "scroll.endDrag", completingGesture: gesture)
+        }
     }
 
     public func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
         guard let webView = navigator.webView, webView.scrollView === scrollView else { return }
+        let gesture = ownedNavigationScrollGesture
+        finishScrollGesture(
+            for: webView,
+            reason: "scroll.endDecelerating",
+            completingGesture: gesture?.awaitsDeceleration == true ? gesture : nil
+        )
+    }
+
+    private var ownedNavigationScrollGesture: WebViewNavigator.NavigationScrollGesture? {
+        guard let gesture = navigator.navigationScrollGesture,
+              gesture.coordinator === self, gesture.isCurrent else { return nil }
+        return gesture
+    }
+
+    private func finishScrollGesture(
+        for webView: WKWebView,
+        reason: String,
+        completingGesture: WebViewNavigator.NavigationScrollGesture?
+    ) {
+        defer {
+            // Bottom publication can reenter and start another gesture.
+            if let completingGesture, navigator.navigationScrollGesture === completingGesture {
+                navigator.navigationScrollGesture = nil
+            }
+        }
+        let scrollView = webView.scrollView
         let ownsCallback = beginScrollCallback(for: webView)
+        let ownsSettlement = navigationCallbackFence(for: webView)
         publishScrollBottomState(for: scrollView)
+        // A nested scroll sample can supersede offset bookkeeping without
+        // invalidating the same drag's one settlement.
+        if let gesture = completingGesture, gesture === ownedNavigationScrollGesture,
+           gesture.defersHide, gesture.projectsShortOfBottom, navigationScrollAxis == .vertical,
+           !currentHideNavigationDueToScroll, ownsSettlement(),
+           Self.shouldHideNavigationAfterVerticalDrag(
+               from: gesture.startOffset, to: scrollView.contentOffset, offsets: verticalScrollOffsets(in: scrollView)
+           ),
+           shouldSuppressNativeDownwardNavigationHide?() == true,
+           gesture === ownedNavigationScrollGesture, ownsSettlement() {
+            navigator.navigationScrollGesture = nil
+            withAnimation(.easeIn(duration: 0.3)) {
+                setHideNavigationDueToScroll(true)
+            }
+        }
         guard ownsCallback() else { return }
         accumulatedScrollOffset = 0
         lastContentOffset = scrollView.contentOffset
-        refreshPaginationReadback(reason: "scroll.endDecelerating")
+        refreshPaginationReadback(reason: reason)
+    }
+
+    private func verticalScrollOffsets(in scrollView: UIScrollView) -> ClosedRange<CGFloat> {
+        let minimum = -scrollView.adjustedContentInset.top
+        let maximum = max(
+            minimum,
+            scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom
+        )
+        return minimum...maximum
+    }
+
+    static func shouldHideNavigationAfterVerticalDrag(
+        from start: CGPoint,
+        to destination: CGPoint,
+        offsets: ClosedRange<CGFloat>
+    ) -> Bool {
+        guard !verticalScrollOffsetIsAtEnd(destination.y, offsets: offsets) else { return false }
+        let startY = min(max(start.y, offsets.lowerBound), offsets.upperBound)
+        let destinationY = min(max(destination.y, offsets.lowerBound), offsets.upperBound)
+        let downwardTravel = destinationY - startY
+        return downwardTravel > 24 && downwardTravel >= abs(destination.x - start.x)
+    }
+
+    private static func verticalScrollOffsetIsAtEnd(_ offset: CGFloat, offsets: ClosedRange<CGFloat>) -> Bool {
+        offsets.upperBound - offsets.lowerBound <= 1 || offset >= offsets.upperBound - 2
     }
 
     public func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
@@ -62,7 +155,10 @@ extension WebViewCoordinator: UIScrollViewDelegate {
 
         if abs(accumulatedScrollOffset) >= threshold {
             let newValue = accumulatedScrollOffset > 0
-            if newValue != currentHideNavigationDueToScroll,
+            let deferHide = newValue && navigationScrollAxis == .vertical
+                && shouldSuppressNativeDownwardNavigationHide?() == true
+            guard ownsCallback() else { return }
+            if !deferHide, newValue != currentHideNavigationDueToScroll,
                navigator.allowsScrollDrivenNavigationVisibility(newValue, for: scrollView) {
 #if DEBUG
                 debugPrint(
@@ -227,13 +323,7 @@ extension WebViewCoordinator: UIScrollViewDelegate {
         let isAtEnd: Bool
         switch navigationScrollAxis {
         case .vertical:
-            let minimumOffset = -scrollView.adjustedContentInset.top
-            let maximumOffset = max(
-                minimumOffset,
-                scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom
-            )
-            isAtEnd = maximumOffset - minimumOffset <= 1
-                || scrollView.contentOffset.y >= maximumOffset - 2
+            isAtEnd = Self.verticalScrollOffsetIsAtEnd(scrollView.contentOffset.y, offsets: verticalScrollOffsets(in: scrollView))
         case .horizontal:
             let minimumOffset = -scrollView.adjustedContentInset.left
             let maximumOffset = max(

@@ -309,22 +309,28 @@ final class WebViewScrollOwnershipTests: XCTestCase {
         navigator.suppressNavigationRevealForCurrentDrag()
         XCTAssertTrue(navigator.allowsScrollDrivenNavigationVisibility(false, for: scrollView))
 
-        navigator.scrollViewSuppressingNavigationReveal = scrollView
+        coordinator.webView(view, didCommit: nil)
+        coordinator.scrollViewWillBeginDragging(scrollView)
+        navigator.suppressNavigationRevealForCurrentDrag()
         XCTAssertFalse(navigator.allowsScrollDrivenNavigationVisibility(false, for: scrollView))
         XCTAssertTrue(navigator.allowsScrollDrivenNavigationVisibility(true, for: scrollView))
         coordinator.scrollViewDidEndDragging(unrelatedScrollView, willDecelerate: false)
         XCTAssertFalse(navigator.allowsScrollDrivenNavigationVisibility(false, for: scrollView))
         coordinator.scrollViewDidEndDragging(scrollView, willDecelerate: true)
+        XCTAssertFalse(navigator.allowsScrollDrivenNavigationVisibility(false, for: scrollView))
+        coordinator.scrollViewDidEndDecelerating(scrollView)
         XCTAssertTrue(navigator.allowsScrollDrivenNavigationVisibility(false, for: scrollView))
 
-        navigator.scrollViewSuppressingNavigationReveal = scrollView
+        coordinator.scrollViewWillBeginDragging(scrollView)
+        navigator.suppressNavigationRevealForCurrentDrag()
         coordinator.scrollViewWillBeginDragging(scrollView)
         XCTAssertTrue(navigator.allowsScrollDrivenNavigationVisibility(false, for: scrollView))
-        navigator.scrollViewSuppressingNavigationReveal = scrollView
+        navigator.suppressNavigationRevealForCurrentDrag()
         coordinator.webView(view, didCommit: nil)
         XCTAssertTrue(navigator.allowsScrollDrivenNavigationVisibility(false, for: scrollView))
 
-        navigator.scrollViewSuppressingNavigationReveal = scrollView
+        coordinator.scrollViewWillBeginDragging(scrollView)
+        navigator.suppressNavigationRevealForCurrentDrag()
         navigator.webView = WKWebView(frame: view.frame, configuration: WKWebViewConfiguration())
         XCTAssertTrue(navigator.allowsScrollDrivenNavigationVisibility(false, for: scrollView))
     }

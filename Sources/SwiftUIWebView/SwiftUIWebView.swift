@@ -3085,6 +3085,7 @@ public class WebViewCoordinator: NSObject {
     var makeOpenPanel: @MainActor () -> NSOpenPanel = { NSOpenPanel() }
 #endif
     var onScrollBottomStateChanged: (@MainActor (Bool) -> Void)?
+    var shouldSuppressNativeDownwardNavigationHide: (@MainActor @Sendable () -> Bool)?
     var messageHandlers: WebViewMessageHandlers
     var messageHandlerNames: [String] {
         messageHandlers.handlers.keys.map { $0 }
@@ -3403,6 +3404,7 @@ public class WebViewCoordinator: NSObject {
         onURLChanged: ((WebViewState) -> Void)? = nil,
         onNavigationAction: ((WKNavigationAction) async -> WKNavigationActionPolicy?)? = nil,
         onScrollBottomStateChanged: (@MainActor (Bool) -> Void)? = nil,
+        shouldSuppressNativeDownwardNavigationHide: (@MainActor @Sendable () -> Bool)? = nil,
         hideNavigationDueToScroll: Binding<Bool>,
         textSelection: Binding<String?>
     ) {
@@ -3419,6 +3421,7 @@ public class WebViewCoordinator: NSObject {
         self.onURLChanged = onURLChanged
         self.onNavigationAction = onNavigationAction
         self.onScrollBottomStateChanged = onScrollBottomStateChanged
+        self.shouldSuppressNativeDownwardNavigationHide = shouldSuppressNativeDownwardNavigationHide
         self.hideNavigationDueToScroll = hideNavigationDueToScroll
         self.mirroredHideNavigationDueToScroll = hideNavigationDueToScroll.wrappedValue
         self.textSelection = textSelection
@@ -3511,7 +3514,7 @@ public class WebViewCoordinator: NSObject {
 #if os(iOS)
         initialScrollBottomPublication?.rendererWaitState = .retired
         initialScrollBottomPublication = nil
-        navigator.scrollViewSuppressingNavigationReveal = nil
+        navigator.navigationScrollGesture = nil
 #endif
         trustedUserActionAdmissions.invalidateAll()
         cancelPendingWebViewDocumentCallbackTasks(&pendingDocumentCallbackTasks)
@@ -3597,7 +3600,7 @@ public class WebViewCoordinator: NSObject {
     /// source, document, or caller. Retain the native receipt's existing owner
     /// through those publication boundaries, including inactive error contexts.
     @MainActor
-    private func navigationCallbackFence(for sourceWebView: WKWebView) -> @MainActor () -> Bool {
+    internal func navigationCallbackFence(for sourceWebView: WKWebView) -> @MainActor () -> Bool {
         let generation = documentCallbackGeneration
         let binding = javaScriptBindingToken(for: sourceWebView)
         let callerGeneration = scriptCallerReplacementGeneration
@@ -4737,6 +4740,16 @@ extension WebViewCoordinator: WKScriptMessageHandler {
         } else if message.name == "swiftUIWebViewUnhandledTap" {
             let requestedHideNavigation = (message.body as? [String: Any])?["hideNavigationDueToScroll"] as? Bool
             let isNavigationStateMessage = requestedHideNavigation != nil
+#if os(iOS)
+            if requestedHideNavigation == true,
+               let payload = message.body as? [String: Any],
+               payload["reason"] as? String == "documentScrollDown",
+               payload["inputType"] as? String == "touch",
+               payload["axis"] as? String == "vertical",
+               shouldSuppressNativeDownwardNavigationHide?() == true {
+                return
+            }
+#endif
             if isNavigationStateMessage {
                 lastScrollHideNavigationMessageAt = Date.timeIntervalSinceReferenceDate
             }
@@ -5865,19 +5878,49 @@ extension WebViewCoordinator: WKNavigationDelegate {
 
 public class WebViewNavigator: NSObject, ObservableObject {
 #if os(iOS)
-    @MainActor internal weak var scrollViewSuppressingNavigationReveal: UIScrollView?
+    @MainActor
+    final class NavigationScrollGesture {
+        private(set) weak var coordinator: WebViewCoordinator?
+        private let document: WebViewDocumentCallbackContext
+        private let navigation: NavigationIntent
+        let startOffset: CGPoint
+        let defersHide: Bool
+        var projectsShortOfBottom = false
+        var awaitsDeceleration = false
+        var suppressesReveal = false
 
-    /// A host-driven collapse can suppress native reveal for this drag only.
+        init(coordinator: WebViewCoordinator, document: WebViewDocumentCallbackContext,
+             startOffset: CGPoint, defersHide: Bool) {
+            self.startOffset = startOffset
+            self.defersHide = defersHide
+            self.coordinator = coordinator
+            self.document = document
+            navigation = coordinator.navigator.navigationIntent
+        }
+
+        var isCurrent: Bool {
+            guard let coordinator else { return false }
+            return coordinator.ownsDocumentCallbackContext(document)
+                && coordinator.navigator.isCurrent(navigation)
+        }
+    }
+
+    @MainActor var navigationScrollGesture: NavigationScrollGesture?
+
+    /// Keeps a host-requested collapse through settlement even when WebKit's
+    /// departure message arrives during the transition out of tracking.
     @MainActor
     public func suppressNavigationRevealForCurrentDrag() {
-        guard let scrollView = webView?.scrollView,
-              scrollView.isTracking || scrollView.isDragging else { return }
-        scrollViewSuppressingNavigationReveal = scrollView
+        guard let gesture = navigationScrollGesture, gesture.isCurrent else { return }
+        gesture.suppressesReveal = true
     }
 
     @MainActor
     func allowsScrollDrivenNavigationVisibility(_ hidden: Bool, for scrollView: UIScrollView) -> Bool {
-        hidden || scrollViewSuppressingNavigationReveal !== scrollView
+        guard !hidden, webView?.scrollView === scrollView,
+              let gesture = navigationScrollGesture,
+              gesture.suppressesReveal, gesture.isCurrent else { return true }
+        return false
     }
 #endif
 
@@ -7310,7 +7353,7 @@ public class WebViewNavigator: NSObject, ObservableObject {
         didSet {
 #if os(iOS)
             if oldValue !== webView {
-                scrollViewSuppressingNavigationReveal = nil
+                navigationScrollGesture = nil
             }
 #endif
             // A queued load keeps its identity on first attachment. Detaching
@@ -11349,6 +11392,7 @@ public struct WebView {
     let onURLChanged: ((WebViewState) -> Void)?
     let onNavigationAction: ((WKNavigationAction) async -> WKNavigationActionPolicy?)?
     let onScrollBottomStateChanged: (@MainActor (Bool) -> Void)?
+    let shouldSuppressNativeDownwardNavigationHide: (@MainActor @Sendable () -> Bool)?
     let buildMenu: BuildMenuType?
     @Binding var hideNavigationDueToScroll: Bool
     @Binding var textSelection: String?
@@ -11384,6 +11428,7 @@ public struct WebView {
                 onURLChanged: ((WebViewState) -> Void)? = nil,
                 onNavigationAction: ((WKNavigationAction) async -> WKNavigationActionPolicy?)? = nil,
                 onScrollBottomStateChanged: (@MainActor (Bool) -> Void)? = nil,
+                shouldSuppressNativeDownwardNavigationHide: (@MainActor @Sendable () -> Bool)? = nil,
                 buildMenu: BuildMenuType? = nil,
                 hideNavigationDueToScroll: Binding<Bool> = .constant(false),
                 textSelection: Binding<String?>? = nil,
@@ -11411,6 +11456,7 @@ public struct WebView {
         self.onURLChanged = onURLChanged
         self.onNavigationAction = onNavigationAction
         self.onScrollBottomStateChanged = onScrollBottomStateChanged
+        self.shouldSuppressNativeDownwardNavigationHide = shouldSuppressNativeDownwardNavigationHide
         self.buildMenu = buildMenu
         _hideNavigationDueToScroll = hideNavigationDueToScroll
         _textSelection = textSelection ?? .constant(nil)
@@ -11451,6 +11497,7 @@ public struct WebView {
             onURLChanged: onURLChanged,
             onNavigationAction: onNavigationAction,
             onScrollBottomStateChanged: onScrollBottomStateChanged,
+            shouldSuppressNativeDownwardNavigationHide: shouldSuppressNativeDownwardNavigationHide,
             hideNavigationDueToScroll: $hideNavigationDueToScroll,
             textSelection: $textSelection
         )
@@ -12535,6 +12582,7 @@ extension WebView {
         context.coordinator.onURLChanged = onURLChanged
         context.coordinator.onNavigationAction = onNavigationAction
         context.coordinator.onScrollBottomStateChanged = onScrollBottomStateChanged
+        context.coordinator.shouldSuppressNativeDownwardNavigationHide = shouldSuppressNativeDownwardNavigationHide
 #if os(iOS)
         if let webView = context.coordinator.navigator.webView {
             context.coordinator.installScrollBottomStateObservations(for: webView.scrollView)
