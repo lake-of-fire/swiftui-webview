@@ -1178,6 +1178,14 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         }
     }
 
+    private final class SlideTouchTargetMessageProbe: NSObject, WKScriptMessageHandler {
+        var receive: ((WKScriptMessage) -> Void)?
+
+        func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+            receive?(message)
+        }
+    }
+
     @MainActor
     private final class MockSlideHost: EBookNativeSlideHost {
         let slideWebView: SlideTestWebView
@@ -1209,6 +1217,40 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         func makeSlideDisplayLink(target: Any, selector: Selector) -> CADisplayLink? {
             returnRealDisplayLink ? CADisplayLink(target: target, selector: selector) : nil
         }
+    }
+
+    @MainActor
+    private func sendSlideTouchTarget(
+        _ coordinator: EBookNativeSlideCoordinator,
+        _ webView: EnhancedWKWebView,
+        x: CGFloat,
+        y: CGFloat,
+        startEpochMs: Double,
+        allowLeft: Bool = true,
+        allowRight: Bool = true
+    ) {
+        coordinator.handleMessage([
+            "action": "touchTarget",
+            "x": Double(x),
+            "y": Double(y),
+            "startEpochMs": startEpochMs,
+            "allowLeft": allowLeft,
+            "allowRight": allowRight,
+        ], webView: webView)
+    }
+
+    @MainActor
+    private func beginEligibleSlideTouch(
+        _ tracker: PassiveSlideTouchTrackerGestureRecognizer,
+        _ coordinator: EBookNativeSlideCoordinator,
+        _ webView: EnhancedWKWebView,
+        x: CGFloat,
+        y: CGFloat,
+        timeMs: Double,
+        startUptime: CFTimeInterval
+    ) {
+        tracker.beginSyntheticTouchForTesting(x: x, y: y, timeMs: timeMs, startUptime: startUptime)
+        sendSlideTouchTarget(coordinator, webView, x: x, y: y, startEpochMs: tracker.touchStartEpochMs)
     }
 
     private func makeTestImage(color: UIColor = .systemBlue) -> UIImage {
@@ -1257,7 +1299,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             coordinator.canStartNativeChainedSlideNow(),
             "Idle peek without an active slide session must not hijack touches"
         )
-        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 0, startUptime: 100.0)
+        beginEligibleSlideTouch(tracker, coordinator, host.webView, x: 300, y: 200, timeMs: 0, startUptime: 100.0)
         tracker.moveSyntheticTouchForTesting(x: 240, y: 200, timeMs: 16, nowUptime: 100.016)
         XCTAssertNil(coordinator.activeSessionSeqForTesting)
         tracker.endSyntheticTouchForTesting(x: 220, y: 200, timeMs: 32, nowUptime: 100.032)
@@ -1295,6 +1337,16 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         ], webView: host.webView)
         XCTAssertTrue(coordinator.canStartNativeChainedSlideNow())
 
+        // A nested scroller advertises no page turn. Ignore both a drag and a coalesced release.
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 44, startUptime: 100.044)
+        tracker.moveSyntheticTouchForTesting(x: 240, y: 200, timeMs: 52, nowUptime: 100.052)
+        XCTAssertEqual(coordinator.activeSessionSeqForTesting, 1)
+        tracker.endSyntheticTouchForTesting(x: 220, y: 200, timeMs: 60, nowUptime: 100.060)
+        XCTAssertEqual(coordinator.activeSessionSeqForTesting, 1)
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 68, startUptime: 100.068)
+        tracker.endSyntheticTouchForTesting(x: 200, y: 200, timeMs: 84, nowUptime: 100.084)
+        XCTAssertEqual(coordinator.activeSessionSeqForTesting, 1)
+
         // H1: Zoom > 1.01 must block native chained slide.
         host.slideWebView.setStubZoomScale(1.5)
         XCTAssertFalse(coordinator.canStartNativeChainedSlideNow())
@@ -1302,7 +1354,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertTrue(coordinator.canStartNativeChainedSlideNow())
 
         // H1: Vertical drag latch — moving vertically first latches rejection even if later drifting horizontally.
-        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 100, startUptime: 200.0)
+        beginEligibleSlideTouch(tracker, coordinator, host.webView, x: 300, y: 200, timeMs: 100, startUptime: 200.0)
         tracker.moveSyntheticTouchForTesting(x: 298, y: 214, timeMs: 116, nowUptime: 200.016)
         XCTAssertTrue(tracker.touchRejectedAsVerticalOrDelayed)
         XCTAssertFalse(coordinator.canStartNativeChainedSlideNow())
@@ -1311,7 +1363,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         tracker.endSyntheticTouchForTesting(x: 200, y: 214, timeMs: 148, nowUptime: 200.048)
 
         // H1: Delayed touch (> 0.45s long-press/selection handle drag) latches rejection.
-        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 200, startUptime: 300.0)
+        beginEligibleSlideTouch(tracker, coordinator, host.webView, x: 300, y: 200, timeMs: 200, startUptime: 300.0)
         tracker.moveSyntheticTouchForTesting(x: 260, y: 200, timeMs: 700, nowUptime: 300.50)
         XCTAssertTrue(tracker.touchRejectedAsVerticalOrDelayed)
         XCTAssertFalse(coordinator.canStartNativeChainedSlideNow())
@@ -1319,7 +1371,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         tracker.endSyntheticTouchForTesting(x: 220, y: 200, timeMs: 720, nowUptime: 300.52)
 
         // H4: pendingPurgeAfterActiveSession blocks native chained slide.
-        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 800, startUptime: 400.0)
+        beginEligibleSlideTouch(tracker, coordinator, host.webView, x: 300, y: 200, timeMs: 800, startUptime: 400.0)
         coordinator.invalidateAndPurge(reason: "trackingChange", rescheduleHarvest: true)
         XCTAssertTrue(coordinator.isPendingPurgeAfterActiveSessionForTesting)
         XCTAssertFalse(coordinator.canStartNativeChainedSlideNow())
@@ -1394,7 +1446,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
 
         // M1 + H2: With destinationImage == nil and mismatched knownState (section 1 != section 2),
         // chaining backward MUST NOT fall back to section 1's context/snapshots.
-        tracker.beginSyntheticTouchForTesting(x: 100, y: 200, timeMs: 0, startUptime: 500.0)
+        beginEligibleSlideTouch(tracker, coordinator, host.webView, x: 100, y: 200, timeMs: 0, startUptime: 500.0)
         tracker.moveSyntheticTouchForTesting(x: 180, y: 200, timeMs: 16, nowUptime: 500.016)
         XCTAssertEqual(coordinator.activeSessionSeqForTesting, 5, "Must not borrow old chapter snapshot or slide blank-on-blank")
         tracker.endSyntheticTouchForTesting(x: 180, y: 200, timeMs: 32, nowUptime: 500.032)
@@ -1403,13 +1455,13 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         // must respect section 2's hasNextSection == false (NOT section 1's hasNextSection == true)
         // and refuse to chain past end-of-book.
         coordinator.setActiveSessionDestinationImageForTesting(makeTestImage(color: .systemGreen))
-        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 100, startUptime: 501.0)
+        beginEligibleSlideTouch(tracker, coordinator, host.webView, x: 300, y: 200, timeMs: 100, startUptime: 501.0)
         tracker.moveSyntheticTouchForTesting(x: 240, y: 200, timeMs: 116, nowUptime: 501.016)
         XCTAssertEqual(coordinator.activeSessionSeqForTesting, 5, "Must use session.hasNextSection (false), not old chapter's true")
         tracker.endSyntheticTouchForTesting(x: 240, y: 200, timeMs: 132, nowUptime: 501.032)
 
         // Chaining BACKWARD (page 4 -> page 3) succeeds using section 2's destinationImage.
-        tracker.beginSyntheticTouchForTesting(x: 100, y: 200, timeMs: 200, startUptime: 502.0)
+        beginEligibleSlideTouch(tracker, coordinator, host.webView, x: 100, y: 200, timeMs: 200, startUptime: 502.0)
         tracker.moveSyntheticTouchForTesting(x: 180, y: 200, timeMs: 216, nowUptime: 502.016)
         XCTAssertTrue(coordinator.activeSessionIsNativeChainedForTesting)
         XCTAssertEqual(coordinator.activeSessionKindForTesting, .sameSection)
@@ -1630,7 +1682,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         ], webView: host.webView)
 
         // Start chained drag Turn 2 (page 2 -> 3), which optimistically promotes ringBuffer to page 2.
-        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 0, startUptime: 600.0)
+        beginEligibleSlideTouch(tracker, coordinator, host.webView, x: 300, y: 200, timeMs: 0, startUptime: 600.0)
         tracker.moveSyntheticTouchForTesting(x: 280, y: 200, timeMs: 16, nowUptime: 600.016)
         XCTAssertTrue(coordinator.activeSessionIsNativeChainedForTesting)
 
@@ -2243,7 +2295,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         ], webView: host.webView)
         // Preempting the settling reverse turn via a chained forward drag must record (-1) ONLY ONCE
         // (streak == 1, preserving forward lookahead pages 10...15 rather than collapsing to streak 2).
-        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 0, startUptime: 100.0)
+        beginEligibleSlideTouch(tracker, coordinator, host.webView, x: 300, y: 200, timeMs: 0, startUptime: 100.0)
         tracker.moveSyntheticTouchForTesting(x: 240, y: 200, timeMs: 16, nowUptime: 100.016)
         XCTAssertTrue(coordinator.activeSessionIsNativeChainedForTesting)
         XCTAssertEqual(coordinator.preferredHarvestDirectionForTesting, -1)
@@ -2258,7 +2310,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         host.returnRealDisplayLink = false
         tracker.endSyntheticTouchForTesting(x: 240, y: 200, timeMs: 32, nowUptime: 100.032, cancelled: true)
         // Starting another chained swipe off the cancelled-swipe cover must NOT record the cancelled +1 direction.
-        tracker.beginSyntheticTouchForTesting(x: 100, y: 200, timeMs: 50, startUptime: 100.05)
+        beginEligibleSlideTouch(tracker, coordinator, host.webView, x: 100, y: 200, timeMs: 50, startUptime: 100.05)
         tracker.moveSyntheticTouchForTesting(x: 180, y: 200, timeMs: 66, nowUptime: 100.066)
         XCTAssertEqual(
             coordinator.preferredHarvestDirectionForTesting,
@@ -3219,7 +3271,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertEqual(coordinator.activeSessionDestinationNavHiddenForTesting, false)
 
         // Turn 2: chain forward 2 -> 3 while Turn 1 is still committing, then cancel Turn 2.
-        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 0, startUptime: 100.0)
+        beginEligibleSlideTouch(tracker, coordinator, host.webView, x: 300, y: 200, timeMs: 0, startUptime: 100.0)
         tracker.moveSyntheticTouchForTesting(x: 270, y: 200, timeMs: 16, nowUptime: 100.016)
         XCTAssertTrue(coordinator.activeSessionIsNativeChainedForTesting)
         XCTAssertEqual(coordinator.activeSessionDirectionForTesting, 1)
@@ -3389,7 +3441,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
 
         let now2 = CACurrentMediaTime()
         let now2Ms = now2 * 1000.0
-        tracker.beginSyntheticTouchForTesting(x: 320, y: 200, timeMs: now2Ms - 16, startUptime: now2 - 0.016)
+        beginEligibleSlideTouch(tracker, coordinator, host.webView, x: 320, y: 200, timeMs: now2Ms - 16, startUptime: now2 - 0.016)
         tracker.endSyntheticTouchForTesting(x: 260, y: 200, timeMs: now2Ms, nowUptime: now2)
         XCTAssertTrue(coordinator.activeSessionIsNativeChainedForTesting)
         XCTAssertTrue(
@@ -3861,7 +3913,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertNotNil(releaseInitialCommit)
 
         // Chain 3 -> 4 (fast flick -> settles & enqueues pendingChainedCommit for page 4 when preempted).
-        tracker.beginSyntheticTouchForTesting(x: 320, y: 200, timeMs: 0, startUptime: 330.0)
+        beginEligibleSlideTouch(tracker, coordinator, host.webView, x: 320, y: 200, timeMs: 0, startUptime: 330.0)
         tracker.endSyntheticTouchForTesting(x: 240, y: 200, timeMs: 30, nowUptime: 330.03, cancelled: false)
         // Store stale fallback for page 5 around anchorPage 4 so chaining 4 -> 5 launches startLiveUnderneathJump.
         coordinator.storeSnapshotForTesting(
@@ -3872,7 +3924,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
 
         // Chain 4 -> 5 while page 4 is settling -> preempts 4 (enqueues page 4 in pendingChainedCommit)
         // and starts a live-underneath jump for page 5 that retries navigationInFlight until turn 30 completes.
-        tracker.beginSyntheticTouchForTesting(x: 320, y: 200, timeMs: 40, startUptime: 330.04)
+        beginEligibleSlideTouch(tracker, coordinator, host.webView, x: 320, y: 200, timeMs: 40, startUptime: 330.04)
         tracker.moveSyntheticTouchForTesting(x: 280, y: 200, timeMs: 50, nowUptime: 330.05)
         XCTAssertTrue(coordinator.activeSessionOwnsLiveUnderneathJumpForTesting)
 
@@ -3990,7 +4042,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         coordinator.handleMessage(["action": "preempt", "seq": 31], webView: host.webView)
 
         // Start chained backward drag (3 -> 2) onto a cache miss -> launches backward touch peek.
-        tracker.beginSyntheticTouchForTesting(x: 100, y: 200, timeMs: 0, startUptime: 400.0)
+        beginEligibleSlideTouch(tracker, coordinator, host.webView, x: 100, y: 200, timeMs: 0, startUptime: 400.0)
         tracker.moveSyntheticTouchForTesting(x: 160, y: 200, timeMs: 16, nowUptime: 400.016)
         XCTAssertTrue(coordinator.activeSessionIsNativeChainedForTesting)
         XCTAssertEqual(coordinator.activeSessionDirectionForTesting, -1)
@@ -4073,7 +4125,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertEqual(coordinator.activeSessionDestinationNavHiddenForTesting, true)
 
         // Turn 2: backward chained drag 3 -> 2, then cancel -> restores cover on Page 3.
-        tracker.beginSyntheticTouchForTesting(x: 100, y: 200, timeMs: 0, startUptime: 500.0)
+        beginEligibleSlideTouch(tracker, coordinator, host.webView, x: 100, y: 200, timeMs: 0, startUptime: 500.0)
         tracker.moveSyntheticTouchForTesting(x: 150, y: 200, timeMs: 16, nowUptime: 500.016)
         XCTAssertEqual(coordinator.activeSessionDirectionForTesting, -1)
         tracker.endSyntheticTouchForTesting(x: 102, y: 200, timeMs: 32, nowUptime: 500.032, cancelled: true)
@@ -4083,7 +4135,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertEqual(coordinator.activeSessionDestinationNavHiddenForTesting, true)
 
         // Turn 3: start a second chained drag forward (3 -> 4) off the restored cover, then cancel again.
-        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 100, startUptime: 501.0)
+        beginEligibleSlideTouch(tracker, coordinator, host.webView, x: 300, y: 200, timeMs: 100, startUptime: 501.0)
         tracker.moveSyntheticTouchForTesting(x: 250, y: 200, timeMs: 116, nowUptime: 501.016)
         XCTAssertTrue(coordinator.activeSessionIsNativeChainedForTesting)
         XCTAssertEqual(coordinator.activeSessionDirectionForTesting, 1)
@@ -4114,7 +4166,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
     }
 
     @MainActor
-    func testImmediateNativeIdleTouchSlideStartsAt4ptWithZeroJumpAndSlidingChromeLabels() {
+    func testImmediateNativeIdleTouchSlideStartsAt4ptWithZeroJumpAndSlidingChromeLabels() async {
         let host = MockSlideHost()
         host.enablesImmediateNativeIdleTouchSlide = true
         host.slideChromeLabels = EBookSlideChromeLabels(
@@ -4176,8 +4228,65 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         host.isNativeLookupPresentedForSlide = false
         XCTAssertTrue(coordinator.canStartNativeIdleSlideNow())
 
-        // Below 4pt must not start.
+        // An inside-scroller drag and a coalesced flick cannot start without the DOM target.
+        tracker.beginSyntheticTouchForTesting(x: 200, y: 300, timeMs: 0, startUptime: 8.0, startEpochMs: 1_000)
+        tracker.moveSyntheticTouchForTesting(x: 140, y: 300, timeMs: 16, nowUptime: 8.016)
+        XCTAssertNil(coordinator.activeSessionSeqForTesting)
+        tracker.endSyntheticTouchForTesting(x: 60, y: 300, timeMs: 32, nowUptime: 8.032)
+        XCTAssertNil(coordinator.activeSessionSeqForTesting)
+        tracker.beginSyntheticTouchForTesting(x: 200, y: 300, timeMs: 40, startUptime: 8.040, startEpochMs: 1_040)
+        sendSlideTouchTarget(coordinator, host.webView, x: 200, y: 300, startEpochMs: 1_000)
+        sendSlideTouchTarget(coordinator, host.webView, x: 100, y: 300, startEpochMs: 1_040)
+        tracker.endSyntheticTouchForTesting(x: 60, y: 300, timeMs: 56, nowUptime: 8.056)
+        XCTAssertNil(coordinator.activeSessionSeqForTesting, "Ignore permission for an earlier touch or another hit target")
+
+        // Reversing after the first motion on an ineligible side must not begin a drag or flick.
+        tracker.beginSyntheticTouchForTesting(x: 200, y: 300, timeMs: 64, startUptime: 8.064, startEpochMs: 1_064)
+        sendSlideTouchTarget(coordinator, host.webView, x: 200, y: 300, startEpochMs: 1_064, allowLeft: false)
+        tracker.moveSyntheticTouchForTesting(x: 140, y: 300, timeMs: 80, nowUptime: 8.080)
+        tracker.moveSyntheticTouchForTesting(x: 240, y: 300, timeMs: 96, nowUptime: 8.096)
+        tracker.endSyntheticTouchForTesting(x: 280, y: 300, timeMs: 112, nowUptime: 8.112)
+        XCTAssertNil(coordinator.activeSessionSeqForTesting)
+
+        // A cancellation revokes eligibility before UIKit delivers the release.
+        tracker.beginSyntheticTouchForTesting(x: 200, y: 300, timeMs: 120, startUptime: 8.120, startEpochMs: 1_120)
+        sendSlideTouchTarget(coordinator, host.webView, x: 200, y: 300, startEpochMs: 1_120)
+        sendSlideTouchTarget(coordinator, host.webView, x: 200, y: 300, startEpochMs: 1_120, allowLeft: false, allowRight: false)
+        tracker.endSyntheticTouchForTesting(x: 60, y: 300, timeMs: 136, nowUptime: 8.136)
+        XCTAssertNil(coordinator.activeSessionSeqForTesting)
+        XCTAssertEqual(host.cancelLookupCount, 0)
+
+        // Receive the page's horizontal eligibility through WKWebView before moving.
+        let contentController = host.webView.configuration.userContentController
+        let bridge = SlideTouchTargetMessageProbe()
+        let targetReceived = expectation(description: "WKWebView touch target")
+        bridge.receive = { message in
+            guard message.frameInfo.isMainFrame,
+                  let webView = message.webView as? EnhancedWKWebView,
+                  let body = message.body as? [String: Any] else {
+                XCTFail("Expected the reader's main-frame target message")
+                targetReceived.fulfill()
+                return
+            }
+            coordinator.handleMessage(body, webView: webView)
+            targetReceived.fulfill()
+        }
+        contentController.add(bridge, name: "ebookSlideController")
+        defer { contentController.removeScriptMessageHandler(forName: "ebookSlideController") }
         tracker.beginSyntheticTouchForTesting(x: 200, y: 300, timeMs: 0, startUptime: 10.0)
+        host.webView.loadHTMLString("""
+            <meta name="viewport" content="width=device-width">
+            <p>Chapter text</p>
+            <script>
+            window.webkit.messageHandlers.ebookSlideController.postMessage({
+                action: 'touchTarget', startEpochMs: \(tracker.touchStartEpochMs),
+                x: 200, y: 300, allowLeft: true, allowRight: true
+            });
+            </script>
+            """, baseURL: nil)
+        await fulfillment(of: [targetReceived], timeout: 5)
+
+        // Below 4pt must not start.
         tracker.moveSyntheticTouchForTesting(x: 203.5, y: 300, timeMs: 8, nowUptime: 10.008)
         XCTAssertNil(coordinator.activeSessionSeqForTesting)
 
@@ -4375,7 +4484,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             topInset: 59,
             bottomPadding: 73
         )
-        tracker.beginSyntheticTouchForTesting(x: 200, y: 300, timeMs: 100, startUptime: 20.0)
+        beginEligibleSlideTouch(tracker, coordinator, host.webView, x: 200, y: 300, timeMs: 100, startUptime: 20.0)
         tracker.moveSyntheticTouchForTesting(x: 190, y: 300, timeMs: 108, nowUptime: 20.008)
         XCTAssertFalse(overlay.overSheetView.topPrimaryLabel.isHidden)
         XCTAssertEqual(overlay.overSheetView.topPrimaryLabel.text, "Test Book")
@@ -4766,7 +4875,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         ], webView: host.webView)
 
         // User begins swiping backward on End of Book.
-        tracker.beginSyntheticTouchForTesting(x: 200, y: 300, timeMs: 0, startUptime: 20.0)
+        beginEligibleSlideTouch(tracker, coordinator, host.webView, x: 200, y: 300, timeMs: 0, startUptime: 20.0)
 
         // Mid-swipe, End of Book leaves and re-enables native slide on the last page (page 8 of 10).
         coordinator.handleMessage([
@@ -4804,7 +4913,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
 
         // A subsequent fresh touch on the last page MUST slide backward normally.
         XCTAssertTrue(coordinator.canStartNativeIdleSlideNow())
-        tracker.beginSyntheticTouchForTesting(x: 200, y: 300, timeMs: 200, startUptime: 20.2)
+        beginEligibleSlideTouch(tracker, coordinator, host.webView, x: 200, y: 300, timeMs: 200, startUptime: 20.2)
         tracker.moveSyntheticTouchForTesting(x: 185, y: 300, timeMs: 216, nowUptime: 20.216)
         XCTAssertNotNil(coordinator.activeSessionSeqForTesting)
         XCTAssertEqual(coordinator.activeSessionDirectionForTesting, -1)

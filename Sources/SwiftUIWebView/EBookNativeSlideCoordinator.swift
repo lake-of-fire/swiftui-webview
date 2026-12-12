@@ -2514,7 +2514,15 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
     private(set) var touchStartUptime: CFTimeInterval = 0
     private(set) var touchStartEpochMs: Double = 0
     private(set) var touchRejectedAsVerticalOrDelayed = false
-    private var touchClaimedAsHorizontal = false
+    private var horizontalClaimDirection: Int?
+    private struct TouchTarget {
+        let startEpochMs: Double
+        let allowLeft: Bool
+        let allowRight: Bool
+    }
+
+    private var touchTarget: TouchTarget?
+    private var touchTargetInvalidated = false
     private(set) var samples: [RawSample] = []
     private(set) var lastEndedTouch: EndedTouchSnapshot?
 
@@ -2556,8 +2564,35 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         }
     }
 
+    // WebKit and UIKit report the same touch through independent event queues.
+    // Match the physical start rather than the time the script message arrived.
+    func updateTouchTarget(startEpochMs: Double, x: Double, y: Double, allowLeft: Bool, allowRight: Bool) -> Bool {
+        guard hasActiveTouch, !touchTargetInvalidated, touchStartEpochMs > 0,
+              abs(startEpochMs - touchStartEpochMs) <= 24,
+              abs(x - Double(startX)) <= 8, abs(y - Double(startY)) <= 8 else { return false }
+        guard allowLeft || allowRight else {
+            if touchTarget == nil || touchTarget?.startEpochMs == startEpochMs { invalidateTouchTarget() }
+            return false
+        }
+        guard touchTarget == nil else { return false }
+        touchTarget = TouchTarget(startEpochMs: startEpochMs, allowLeft: allowLeft, allowRight: allowRight)
+        return true
+    }
+
+    func invalidateTouchTarget() {
+        touchTarget = nil
+        touchTargetInvalidated = true
+    }
+
+    func eligibleTouchStartEpochMs(for dx: CGFloat) -> Double? {
+        guard let touchTarget, dx != 0, !touchRejectedAsVerticalOrDelayed,
+              horizontalClaimDirection == (dx < 0 ? -1 : 1),
+              dx < 0 ? touchTarget.allowLeft : touchTarget.allowRight else { return nil }
+        return touchTarget.startEpochMs
+    }
+
     internal func evaluateHorizontalClaimLatch(dx: CGFloat, dy: CGFloat, nowUptime: CFTimeInterval) {
-        guard !touchRejectedAsVerticalOrDelayed, !touchClaimedAsHorizontal else { return }
+        guard !touchRejectedAsVerticalOrDelayed, horizontalClaimDirection == nil else { return }
         let elapsed = nowUptime - touchStartUptime
         if elapsed > Self.maxTouchClaimDelaySeconds {
             touchRejectedAsVerticalOrDelayed = true
@@ -2567,7 +2602,7 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         if abs(dy) >= abs(dx) {
             touchRejectedAsVerticalOrDelayed = true
         } else {
-            touchClaimedAsHorizontal = true
+            horizontalClaimDirection = dx < 0 ? -1 : 1
         }
     }
 
@@ -2590,7 +2625,9 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         touchStartUptime = startUptime
         touchStartEpochMs = startEpochMs
         touchRejectedAsVerticalOrDelayed = false
-        touchClaimedAsHorizontal = false
+        horizontalClaimDirection = nil
+        touchTarget = nil
+        touchTargetInvalidated = false
         lastEndedTouch = nil
         samples = [RawSample(x: x, timeMs: timeMs)]
         onTouchesBegan?()
@@ -2622,7 +2659,8 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
             touchStartUptime = 0
             touchStartEpochMs = 0
             touchRejectedAsVerticalOrDelayed = false
-            touchClaimedAsHorizontal = false
+            horizontalClaimDirection = nil
+            invalidateTouchTarget()
         }
         latestX = x
         latestY = y
@@ -2663,7 +2701,8 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
             touchStartUptime = 0
             touchStartEpochMs = 0
             touchRejectedAsVerticalOrDelayed = false
-            touchClaimedAsHorizontal = false
+            horizontalClaimDirection = nil
+            invalidateTouchTarget()
             samples.removeAll()
             onMultiTouch?()
             return
@@ -2677,9 +2716,10 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
             id: ObjectIdentifier(touch),
             x: location.x,
             y: location.y,
-            timeMs: event.timestamp * 1000.0,
-            startUptime: CACurrentMediaTime(),
+            timeMs: touch.timestamp * 1000.0,
+            startUptime: touch.timestamp,
             startEpochMs: Date().timeIntervalSince1970 * 1000.0
+                + (touch.timestamp - CACurrentMediaTime()) * 1000.0
         )
     }
 
@@ -2700,7 +2740,7 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
             y: location.y,
             timeMs: event.timestamp * 1000.0,
             startUptime: CACurrentMediaTime(),
-            startEpochMs: Date().timeIntervalSince1970 * 1000.0
+            startEpochMs: 0
         )
     }
 
@@ -2743,7 +2783,8 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         touchStartUptime = 0
         touchStartEpochMs = 0
         touchRejectedAsVerticalOrDelayed = false
-        touchClaimedAsHorizontal = false
+        horizontalClaimDirection = nil
+        invalidateTouchTarget()
         samples.removeAll()
         if hadActiveTouch {
             onTouchEnded?(lastX, CACurrentMediaTime() * 1000.0, true)
@@ -2761,7 +2802,8 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
             self.touchStartUptime = 0
             self.touchStartEpochMs = 0
             self.touchRejectedAsVerticalOrDelayed = false
-            self.touchClaimedAsHorizontal = false
+            self.horizontalClaimDirection = nil
+            invalidateTouchTarget()
             onTouchEnded?(latestX, timeMs, true)
             return
         }
@@ -3685,7 +3727,7 @@ final class EBookNativeSlideCoordinator {
     private var idleHarvestTask: Task<Void, Never>?
     private var activeHarvestTask: Task<Void, Never>?
     private struct PendingClearJSDeferredSwipe {
-        let maxTouchStartEpochMs: Double?
+        let maxTouchStartEpochMs: Double
         let suppressActivePointer: Bool
     }
 
@@ -3994,6 +4036,9 @@ final class EBookNativeSlideCoordinator {
     }
 
     private func clearCommitPipelineState() {
+#if os(iOS)
+        touchTracker?.invalidateTouchTarget()
+#endif
         inFlightJSCommitTask?.cancel()
         inFlightJSCommitTask = nil
         inFlightJSCommitID = nil
@@ -4312,6 +4357,9 @@ final class EBookNativeSlideCoordinator {
             }
             return
         }
+#if os(iOS)
+        touchTracker?.invalidateTouchTarget()
+#endif
         let isDestructiveInvalidation = reason == "viewportResize"
             || reason == "pageTurnStyleInstant"
             || reason == "close"
@@ -4382,6 +4430,10 @@ final class EBookNativeSlideCoordinator {
     func handleMessage(_ body: [String: Any], webView: EnhancedWKWebView) {
         guard let action = body["action"] as? String else { return }
         switch action {
+#if os(iOS)
+        case "touchTarget":
+            handleTouchTarget(body, webView: webView)
+#endif
         case "begin":
             handleBegin(body, webView: webView)
         case "update":
@@ -4475,6 +4527,11 @@ final class EBookNativeSlideCoordinator {
             presentationSignature: presentationSignature,
             viewportSize: webView.bounds.size
         )
+#if os(iOS)
+        if let previous = knownState, previous.context != context {
+            touchTracker?.invalidateTouchTarget()
+        }
+#endif
         let isIdle = activeSession == nil && inFlightJSCommitTask == nil && pendingChainedCommit == nil
         if isIdle {
             Self.trace("stateReady idle p=\(pageIndex)/\(totalPages) s=\(sectionIndex) navH=\(liveNavHidden) trackSig=\(trackingSignature) cached=[\(ringBuffer.cachedPagesSummaryForTrace)]")
@@ -5663,7 +5720,7 @@ final class EBookNativeSlideCoordinator {
 
     private func fireClearJSDeferredSwipe(
         in webView: EnhancedWKWebView,
-        maxTouchStartEpochMs: Double?,
+        maxTouchStartEpochMs: Double,
         suppressActivePointer: Bool = true
     ) {
         clearJSDeferredSwipeTask?.cancel()
@@ -5675,23 +5732,18 @@ final class EBookNativeSlideCoordinator {
             suppressActivePointer: suppressActivePointer
         )
         pendingClearJSDeferredSwipe = pending
-        let epochArg: Any = (maxTouchStartEpochMs?.isFinite == true) ? maxTouchStartEpochMs! : NSNull()
         clearJSDeferredSwipeTask = Task { @MainActor [weak self, weak webView] in
             guard let self, let webView, !Task.isCancelled, self.host?.isWebViewUnloaded == false else { return }
             self.pendingClearJSDeferredSwipe = nil
             _ = await self.callAsyncJS(
                 """
                 if (typeof window.reader?.view?.renderer?.clearDeferredSlideSwipe === 'function') {
-                    const opts = { suppressActivePointer: suppressActivePointer };
-                    if (typeof maxTouchStartEpochMs === 'number') {
-                        opts.maxTouchStartEpochMs = maxTouchStartEpochMs;
-                    }
-                    window.reader.view.renderer.clearDeferredSlideSwipe(opts);
+                    window.reader.view.renderer.clearDeferredSlideSwipe({ suppressActivePointer, maxTouchStartEpochMs });
                 }
                 return null;
                 """,
                 arguments: [
-                    "maxTouchStartEpochMs": epochArg,
+                    "maxTouchStartEpochMs": maxTouchStartEpochMs,
                     "suppressActivePointer": suppressActivePointer,
                 ],
                 in: webView
@@ -5724,14 +5776,10 @@ final class EBookNativeSlideCoordinator {
         }
         if let session = activeSession,
            session.isSettling,
-           !session.covering {
-            if !session.shouldCommit {
-                if !session.jsCommitDispatched {
-                    cancelOrRestoreSessionForInterruption(session)
-                }
-            } else if abs(session.settleEndProgress - session.progress) <= 0.35 {
-                _ = preemptCommittingSettleIfPossible()
-            }
+           !session.covering,
+           !session.shouldCommit,
+           !session.jsCommitDispatched {
+            cancelOrRestoreSessionForInterruption(session)
         }
         let activeSessionOwnsLiveJump = activeSession?.ownsLiveUnderneathJump == true
         if !activeSessionOwnsLiveJump, (harvestGate.isHarvesting || harvestGate.isPeekActive) {
@@ -5746,6 +5794,21 @@ final class EBookNativeSlideCoordinator {
                 overlayView.hideCurtain()
             }
         }
+    }
+
+    private func handleTouchTarget(_ body: [String: Any], webView: EnhancedWKWebView) {
+        guard let host, host.webView === webView, !host.isWebViewUnloaded,
+              let tracker = touchTracker,
+              let startEpochMs = (body["startEpochMs"] as? NSNumber)?.doubleValue,
+              let x = (body["x"] as? NSNumber)?.doubleValue,
+              let y = (body["y"] as? NSNumber)?.doubleValue,
+              let allowLeft = body["allowLeft"] as? Bool,
+              let allowRight = body["allowRight"] as? Bool else { return }
+        guard tracker.updateTouchTarget(startEpochMs: startEpochMs, x: x, y: y, allowLeft: allowLeft, allowRight: allowRight),
+              CACurrentMediaTime() - tracker.touchStartUptime <= PassiveSlideTouchTrackerGestureRecognizer.maxTouchClaimDelaySeconds,
+              abs(tracker.latestX - tracker.startX) >= EBookSlideGeometry.horizontalDragClaimThreshold else { return }
+        // UIKit may have delivered the first movement before the DOM target report.
+        handleTouchMoved(x: tracker.latestX)
     }
 
     internal func canStartNativeChainedSlideNow() -> Bool {
@@ -5773,9 +5836,12 @@ final class EBookNativeSlideCoordinator {
         guard let host,
               !host.isWebViewUnloaded,
               !host.hasSnapshotOverlay,
+              !host.isWebTextSelectionActiveForSlide,
+              !host.isNativeLookupPresentedForSlide,
               !pendingPurgeAfterActiveSession,
+              !currentTouchBeganWhileSlideDisabled,
               let tracker = touchTracker,
-              !tracker.touchRejectedAsVerticalOrDelayed else {
+              let touchStartEpochMs = tracker.eligibleTouchStartEpochMs(for: dx) else {
             return false
         }
         let webView = host.webView
@@ -5879,7 +5945,7 @@ final class EBookNativeSlideCoordinator {
         // cannot trigger a duplicate turn after native already owns it.
         fireClearJSDeferredSwipe(
             in: webView,
-            maxTouchStartEpochMs: tracker.touchStartEpochMs > 0 ? tracker.touchStartEpochMs : nil
+            maxTouchStartEpochMs: touchStartEpochMs
         )
         if outgoingSession.jsCommitCompleted,
            inFlightJSCommitTask == nil,
@@ -6090,7 +6156,8 @@ final class EBookNativeSlideCoordinator {
         guard canStartNativeIdleSlideNow(),
               let host,
               let state = knownState,
-              let tracker = touchTracker else {
+              let tracker = touchTracker,
+              let touchStartEpochMs = tracker.eligibleTouchStartEpochMs(for: dx) else {
             return false
         }
         let webView = host.webView
@@ -6161,7 +6228,7 @@ final class EBookNativeSlideCoordinator {
 
         fireClearJSDeferredSwipe(
             in: webView,
-            maxTouchStartEpochMs: tracker.touchStartEpochMs > 0 ? tracker.touchStartEpochMs : nil
+            maxTouchStartEpochMs: touchStartEpochMs
         )
         host.cancelNativeLookupForSlidePageTurn()
         idleHarvestTask?.cancel()
@@ -6316,13 +6383,6 @@ final class EBookNativeSlideCoordinator {
             let dy = tracker.latestY - tracker.startY
             if abs(dx) >= EBookSlideGeometry.horizontalDragClaimThreshold && abs(dx) > abs(dy) {
                 _ = tryStartNativeChainedSlide(dx: dx, currentX: x, isInitialFlick: false)
-            } else if let session = activeSession,
-               session.isSettling,
-               session.shouldCommit,
-               !session.covering,
-               abs(dx) >= 2,
-               abs(dx) > abs(dy) {
-                _ = preemptCommittingSettleIfPossible()
             }
             return
         }
@@ -6424,6 +6484,7 @@ final class EBookNativeSlideCoordinator {
     }
 
     private func handleMultiTouchCancel() {
+        touchTracker?.invalidateTouchTarget()
         currentTouchOwnedByNativeChain = false
         currentTouchBeganWhileSlideDisabled = false
         cancelOrRestoreActiveSessionForInterruption()
