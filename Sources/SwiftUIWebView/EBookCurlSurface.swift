@@ -20,6 +20,8 @@ final class EBookCurlSurface: UIView {
     private var firstFrame = true
     private var previousTime: CFTimeInterval = 0
     var currentY: CGFloat
+    // Tests can observe actual submissions without running another render loop.
+    var observeSubmission: ((CAMetalDrawable, MTLCommandBuffer) -> Void)?
 
     init?(bounds: CGRect, renderer: CurlRenderer, image: UIImage, paper: EBookSlideRGBA, startY: CGFloat) {
         guard bounds.width > 1, bounds.height > 1, let page = renderer.textures.load(image) else { return nil }
@@ -82,6 +84,12 @@ final class EBookCurlSurface: UIView {
             viewport: SIMD4(Float(bounds.width), Float(bounds.height), rtl ? -1 : 1, Float(bounds.width) / Float(page.width)),
             paper: paper, chrome: labelBounds
         )
+        // The first visible drawable must join the transaction that hides the
+        // static UIKit sheet. Later frames can present independently.
+        let revealing = isHidden
+        if metal.presentsWithTransaction != revealing {
+            metal.presentsWithTransaction = revealing
+        }
         guard let drawable = metal.nextDrawable(),
               let buffer = renderer.encode(page: page, labels: labels, frame: frame, target: drawable.texture) else { return false }
         let now = CACurrentMediaTime()
@@ -101,8 +109,15 @@ final class EBookCurlSurface: UIView {
             }
 #endif
         }
-        buffer.present(drawable)
-        buffer.commit()
+        observeSubmission?(drawable, buffer)
+        if revealing {
+            buffer.commit()
+            buffer.waitUntilScheduled()
+            drawable.present()
+        } else {
+            buffer.present(drawable)
+            buffer.commit()
+        }
         isHidden = false
         return true
     }

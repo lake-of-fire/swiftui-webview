@@ -42,6 +42,35 @@ final class EBookPageCurlTests: XCTestCase {
     }
 
     @MainActor
+    func testStationaryBackwardCurlRedrawsOnlyWhileVisible() throws {
+        guard MTLCreateSystemDefaultDevice() != nil, !UIAccessibility.isReduceMotionEnabled else {
+            throw XCTSkip("Interactive Metal curl unavailable")
+        }
+        let current = PageCurlFixtures.page(dark: true, index: 1)
+        let neighbor = PageCurlFixtures.page(dark: true, index: 0)
+        let overlay = SlideTransitionOverlayView(frame: CGRect(origin: .zero, size: current.size))
+        overlay.curlEnabled = true
+        overlay.beginSlide(direction: -1, reading: .rtl, kind: .sameSection, currentImage: current,
+                           neighborImage: neighbor, paperColor: EBookSlideRGBA(r: 0.08, g: 0.1, b: 0.14),
+                           paperLiftMax: 0, isNearBlackPaper: true)
+        let surface = try XCTUnwrap(overlay.curlSurface)
+        var submissions = 0
+        surface.observeSubmission = { _, _ in submissions += 1 }
+        overlay.updatePose(progress: 0.42, direction: -1, reading: .rtl, kind: .sameSection)
+        XCTAssertTrue((surface.layer as? CAMetalLayer)?.presentsWithTransaction == true)
+        XCTAssertEqual(submissions, 1)
+        overlay.updateNeighborImage(PageCurlFixtures.page(dark: false, index: 0), direction: -1)
+        XCTAssertEqual(submissions, 2)
+        overlay.updateNeighborChromeLabels(nil, direction: -1)
+        XCTAssertEqual(submissions, 3)
+        overlay.updatePose(progress: 0, direction: -1, reading: .rtl, kind: .sameSection)
+        overlay.updateNeighborImage(neighbor, direction: -1)
+        XCTAssertEqual(submissions, 3)
+        XCTAssertTrue(surface.isHidden)
+        XCTAssertFalse(overlay.underSheetView.isHidden)
+    }
+
+    @MainActor
     func testMetalCurlReferenceFrames() throws {
         try render(samples: PageCurlFixtures.samples, recordMotion: false)
     }

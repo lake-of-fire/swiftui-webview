@@ -2085,6 +2085,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
 #if DEBUG
     weak var curlTouch: PassiveSlideTouchTrackerGestureRecognizer?
     private(set) var curlSurface: EBookCurlSurface?
+    private var visibleCurlPose: (progress: Double, direction: Int, reading: EBookSlideReadingDirection, kind: EBookSlideKind)?
     private(set) var curlRenderer: CurlRenderer?
     var curlEnabled = EBookPageCurlPreference.isEnabled {
         didSet {
@@ -2101,9 +2102,27 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
     private func endCurl() {
         curlSurface?.removeFromSuperview()
         curlSurface = nil
+        visibleCurlPose = nil
     }
 
-    private func applyCurl(progress: Double, direction: Int, reading: EBookSlideReadingDirection) -> Bool {
+    // A fenced replacement can arrive with the finger stationary. Repaint
+    // the displayed pose even if there is no subsequent gesture sample.
+    private func refreshCurl(replacing image: UIImage? = nil) {
+        guard let curlSurface else { return }
+        let pose = visibleCurlPose
+        if let image, !curlSurface.replacePage(image) {
+            endCurl()
+            if pose != nil {
+                overSheetView.isHidden = false
+                underSheetView.isHidden = false
+            }
+        }
+        if let pose {
+            updatePose(progress: pose.progress, direction: pose.direction, reading: pose.reading, kind: pose.kind)
+        }
+    }
+
+    private func applyCurl(progress: Double, direction: Int, reading: EBookSlideReadingDirection, kind: EBookSlideKind) -> Bool {
         guard let curlSurface else { return false }
         let amount = direction > 0 ? progress : 1 - progress
         if curlTouch?.hasActiveTouch == true, let touch = curlTouch {
@@ -2116,7 +2135,9 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
                 underSheetView.isHidden = false
                 return false
             }
+            visibleCurlPose = (progress, direction, reading, kind)
         } else {
+            visibleCurlPose = nil
             curlSurface.isHidden = true
         }
         overSheetView.isHidden = amount > 0
@@ -2357,6 +2378,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         }
 #if DEBUG
         curlSurface?.updateLabels(from: overSheetView)
+        refreshCurl()
 #endif
     }
 
@@ -2371,6 +2393,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
             overSheetView.applyLabels(neighbor)
 #if DEBUG
             curlSurface?.updateLabels(from: overSheetView)
+            refreshCurl()
 #endif
         }
     }
@@ -2393,7 +2416,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 #if DEBUG
-        if applyCurl(progress: progress, direction: direction, reading: reading) {
+        if applyCurl(progress: progress, direction: direction, reading: reading, kind: kind) {
             CATransaction.commit()
             return
         }
@@ -2486,10 +2509,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         } else {
             overSheetView.updateImage(image)
 #if DEBUG
-            if curlSurface?.replacePage(image) == false {
-                endCurl()
-                overSheetView.isHidden = false
-            }
+            refreshCurl(replacing: image)
 #endif
         }
     }
