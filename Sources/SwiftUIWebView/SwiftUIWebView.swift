@@ -7563,7 +7563,21 @@ public class WebViewNavigator: NSObject, ObservableObject {
         baseURL: URL,
         progressSourceID: UUID? = nil
     ) -> Bool {
-        if let progressSourceID, !canContinueReaderModeNavigation(from: progressSourceID) { return false }
+        loadPreparedData(data, mimeType: mimeType, characterEncodingName: characterEncodingName,
+                         baseURL: baseURL, progressSourceID: progressSourceID) != nil
+    }
+
+    /// Return the receipt for this dispatch only. A synchronous observer can
+    /// replace the document during progress publication or a WebKit call.
+    @MainActor
+    public func loadPreparedData(
+        _ data: Data,
+        mimeType: String,
+        characterEncodingName: String,
+        baseURL: URL,
+        progressSourceID: UUID? = nil
+    ) -> IssuedDataNavigationIdentity? {
+        if let progressSourceID, !canContinueReaderModeNavigation(from: progressSourceID) { return nil }
         advanceNavigationIntent()
         latestRequestReceipt = nil
         let issuedIdentity = recordIssuedNavigation(
@@ -7574,7 +7588,7 @@ public class WebViewNavigator: NSObject, ObservableObject {
         lastLoadedHTML = nil
         supersedePendingLoads(attachFallbackReason: "explicitDataLoad")
         publishProgress()
-        guard isCurrent(issuedIdentity) else { return false }
+        guard isCurrent(issuedIdentity) else { return nil }
         cancelReaderLoadHeartbeat(reason: "explicitDataLoad")
         cancelContentProcessPrewarm(reason: "explicitDataLoad")
         cancelPreProvisionalWarningTask()
@@ -7603,14 +7617,14 @@ public class WebViewNavigator: NSObject, ObservableObject {
                 "bytes": "\(data.count)"
             ]
         )
-        guard isCurrent(issuedIdentity) else { return false }
+        guard isCurrent(issuedIdentity) else { return nil }
         guard let webView else {
             pendingDataLoad = (data: data, mimeType: mimeType, characterEncodingName: characterEncodingName, baseURL: baseURL)
-            return true
+            return issuedIdentity
         }
         guard ownsBoundWebView(webView) else {
             retireIssuedNavigation()
-            return false
+            return nil
         }
         clearPoolContentState(on: webView)
 #if DEBUG
@@ -7630,14 +7644,14 @@ public class WebViewNavigator: NSObject, ObservableObject {
                 "hasWindow": "\(webView.window != nil)"
             ]
         )
-        guard isCurrent(issuedIdentity), ownsBoundWebView(webView) else { return false }
+        guard isCurrent(issuedIdentity), ownsBoundWebView(webView) else { return nil }
         let navigation = webView.load(
             data,
             mimeType: mimeType,
             characterEncodingName: characterEncodingName,
             baseURL: baseURL
         )
-        guard rememberIssuedNavigation(navigation, in: webView, for: issuedIdentity) else { return false }
+        guard rememberIssuedNavigation(navigation, in: webView, for: issuedIdentity) else { return nil }
         beginPooledContentUnkeyedNavigation(
             webView,
             navigation: navigation
@@ -7650,7 +7664,7 @@ public class WebViewNavigator: NSObject, ObservableObject {
                 "elapsedSinceDataLoadIssued": readerLoadElapsedString(since: readerLoadIssuedAt, now: readerLoadDirectDataReturnedAt ?? Date())
             ]
         )
-        return true
+        return isCurrent(issuedIdentity) ? issuedIdentity : nil
     }
 
     @MainActor
