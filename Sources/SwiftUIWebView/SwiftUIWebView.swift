@@ -98,6 +98,10 @@ private let readerLoadVerboseUIViewControllerLoggingEnabled: Bool = {
 #endif
 }()
 
+#if DEBUG
+private let readerLoadUITestTraceEnabled = ProcessInfo.processInfo.arguments.contains("--reader-load-trace")
+#endif
+
 /// Tracks reader loads between issuance and WebKit's provisional-navigation callback.
 ///
 /// `ReaderContent` uses this narrow signal to ignore transient `about:blank` loads
@@ -5413,6 +5417,9 @@ extension WebViewCoordinator: WKNavigationDelegate {
         }
         navigator.observeStartedIssuedNavigation(navigation, in: webView)
         guard ownsWebView(webView), !navigator.isRetiredIssuedNavigation(navigation, in: webView) else { return }
+#if DEBUG
+        navigator.recordUITestMainFrame(navigation, in: webView, committed: true)
+#endif
         invalidatePageStateExtraction()
         invalidateDocumentCallbackContext()
         hasCommittedDocument = true
@@ -5548,6 +5555,9 @@ extension WebViewCoordinator: WKNavigationDelegate {
         }
         navigator.observeStartedIssuedNavigation(navigation, in: webView)
         guard ownsWebView(webView), !navigator.isRetiredIssuedNavigation(navigation, in: webView) else { return }
+#if DEBUG
+        navigator.recordUITestMainFrame(navigation, in: webView, committed: false)
+#endif
         invalidatePageStateExtraction()
         invalidateDocumentCallbackContext()
         navigator.nativeLookupHitTesting.removeAllTargets()
@@ -6254,6 +6264,54 @@ public class WebViewNavigator: NSObject, ObservableObject {
     fileprivate var lastLoadedHTML: (html: String, baseURL: URL?)?
     fileprivate var lastLoadedDataLoad: (data: Data, mimeType: String, characterEncodingName: String, baseURL: URL)?
     @Published public private(set) var hasAttachedWebView = false
+#if DEBUG
+    // Observe only accepted HTML loads. A staged about:blank or a retired
+    // navigation on the same WebView cannot count toward the article.
+    private struct ReaderLoadCounts {
+        var dispatches = 0
+        var starts = 0
+        var commits = 0
+    }
+    @MainActor @Published public private(set) var uiTestReaderLoadTraceRevision = 0
+
+    @MainActor
+    private func refreshUITestLoadTrace() {
+        // Observers may navigate. Publish only after the native callback or
+        // load operation has finished updating its own state.
+        Task { @MainActor [weak self] in self?.uiTestReaderLoadTraceRevision &+= 1 }
+    }
+
+    @MainActor private var readerLoadCounts: [String: ReaderLoadCounts] = [:]
+    @MainActor private var tracedHTMLLoad: (progressID: UUID, key: String)?
+
+    @MainActor
+    public func uiTestReaderLoadTraceSummary(for url: URL) -> String {
+        let counts = readerLoadCounts[url.absoluteString] ?? ReaderLoadCounts()
+        return "htmlDispatches=\(counts.dispatches);mainFrameStarts=\(counts.starts);mainFrameCommits=\(counts.commits)"
+    }
+
+    @MainActor
+    private func recordUITestHTMLDispatch(baseURL: URL?, progressID: UUID?, mimeType: String = "text/html") {
+        guard readerLoadUITestTraceEnabled, let baseURL, let progressID,
+              mimeType.caseInsensitiveCompare("text/html") == .orderedSame else { return }
+        let key = baseURL.absoluteString
+        tracedHTMLLoad = (progressID, key)
+        readerLoadCounts[key, default: ReaderLoadCounts()].dispatches += 1
+        refreshUITestLoadTrace()
+    }
+
+    @MainActor
+    fileprivate func recordUITestMainFrame(_ navigation: WKNavigation?, in webView: WKWebView, committed: Bool) {
+        guard readerLoadUITestTraceEnabled, let load = tracedHTMLLoad,
+              progressIdentity(for: navigation, in: webView) == load.progressID else { return }
+        if committed {
+            readerLoadCounts[load.key]?.commits += 1
+        } else {
+            readerLoadCounts[load.key]?.starts += 1
+        }
+        refreshUITestLoadTrace()
+    }
+#endif
     public var debugIdentifier: String?
     public var debugObjectID: String {
         String(describing: ObjectIdentifier(self))
@@ -7472,6 +7530,10 @@ public class WebViewNavigator: NSObject, ObservableObject {
                 }
                 if let issuedIdentity {
                     guard rememberIssuedNavigation(navigation, in: webView, for: issuedIdentity) else { return }
+#if DEBUG
+                    recordUITestHTMLDispatch(baseURL: pendingDataLoad.baseURL, progressID: issuedIdentity.id,
+                                             mimeType: pendingDataLoad.mimeType)
+#endif
                 }
                 beginPooledContentUnkeyedNavigation(
                     webView,
@@ -7638,6 +7700,9 @@ public class WebViewNavigator: NSObject, ObservableObject {
             baseURL: baseURL
         )
         guard rememberIssuedNavigation(navigation, in: webView, for: issuedIdentity) else { return false }
+#if DEBUG
+        recordUITestHTMLDispatch(baseURL: baseURL, progressID: issuedIdentity.id, mimeType: mimeType)
+#endif
         beginPooledContentUnkeyedNavigation(
             webView,
             navigation: navigation
@@ -7744,6 +7809,9 @@ public class WebViewNavigator: NSObject, ObservableObject {
         }
         issuedNativeNavigation = navigation
         issuedNavigationWebView = webView
+#if DEBUG
+        recordUITestHTMLDispatch(baseURL: baseURL, progressID: progressID)
+#endif
         if let enhancedWebView {
             if let contentID {
                 enhancedWebView.beginKeyedNavigation(
