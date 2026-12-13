@@ -20,7 +20,7 @@ struct CurlFold {
     let radius: Float
 
     init(size: CGSize, amount: Double, startY: CGFloat, currentY: CGFloat, incoming: Bool = false) {
-        let width = Float(size.width), height = max(1, Float(size.height))
+        let width = max(1, Float(size.width)), height = max(1, Float(size.height))
         let t = Float(min(1, max(0, amount)))
         let grab = min(1, max(-1, 2 * Float(startY) / height - 1))
         let steering = Float(startY - currentY) / height

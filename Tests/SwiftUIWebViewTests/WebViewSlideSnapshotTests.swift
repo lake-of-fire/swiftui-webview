@@ -4312,25 +4312,25 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertNil(coordinator.activeSessionSeqForTesting)
         tracker.endSyntheticTouchForTesting(x: 60, y: 300, timeMs: 32, nowUptime: 8.032)
         XCTAssertNil(coordinator.activeSessionSeqForTesting)
-        tracker.beginSyntheticTouchForTesting(x: 200, y: 300, timeMs: 40, startUptime: 8.040, startEpochMs: 1_040)
+        tracker.beginSyntheticTouchForTesting(x: 200, y: 300, timeMs: 100, startUptime: 8.100, startEpochMs: 1_100)
         sendSlideTouchTarget(coordinator, host.webView, x: 200, y: 300, startEpochMs: 1_000)
-        sendSlideTouchTarget(coordinator, host.webView, x: 100, y: 300, startEpochMs: 1_040)
-        tracker.endSyntheticTouchForTesting(x: 60, y: 300, timeMs: 56, nowUptime: 8.056)
+        sendSlideTouchTarget(coordinator, host.webView, x: 100, y: 300, startEpochMs: 1_100)
+        tracker.endSyntheticTouchForTesting(x: 60, y: 300, timeMs: 116, nowUptime: 8.116)
         XCTAssertNil(coordinator.activeSessionSeqForTesting, "Ignore permission for an earlier touch or another hit target")
 
         // Reversing after the first motion on an ineligible side must not begin a drag or flick.
-        tracker.beginSyntheticTouchForTesting(x: 200, y: 300, timeMs: 64, startUptime: 8.064, startEpochMs: 1_064)
-        sendSlideTouchTarget(coordinator, host.webView, x: 200, y: 300, startEpochMs: 1_064, allowLeft: false)
-        tracker.moveSyntheticTouchForTesting(x: 140, y: 300, timeMs: 80, nowUptime: 8.080)
-        tracker.moveSyntheticTouchForTesting(x: 240, y: 300, timeMs: 96, nowUptime: 8.096)
-        tracker.endSyntheticTouchForTesting(x: 280, y: 300, timeMs: 112, nowUptime: 8.112)
+        tracker.beginSyntheticTouchForTesting(x: 200, y: 300, timeMs: 124, startUptime: 8.124, startEpochMs: 1_124)
+        sendSlideTouchTarget(coordinator, host.webView, x: 200, y: 300, startEpochMs: 1_124, allowLeft: false)
+        tracker.moveSyntheticTouchForTesting(x: 140, y: 300, timeMs: 140, nowUptime: 8.140)
+        tracker.moveSyntheticTouchForTesting(x: 240, y: 300, timeMs: 156, nowUptime: 8.156)
+        tracker.endSyntheticTouchForTesting(x: 280, y: 300, timeMs: 172, nowUptime: 8.172)
         XCTAssertNil(coordinator.activeSessionSeqForTesting)
 
         // A cancellation revokes eligibility before UIKit delivers the release.
-        tracker.beginSyntheticTouchForTesting(x: 200, y: 300, timeMs: 120, startUptime: 8.120, startEpochMs: 1_120)
-        sendSlideTouchTarget(coordinator, host.webView, x: 200, y: 300, startEpochMs: 1_120)
-        sendSlideTouchTarget(coordinator, host.webView, x: 200, y: 300, startEpochMs: 1_120, allowLeft: false, allowRight: false)
-        tracker.endSyntheticTouchForTesting(x: 60, y: 300, timeMs: 136, nowUptime: 8.136)
+        tracker.beginSyntheticTouchForTesting(x: 200, y: 300, timeMs: 180, startUptime: 8.180, startEpochMs: 1_180)
+        sendSlideTouchTarget(coordinator, host.webView, x: 200, y: 300, startEpochMs: 1_180)
+        sendSlideTouchTarget(coordinator, host.webView, x: 200, y: 300, startEpochMs: 1_180, allowLeft: false, allowRight: false)
+        tracker.endSyntheticTouchForTesting(x: 60, y: 300, timeMs: 196, nowUptime: 8.196)
         XCTAssertNil(coordinator.activeSessionSeqForTesting)
         XCTAssertEqual(host.cancelLookupCount, 0)
 
@@ -4385,6 +4385,92 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         // Releasing without crossing commit threshold cancels cleanly and emits slideTransitionActive = false.
         tracker.endSyntheticTouchForTesting(x: 204.5, y: 300, timeMs: 24, nowUptime: 10.024)
         XCTAssertEqual(host.slideTransitionActiveEvents, [true, false])
+    }
+
+    @MainActor
+    func testFastFlickEndingBeforeTouchTargetInitiatesIdleFlickOnceAndResistsStaleMessages() {
+        let host = MockSlideHost()
+        host.enablesImmediateNativeIdleTouchSlide = true
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        overlay.layoutIfNeeded()
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(
+            host: host,
+            overlayView: overlay,
+            touchTracker: tracker
+        )
+        defer { coordinator.teardown() }
+
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": true,
+            "packageURL": "ebook://fast-flick",
+            "sectionIndex": 0,
+            "pageIndex": 3,
+            "totalPages": 10,
+            "reading": "ltr",
+            "hasPrevSection": false,
+            "hasNextSection": true,
+            "liveNavHidden": false,
+            "presentationSignature": "light",
+            "trackingSignature": "sig-1",
+            "themeBackground": "#ffffff"
+        ], webView: host.webView)
+        let ctx = EBookSlideSnapshotContext(
+            packageURL: "ebook://fast-flick",
+            sectionIndex: 0,
+            totalPages: 10,
+            presentationSignature: "light",
+            viewportSize: host.webView.bounds.size
+        )
+        let img = makeTestImage()
+        coordinator.storeSnapshotForTesting(img, for: .init(context: ctx, pageIndex: 2, capturedNavHidden: false, trackingSignature: "sig-1"), anchorPage: 3)
+        coordinator.storeSnapshotForTesting(img, for: .init(context: ctx, pageIndex: 3, capturedNavHidden: false, trackingSignature: "sig-1"), anchorPage: 3)
+        coordinator.storeSnapshotForTesting(img, for: .init(context: ctx, pageIndex: 4, capturedNavHidden: false, trackingSignature: "sig-1"), anchorPage: 3)
+
+        // Cancelled flick must not start even if touchTarget arrives immediately afterward.
+        let cancelledEnd = CACurrentMediaTime()
+        tracker.beginSyntheticTouchForTesting(x: 260, y: 300, timeMs: 0, startUptime: cancelledEnd - 0.024, startEpochMs: 1_000)
+        tracker.moveSyntheticTouchForTesting(x: 180, y: 300, timeMs: 12, nowUptime: cancelledEnd - 0.012)
+        tracker.endSyntheticTouchForTesting(x: 120, y: 300, timeMs: 24, nowUptime: cancelledEnd, cancelled: true)
+        XCTAssertEqual(tracker.lastEndedTouch?.touchTargetInvalidated, true)
+        sendSlideTouchTarget(coordinator, host.webView, x: 260, y: 300, startEpochMs: 1_000)
+        XCTAssertNil(coordinator.activeSessionSeqForTesting)
+
+        // Explicit invalidation after touch end (e.g. coordinator interruption) must still block a late touchTarget.
+        let invalidatedEnd = CACurrentMediaTime()
+        tracker.beginSyntheticTouchForTesting(x: 260, y: 300, timeMs: 50, startUptime: invalidatedEnd - 0.024, startEpochMs: 1_500)
+        tracker.moveSyntheticTouchForTesting(x: 180, y: 300, timeMs: 62, nowUptime: invalidatedEnd - 0.012)
+        tracker.endSyntheticTouchForTesting(x: 120, y: 300, timeMs: 74, nowUptime: invalidatedEnd)
+        XCTAssertEqual(tracker.lastEndedTouch?.touchTargetInvalidated, false)
+        tracker.invalidateTouchTarget()
+        XCTAssertEqual(tracker.lastEndedTouch?.touchTargetInvalidated, true)
+        sendSlideTouchTarget(coordinator, host.webView, x: 260, y: 300, startEpochMs: 1_500)
+        XCTAssertNil(coordinator.activeSessionSeqForTesting)
+
+        // Fast flick finishes in UIKit before WebKit's async touchTarget arrives
+        // (with 65ms cross-process epoch jitter, within the 80ms tolerance).
+        let fastFlickEnd = CACurrentMediaTime()
+        tracker.beginSyntheticTouchForTesting(x: 260, y: 300, timeMs: 100, startUptime: fastFlickEnd - 0.024, startEpochMs: 2_000)
+        tracker.moveSyntheticTouchForTesting(x: 180, y: 300, timeMs: 112, nowUptime: fastFlickEnd - 0.012)
+        tracker.endSyntheticTouchForTesting(x: 120, y: 300, timeMs: 124, nowUptime: fastFlickEnd)
+        XCTAssertEqual(tracker.lastEndedTouch?.touchTargetInvalidated, false)
+        XCTAssertNil(coordinator.activeSessionSeqForTesting)
+
+        sendSlideTouchTarget(coordinator, host.webView, x: 260, y: 300, startEpochMs: 2_065)
+        let firstSeq = coordinator.activeSessionSeqForTesting
+        XCTAssertNotNil(firstSeq, "Late touchTarget within recency window must start the ended fast flick")
+        XCTAssertEqual(coordinator.activeSessionDirectionForTesting, 1)
+
+        // Duplicate touchTarget for the same ended touch must never double-fire.
+        sendSlideTouchTarget(coordinator, host.webView, x: 260, y: 300, startEpochMs: 2_065)
+        XCTAssertEqual(coordinator.activeSessionSeqForTesting, firstSeq)
+
+        // Epoch delta beyond 80ms must be rejected even on an active touch.
+        let toleranceCheckStart = CACurrentMediaTime()
+        tracker.beginSyntheticTouchForTesting(x: 260, y: 300, timeMs: 300, startUptime: toleranceCheckStart, startEpochMs: 3_000)
+        XCTAssertFalse(tracker.updateTouchTarget(startEpochMs: 3_085, x: 260, y: 300, allowLeft: true, allowRight: true))
+        XCTAssertTrue(tracker.updateTouchTarget(startEpochMs: 3_075, x: 260, y: 300, allowLeft: true, allowRight: true))
     }
 
     @MainActor

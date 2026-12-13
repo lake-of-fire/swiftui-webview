@@ -10,17 +10,26 @@ final class EBookCurlSurface: UIView {
     override class var layerClass: AnyClass { CAMetalLayer.self }
     private var metal: CAMetalLayer { layer as! CAMetalLayer }
 
+    private struct RenderedLabelsSignature: Equatable {
+        let labels: EBookSlideSheetLabels?
+        let boundsSize: CGSize
+        let scale: CGFloat
+        let userInterfaceStyle: UIUserInterfaceStyle
+    }
+
     private let renderer: CurlRenderer
     private let paper: SIMD4<Float>
     private let startY: CGFloat
     private var page: MTLTexture
     private var labels: MTLTexture?
     private var labelBounds = SIMD4<Float>.zero
+    private var lastRenderedLabelsSignature: RenderedLabelsSignature?
     private var previousTime: CFTimeInterval = 0
 #if !targetEnvironment(simulator)
     private var pendingReveal: CFTimeInterval?
 #endif
     var currentY: CGFloat
+    var hasRenderedLabels: Bool { labels != nil }
     // Tests can observe actual submissions without running another render loop.
     var observeSubmission: ((CAMetalDrawable, MTLCommandBuffer) -> Void)?
 
@@ -54,31 +63,51 @@ final class EBookCurlSurface: UIView {
     // Pack only the page-owned labels into two short strips. Never capture
     // the reader root, a lookup popover, the WKWebView or its backing layer.
     func updateLabels(from sheet: SlideSheetLayerView) {
-        labels = nil
-        labelBounds = .zero
         let top = [sheet.topPrimaryLabel, sheet.topSecondaryLabel].filter { !$0.isHidden }
         let bottom = [sheet.bottomPercentLabel, sheet.markReadContainerView].filter { !$0.isHidden }
         let views: [UIView] = top + bottom
-        guard !views.isEmpty else { return }
+        let signature = RenderedLabelsSignature(
+            labels: sheet.appliedLabels,
+            boundsSize: bounds.size,
+            scale: window?.screen.scale ?? traitCollection.displayScale,
+            userInterfaceStyle: traitCollection.userInterfaceStyle
+        )
+        let canCache = sheet.appliedLabels != nil || views.isEmpty
+        if canCache, lastRenderedLabelsSignature == signature {
+            return
+        }
+        lastRenderedLabelsSignature = nil
+        labels = nil
+        labelBounds = .zero
+        guard !views.isEmpty else {
+            lastRenderedLabelsSignature = canCache ? signature : nil
+            return
+        }
+        guard bounds.width > 0, bounds.height > 0 else { return }
         let width = min(bounds.width, ceil(views.map { $0.bounds.width }.max() ?? 0) + 2)
         let x = (bounds.width - width) * 0.5
         let height = ceil(max(top.map { $0.frame.maxY }.max() ?? 0,
                               bottom.map { bounds.height - $0.frame.minY }.max() ?? 0)) + 1
-        guard width > 0, height * 2 <= bounds.height else { return }
+        guard width > 0, height > 0, height * 2 <= bounds.height else { return }
         let image = UIGraphicsImageRenderer(size: CGSize(width: width, height: 2 * height)).image { context in
             for view in views {
                 let shift = view.frame.midY > bounds.midY ? bounds.height - 2 * height : 0
                 context.cgContext.saveGState()
                 context.cgContext.translateBy(x: view.frame.minX - x, y: view.frame.minY - shift)
+                context.cgContext.setAlpha(view.alpha)
                 view.layer.render(in: context.cgContext)
                 context.cgContext.restoreGState()
             }
         }
         labels = renderer.textures.load(image)
-        if labels != nil { labelBounds = SIMD4(Float(x), Float(width), Float(bounds.height - height), Float(height * 2)) }
+        if labels != nil {
+            labelBounds = SIMD4(Float(x), Float(width), Float(bounds.height - height), Float(height * 2))
+            lastRenderedLabelsSignature = canCache ? signature : nil
+        }
     }
 
     func draw(amount: Double, rtl: Bool, incoming: Bool = false) -> Bool {
+        guard bounds.width > 1, bounds.height > 1 else { return false }
         let firstRequest = isHidden ? CACurrentMediaTime() : nil
         let fold = CurlFold(size: bounds.size, amount: amount, startY: startY, currentY: currentY, incoming: incoming)
         let frame = CurlRenderer.Frame(

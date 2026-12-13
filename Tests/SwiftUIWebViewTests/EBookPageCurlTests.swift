@@ -315,5 +315,98 @@ final class EBookPageCurlTests: XCTestCase {
             add(attachment)
         }
     }
+
+    @MainActor
+    func testCurlSurfaceGuardsZeroHeightDrawAndTracksOverlayLayoutResizes() throws {
+        guard let renderer = CurlRenderer() else {
+            throw XCTSkip("Metal is unavailable in this environment")
+        }
+        let image = PageCurlFixtures.page(dark: false, index: 0)
+        let paper = EBookSlideRGBA(r: 0.98, g: 0.95, b: 0.87)
+
+        // Surface refuses zero-height draw after a post-init degenerate resize.
+        let surface = try XCTUnwrap(EBookCurlSurface(
+            bounds: CGRect(x: 0, y: 0, width: 320, height: 480),
+            renderer: renderer,
+            image: image,
+            paper: paper,
+            startY: 240
+        ))
+        surface.frame = CGRect(x: 0, y: 0, width: 320, height: 0)
+        XCTAssertFalse(surface.draw(amount: 0.4, rtl: false))
+        surface.frame = CGRect(x: 0, y: 0, width: 0, height: 480)
+        XCTAssertFalse(surface.draw(amount: 0.4, rtl: false))
+
+        // CurlFold stays finite even if given zero dimensions directly.
+        let zeroFold = CurlFold(size: .zero, amount: 0.5, startY: 0, currentY: 0)
+        XCTAssertTrue(zeroFold.normal.x.isFinite && zeroFold.normal.y.isFinite)
+        XCTAssertTrue(zeroFold.tangent.isFinite && zeroFold.radius.isFinite)
+
+        // Overlay layoutSubviews resizes curlSurface on bounds change and ends curl on collapse.
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        overlay.curlEnabled = true
+        overlay.beginSlide(
+            direction: 1,
+            reading: .ltr,
+            kind: .sameSection,
+            currentImage: image,
+            neighborImage: image,
+            paperColor: paper,
+            paperLiftMax: 0.04,
+            isNearBlackPaper: false
+        )
+        let attachedSurface = try XCTUnwrap(overlay.curlSurface)
+        XCTAssertEqual(attachedSurface.frame, overlay.bounds)
+
+        overlay.frame = CGRect(x: 0, y: 0, width: 420, height: 700)
+        overlay.layoutSubviews()
+        XCTAssertEqual(overlay.curlSurface?.frame, CGRect(x: 0, y: 0, width: 420, height: 700))
+
+        overlay.frame = CGRect(x: 0, y: 0, width: 420, height: 0)
+        overlay.layoutSubviews()
+        XCTAssertNil(overlay.curlSurface, "Collapsing overlay height must end the active curl surface")
+    }
+
+    @MainActor
+    func testUpdateLabelsRetriesAfterTransientDegenerateLayout() throws {
+        guard let renderer = CurlRenderer() else {
+            throw XCTSkip("Metal is unavailable in this environment")
+        }
+        let frame = CGRect(x: 0, y: 0, width: 320, height: 480)
+        let image = PageCurlFixtures.page(dark: false, index: 0)
+        let paper = EBookSlideRGBA(r: 0.98, g: 0.95, b: 0.87)
+        let surface = try XCTUnwrap(EBookCurlSurface(
+            bounds: frame,
+            renderer: renderer,
+            image: image,
+            paper: paper,
+            startY: 240
+        ))
+        let sheet = SlideSheetLayerView(frame: frame)
+        let sheetLabels = EBookSlideSheetLabels(
+            topPrimaryText: "Chapter 1",
+            bottomPercentText: "42%",
+            topInset: 16,
+            bottomPadding: 24
+        )
+        sheet.applyLabels(sheetLabels)
+
+        // Simulate transient degenerate label geometry before layout settles;
+        // updateLabels must fail without caching the signature.
+        sheet.bottomPercentLabel.frame = .zero
+        surface.updateLabels(from: sheet)
+        XCTAssertFalse(surface.hasRenderedLabels)
+
+        // Once layout settles with the exact same appliedLabels and bounds,
+        // the retry must render and cache the label texture.
+        sheet.layoutSubviews()
+        surface.updateLabels(from: sheet)
+        XCTAssertTrue(surface.hasRenderedLabels)
+
+        // Clearing labels must release the texture cleanly.
+        sheet.applyLabels(nil)
+        surface.updateLabels(from: sheet)
+        XCTAssertFalse(surface.hasRenderedLabels)
+    }
 }
 #endif
