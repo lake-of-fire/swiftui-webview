@@ -5933,7 +5933,7 @@ extension WebViewCoordinator: WKNavigationDelegate {
                     )
                 }
                 if isInternalReaderLoaderNavigation, decision != .allow {
-                    navigator.clearActiveInternalReaderLoadSignal()
+                    navigator.clearActiveInternalReaderLoadSignal(matching: activeInternalReaderLoadID)
                 }
                 // App callbacks may authorize navigation, but an allowed
                 // reader-loader still needs its source-host block policy and
@@ -5951,7 +5951,7 @@ extension WebViewCoordinator: WKNavigationDelegate {
         if let host = canonicalRequestedURL?.host, let blockedHosts = self.webView.blockedHosts {
             if blockedHosts.contains(where: { host.contains($0) }) {
                 if isInternalReaderLoaderNavigation {
-                    navigator.clearActiveInternalReaderLoadSignal()
+                    navigator.clearActiveInternalReaderLoadSignal(matching: activeInternalReaderLoadID)
                 }
                 if isMainDocumentNavigation {
                     rejectContentRulesPolicy(
@@ -9519,8 +9519,11 @@ internal struct WebViewBackgroundStatusUserScript {
     if (document.body) {
         checkBodyBackground();
         observeBodyStyle();
-    } else if (document.documentElement) {
-        observer.observe(document.documentElement, { childList: true, subtree: true });
+    } else {
+        const root = document.documentElement || document;
+        if (root) {
+            observer.observe(root, { childList: true, subtree: true });
+        }
     }
 })()
 """

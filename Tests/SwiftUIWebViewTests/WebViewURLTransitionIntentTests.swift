@@ -724,6 +724,119 @@ final class WebViewURLTransitionIntentTests: XCTestCase {
         }
     }
 
+    func testCancelledOrBlockedLoaderPolicyPreservesNewerInternalReaderLoadSignal() async throws {
+        let capture = LoaderPolicyActionCapture()
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.setURLSchemeHandler(capture, forURLScheme: "internal")
+        let source = EnhancedWKWebView(frame: .zero, configuration: configuration)
+        defer {
+            source.stopLoading()
+            source.navigationDelegate = nil
+        }
+
+        let blockedLoaderURL = try XCTUnwrap(URL(
+            string: "internal://local/load/reader?reader-url=https%3A%2F%2Fblocked.example%2Farticle"
+        ))
+        let successorLoaderURL = try XCTUnwrap(URL(
+            string: "internal://local/load/reader?reader-url=https%3A%2F%2Fallowed.example%2Farticle"
+        ))
+        var loaderAction: WKNavigationAction?
+        let loaderCaptured = expectation(description: "Capture internal reader loader navigation action")
+        capture.allowsMainDocument = false
+        capture.receive = {
+            loaderAction = $0
+            loaderCaptured.fulfill()
+        }
+        source.navigationDelegate = capture
+        source.load(URLRequest(url: blockedLoaderURL))
+        await fulfillment(of: [loaderCaptured], timeout: 10)
+        let capturedLoaderAction = try XCTUnwrap(loaderAction)
+
+        for callbackDecision in [WKNavigationActionPolicy.cancel, WKNavigationActionPolicy.allow] {
+            let loaderWebView = EnhancedWKWebView(
+                frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+                configuration: configuration
+            )
+#if os(iOS)
+            let hostWindow = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+            hostWindow.addSubview(loaderWebView)
+            hostWindow.isHidden = false
+#elseif os(macOS)
+            let hostWindow = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 320, height: 480),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            hostWindow.contentView?.addSubview(loaderWebView)
+#endif
+            defer {
+                loaderWebView.stopLoading()
+                loaderWebView.navigationDelegate = nil
+                loaderWebView.removeFromSuperview()
+                withExtendedLifetime(hostWindow) {}
+            }
+
+            let navigator = WebViewNavigator()
+            navigator.shouldLoadFallbackOnAttach = false
+            let suspended = expectation(description: "Loader policy suspends in onNavigationAction")
+            var release: CheckedContinuation<WKNavigationActionPolicy?, Never>?
+            var callbackAdmissionClosed = false
+            let model = WebView(
+                navigator: navigator,
+                state: .constant(.empty),
+                blockedHosts: ["blocked.example"],
+                onNavigationAction: { _ in
+                    guard !callbackAdmissionClosed else { return .cancel }
+                    suspended.fulfill()
+                    return await withCheckedContinuation { release = $0 }
+                }
+            )
+            let coordinator = model.makeCoordinatorForTesting()
+            coordinator.setWebView(loaderWebView)
+            defer { coordinator.tearDownBindingsForDetachedWebView(loaderWebView) }
+
+            navigator.load(URLRequest(url: blockedLoaderURL))
+            let firstSignalID = try XCTUnwrap(navigator.activeInternalReaderLoadSignalID)
+
+            let pending = Task { @MainActor in
+                await coordinator.webView(
+                    loaderWebView,
+                    decidePolicyFor: capturedLoaderAction,
+                    preferences: WKWebpagePreferences()
+                )
+            }
+            let arrival = await XCTWaiter.fulfillment(of: [suspended], timeout: 10)
+            guard arrival == .completed, let continuation = release else {
+                callbackAdmissionClosed = true
+                pending.cancel()
+                let pendingRelease = release
+                release = nil
+                pendingRelease?.resume(returning: .cancel)
+                _ = await pending.value
+                XCTFail("Policy did not suspend before timeout")
+                return
+            }
+
+            // Issue a newer internal reader load before the earlier policy completes.
+            navigator.load(URLRequest(url: successorLoaderURL))
+            let secondSignalID = try XCTUnwrap(navigator.activeInternalReaderLoadSignalID)
+            XCTAssertNotEqual(secondSignalID, firstSignalID)
+
+            callbackAdmissionClosed = true
+            release = nil
+            continuation.resume(returning: callbackDecision)
+            let result = await pending.value
+            XCTAssertEqual(result.0, .cancel)
+            XCTAssertEqual(
+                navigator.activeInternalReaderLoadSignalID,
+                secondSignalID,
+                "Cancelled or host-blocked earlier loader policy must not clear a newer load's signal"
+            )
+        }
+    }
+
 }
 
 private final class WithdrawalCallbackCount: @unchecked Sendable {
