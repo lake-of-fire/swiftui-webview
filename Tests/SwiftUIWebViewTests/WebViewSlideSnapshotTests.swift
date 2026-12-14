@@ -226,15 +226,15 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertGreaterThan(rbFull, rbSmall)
         XCTAssertLessThan(rbFull, 56.0)
 
-        // Programmatic settle (velocity == nil) matches critically damped spring (omega=18, ~513ms full settle).
+        // Programmatic settle (velocity == nil) matches critically damped spring (omega=22, ~420ms full settle).
         let fullDuration = EBookSlideGeometry.settleDurationMs(start: 0, end: 1, velocity: 0)
-        XCTAssertGreaterThanOrEqual(fullDuration, 505)
-        XCTAssertLessThanOrEqual(fullDuration, 520)
+        XCTAssertGreaterThanOrEqual(fullDuration, 415)
+        XCTAssertLessThanOrEqual(fullDuration, 425)
         XCTAssertLessThan(EBookSlideGeometry.settleDurationMs(start: 0.9, end: 1, velocity: 0), fullDuration)
-        let at93ms = EBookSlideGeometry.settleProgress(t: 93.0 / fullDuration, start: 0, end: 1, velocity: nil, duration: fullDuration)
-        let at216ms = EBookSlideGeometry.settleProgress(t: 216.0 / fullDuration, start: 0, end: 1, velocity: nil, duration: fullDuration)
-        XCTAssertEqual(at93ms, 0.5, accuracy: 0.015)
-        XCTAssertEqual(at216ms, 0.9, accuracy: 0.015)
+        let at76ms = EBookSlideGeometry.settleProgress(t: 76.0 / fullDuration, start: 0, end: 1, velocity: nil, duration: fullDuration)
+        let at177ms = EBookSlideGeometry.settleProgress(t: 177.0 / fullDuration, start: 0, end: 1, velocity: nil, duration: fullDuration)
+        XCTAssertEqual(at76ms, 0.5, accuracy: 0.015)
+        XCTAssertEqual(at177ms, 0.9, accuracy: 0.015)
 
         // Pointer release settle is monotonic, overshoot-free, and continuous across velocity = 0.
         let cases: [(Double, Double, Double)] = [
@@ -4445,6 +4445,8 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertEqual(tracker.lastEndedTouch?.touchTargetInvalidated, false)
         tracker.invalidateTouchTarget()
         XCTAssertEqual(tracker.lastEndedTouch?.touchTargetInvalidated, true)
+        tracker.reset()
+        XCTAssertNil(tracker.lastEndedTouch)
         sendSlideTouchTarget(coordinator, host.webView, x: 260, y: 300, startEpochMs: 1_500)
         XCTAssertNil(coordinator.activeSessionSeqForTesting)
 
@@ -4454,6 +4456,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         tracker.beginSyntheticTouchForTesting(x: 260, y: 300, timeMs: 100, startUptime: fastFlickEnd - 0.024, startEpochMs: 2_000)
         tracker.moveSyntheticTouchForTesting(x: 180, y: 300, timeMs: 112, nowUptime: fastFlickEnd - 0.012)
         tracker.endSyntheticTouchForTesting(x: 120, y: 300, timeMs: 124, nowUptime: fastFlickEnd)
+        tracker.reset() // UIKit resets the recognizer before the late WebKit report.
         XCTAssertEqual(tracker.lastEndedTouch?.touchTargetInvalidated, false)
         XCTAssertNil(coordinator.activeSessionSeqForTesting)
 
@@ -4465,6 +4468,18 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         // Duplicate touchTarget for the same ended touch must never double-fire.
         sendSlideTouchTarget(coordinator, host.webView, x: 260, y: 300, startEpochMs: 2_065)
         XCTAssertEqual(coordinator.activeSessionSeqForTesting, firstSeq)
+
+        // A second, reverse flick can land before the first turn's commit returns.
+        // It still needs its own DOM eligibility, even across the UIKit reset.
+        let reverseEnd = CACurrentMediaTime()
+        tracker.beginSyntheticTouchForTesting(x: 120, y: 300, timeMs: 200, startUptime: reverseEnd - 0.024, startEpochMs: 2_500)
+        tracker.moveSyntheticTouchForTesting(x: 180, y: 300, timeMs: 212, nowUptime: reverseEnd - 0.012)
+        tracker.endSyntheticTouchForTesting(x: 260, y: 300, timeMs: 224, nowUptime: reverseEnd)
+        tracker.reset()
+        XCTAssertEqual(coordinator.activeSessionSeqForTesting, firstSeq)
+        sendSlideTouchTarget(coordinator, host.webView, x: 120, y: 300, startEpochMs: 2_500)
+        XCTAssertNotEqual(coordinator.activeSessionSeqForTesting, firstSeq)
+        XCTAssertEqual(coordinator.activeSessionDirectionForTesting, -1)
 
         // Epoch delta beyond 80ms must be rejected even on an active touch.
         let toleranceCheckStart = CACurrentMediaTime()
@@ -4911,6 +4926,11 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertFalse(overlay.underSheetView.markReadContainerView.isHidden)
         XCTAssertEqual(overlay.overSheetView.markReadCircleView.frame.width, 23, accuracy: 0.5)
         XCTAssertEqual(overlay.underSheetView.markReadCircleView.frame.width, 31, accuracy: 0.5)
+
+        let sheet = overlay.underSheetView
+        let icon = sheet.markReadGlassView == nil ? sheet.markReadIconView : sheet.markReadGlassIconView
+        XCTAssertEqual(icon.tintColor, sheet.bottomPercentLabel.textColor)
+        XCTAssertEqual(sheet.markReadContainerView.alpha, 1)
 
         // Updating neighbor labels dynamically reflects newly-discovered read state.
         let incomingRead = chrome.resolvedLabels(
