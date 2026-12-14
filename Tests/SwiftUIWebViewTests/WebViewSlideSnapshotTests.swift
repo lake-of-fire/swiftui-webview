@@ -6036,5 +6036,310 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertEqual(coordinator.activeSessionSeqForTesting, 2)
         XCTAssertFalse(overlay.isHidden, "Hiding session 1 must not hide overlay layers belonging to re-entrant session 2")
     }
+
+    @MainActor
+    func testRecentEndedTouchRejectsCancelledInvalidatedAndClearedTouches() {
+        let host = MockSlideHost()
+        host.enablesImmediateNativeIdleTouchSlide = false
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        overlay.layoutIfNeeded()
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(
+            host: host,
+            overlayView: overlay,
+            touchTracker: tracker
+        )
+        defer { coordinator.teardown() }
+
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": true,
+            "packageURL": "ebook://recent-ended-touch",
+            "sectionIndex": 0,
+            "pageIndex": 2,
+            "totalPages": 6,
+            "liveNavHidden": false,
+            "presentationSignature": "light",
+            "trackingSignature": "sig-1",
+            "themeBackground": "#ffffff",
+            "reading": "ltr",
+            "hasPrevSection": false,
+            "hasNextSection": false,
+        ], webView: host.webView)
+
+        let now = CACurrentMediaTime()
+        let nowMs = now * 1000.0
+
+        // 1. Cancelled touch must be rejected by recentEndedTouch and handleBegin.
+        tracker.beginSyntheticTouchForTesting(x: 260, y: 300, timeMs: nowMs - 24, startUptime: now - 0.024, startEpochMs: 1_000)
+        tracker.moveSyntheticTouchForTesting(x: 180, y: 300, timeMs: nowMs - 12, nowUptime: now - 0.012)
+        tracker.endSyntheticTouchForTesting(x: 120, y: 300, timeMs: nowMs, nowUptime: now, cancelled: true)
+        XCTAssertNil(tracker.recentEndedTouch(withinMs: 400), "Cancelled touch must not be adopted by recentEndedTouch")
+        coordinator.handleMessage([
+            "action": "begin",
+            "seq": 10,
+            "sectionIndex": 0,
+            "page": 2,
+            "targetPage": 3,
+            "totalPages": 6,
+            "direction": 1,
+            "reading": "ltr",
+            "kind": "sameSection",
+            "isTouch": true,
+            "hasPrevSection": false,
+            "hasNextSection": false,
+            "progress": 0.2,
+        ], webView: host.webView)
+        XCTAssertNil(coordinator.activeSessionSeqForTesting, "handleBegin must not adopt a cancelled ended touch")
+
+        // 2. Explicitly invalidated touch must be rejected by recentEndedTouch and handleBegin.
+        let now2 = CACurrentMediaTime()
+        let now2Ms = now2 * 1000.0
+        tracker.beginSyntheticTouchForTesting(x: 260, y: 300, timeMs: now2Ms - 24, startUptime: now2 - 0.024, startEpochMs: 2_000)
+        tracker.moveSyntheticTouchForTesting(x: 180, y: 300, timeMs: now2Ms - 12, nowUptime: now2 - 0.012)
+        tracker.endSyntheticTouchForTesting(x: 120, y: 300, timeMs: now2Ms, nowUptime: now2, cancelled: false)
+        XCTAssertNotNil(tracker.recentEndedTouch(withinMs: 400))
+        tracker.invalidateTouchTarget()
+        XCTAssertNil(tracker.recentEndedTouch(withinMs: 400), "Invalidated touch must not be adopted by recentEndedTouch")
+        coordinator.handleMessage([
+            "action": "begin",
+            "seq": 11,
+            "sectionIndex": 0,
+            "page": 2,
+            "targetPage": 3,
+            "totalPages": 6,
+            "direction": 1,
+            "reading": "ltr",
+            "kind": "sameSection",
+            "isTouch": true,
+            "hasPrevSection": false,
+            "hasNextSection": false,
+            "progress": 0.2,
+        ], webView: host.webView)
+        XCTAssertNil(coordinator.activeSessionSeqForTesting, "handleBegin must not adopt an invalidated ended touch")
+
+        // 3. DOM target rejection (allowLeft/allowRight == false) after touch end must invalidate and block handleBegin.
+        let now3 = CACurrentMediaTime()
+        let now3Ms = now3 * 1000.0
+        tracker.beginSyntheticTouchForTesting(x: 260, y: 300, timeMs: now3Ms - 24, startUptime: now3 - 0.024, startEpochMs: 3_000)
+        tracker.moveSyntheticTouchForTesting(x: 180, y: 300, timeMs: now3Ms - 12, nowUptime: now3 - 0.012)
+        tracker.endSyntheticTouchForTesting(x: 120, y: 300, timeMs: now3Ms, nowUptime: now3, cancelled: false)
+        sendSlideTouchTarget(coordinator, host.webView, x: 260, y: 300, startEpochMs: 3_000, allowLeft: false, allowRight: false)
+        XCTAssertNil(tracker.recentEndedTouch(withinMs: 400), "Disallowed DOM target must invalidate recentEndedTouch")
+
+        // 3b. Active-phase DOM target rejection (allowLeft/allowRight == false before touch end)
+        //     must survive finishTrackedTouch and block recentEndedTouch and handleBegin.
+        let now3b = CACurrentMediaTime()
+        let now3bMs = now3b * 1000.0
+        tracker.beginSyntheticTouchForTesting(x: 260, y: 300, timeMs: now3bMs - 24, startUptime: now3b - 0.024, startEpochMs: 3_500)
+        sendSlideTouchTarget(coordinator, host.webView, x: 260, y: 300, startEpochMs: 3_500, allowLeft: false, allowRight: false)
+        tracker.moveSyntheticTouchForTesting(x: 180, y: 300, timeMs: now3bMs - 12, nowUptime: now3b - 0.012)
+        tracker.endSyntheticTouchForTesting(x: 120, y: 300, timeMs: now3bMs, nowUptime: now3b, cancelled: false)
+        XCTAssertNil(tracker.recentEndedTouch(withinMs: 400), "Active-phase disallowed DOM target must remain invalidated after touch end")
+        coordinator.handleMessage([
+            "action": "begin",
+            "seq": 12,
+            "sectionIndex": 0,
+            "page": 2,
+            "targetPage": 3,
+            "totalPages": 6,
+            "direction": 1,
+            "reading": "ltr",
+            "kind": "sameSection",
+            "isTouch": true,
+            "hasPrevSection": false,
+            "hasNextSection": false,
+            "progress": 0.2,
+        ], webView: host.webView)
+        XCTAssertNil(coordinator.activeSessionSeqForTesting, "handleBegin must not adopt a touch rejected during active phase")
+
+        // 3c. Geometry mismatch on a late touchTarget (short < 12px flick with allowed DOM target)
+        //     must record resolution without invalidating recentEndedTouch for JS handleBegin.
+        let now3c = CACurrentMediaTime()
+        let now3cMs = now3c * 1000.0
+        tracker.beginSyntheticTouchForTesting(x: 260, y: 300, timeMs: now3cMs - 24, startUptime: now3c - 0.024, startEpochMs: 3_750)
+        tracker.moveSyntheticTouchForTesting(x: 256, y: 300, timeMs: now3cMs - 12, nowUptime: now3c - 0.012)
+        tracker.endSyntheticTouchForTesting(x: 252, y: 300, timeMs: now3cMs, nowUptime: now3c, cancelled: false)
+        sendSlideTouchTarget(coordinator, host.webView, x: 260, y: 300, startEpochMs: 3_750, allowLeft: true, allowRight: true)
+        XCTAssertEqual(tracker.lastEndedTouch?.hadTouchTargetResolution, true)
+        XCTAssertEqual(tracker.lastEndedTouch?.touchTargetInvalidated, false)
+        XCTAssertNotNil(tracker.recentEndedTouch(withinMs: 400), "Geometry mismatch on allowed DOM target must not invalidate recentEndedTouch")
+
+        // 4. Valid touchTarget when immediate native idle slide is disabled still allows JS handleBegin adoption,
+        //    and resetForWebViewChange clears lastEndedTouch completely.
+        let now4 = CACurrentMediaTime()
+        let now4Ms = now4 * 1000.0
+        tracker.beginSyntheticTouchForTesting(x: 260, y: 300, timeMs: now4Ms - 24, startUptime: now4 - 0.024, startEpochMs: 4_000)
+        tracker.moveSyntheticTouchForTesting(x: 180, y: 300, timeMs: now4Ms - 12, nowUptime: now4 - 0.012)
+        tracker.endSyntheticTouchForTesting(x: 120, y: 300, timeMs: now4Ms, nowUptime: now4, cancelled: false)
+        sendSlideTouchTarget(coordinator, host.webView, x: 260, y: 300, startEpochMs: 4_000, allowLeft: true, allowRight: true)
+        XCTAssertNotNil(tracker.recentEndedTouch(withinMs: 400), "Valid touchTarget when native idle slide is unavailable must remain adoptable by handleBegin")
+        coordinator.resetForWebViewChange(reason: "test")
+        XCTAssertNil(tracker.lastEndedTouch, "resetForWebViewChange must clear lastEndedTouch")
+    }
+
+    @MainActor
+    func testHandleViewportResizeClearsKnownStateAndFinalizesCommittedLiveUnderneathPeekWithoutScrollRestore() async {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let host = MockSlideHost()
+        host.enablesImmediateNativeIdleTouchSlide = true
+        window.addSubview(host.webView)
+        window.makeKeyAndVisible()
+        defer {
+            host.webView.removeFromSuperview()
+            window.isHidden = true
+        }
+
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        overlay.layoutIfNeeded()
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(
+            host: host,
+            overlayView: overlay,
+            touchTracker: tracker
+        )
+        defer { coordinator.teardown() }
+
+        var skipScrollRestorePeekCalls = 0
+        var fullScrollRestorePeekCalls = 0
+        var cancelTurnCalls = 0
+        var cancelledTurnSeqs: [Int] = []
+        coordinator.callAsyncJSOverrideForTesting = { body, args in
+            if body.contains("beginLiveSlideMissJump") {
+                return ["ok": true, "page": args["page"] ?? 3]
+            }
+            if body.contains("endSilentSnapshotPeek({ skipScrollRestore: true })") {
+                skipScrollRestorePeekCalls += 1
+                return ["ok": true]
+            }
+            if body.contains("endSilentSnapshotPeek()") {
+                fullScrollRestorePeekCalls += 1
+                return ["ok": true, "restored": true]
+            }
+            if body.contains("manabiCompleteNativeSlideTurn(seq, false)") {
+                cancelTurnCalls += 1
+                if let seq = (args["seq"] as? NSNumber)?.intValue ?? (args["seq"] as? Int) {
+                    cancelledTurnSeqs.append(seq)
+                }
+                return ["ok": true, "committed": false, "moved": false]
+            }
+            return ["ok": true]
+        }
+
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": true,
+            "packageURL": "ebook://resize-live-jump",
+            "sectionIndex": 0,
+            "pageIndex": 2,
+            "totalPages": 10,
+            "liveNavHidden": false,
+            "presentationSignature": "light",
+            "trackingSignature": "sig-1",
+            "themeBackground": "#ffffff",
+            "reading": "ltr",
+            "hasPrevSection": true,
+            "hasNextSection": true,
+        ], webView: host.webView)
+        let ctx = EBookSlideSnapshotContext(
+            packageURL: "ebook://resize-live-jump",
+            sectionIndex: 0,
+            totalPages: 10,
+            presentationSignature: "light",
+            viewportSize: host.webView.bounds.size
+        )
+        let currentImg = makeTestImage(color: .systemBlue)
+        coordinator.storeSnapshotForTesting(currentImg, for: .init(context: ctx, pageIndex: 2, capturedNavHidden: false, trackingSignature: "sig-1"), anchorPage: 2)
+        XCTAssertTrue(coordinator.canStartNativeIdleSlideNow())
+
+        // Start a forward touch drag where neighbor page 3 is uncached so live-underneath jump reveals it.
+        let t0 = CACurrentMediaTime()
+        beginEligibleSlideTouch(tracker, coordinator, host.webView, x: 320, y: 200, timeMs: t0 * 1000.0, startUptime: t0)
+        tracker.moveSyntheticTouchForTesting(x: 160, y: 200, timeMs: (t0 + 0.02) * 1000.0, nowUptime: t0 + 0.02)
+        XCTAssertNotNil(coordinator.activeSessionSeqForTesting)
+
+        for _ in 0..<20 where !overlay.underSheetView.paperView.isHidden {
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(overlay.underSheetView.paperView.isHidden, "Live underneath jump should have revealed page 3")
+
+        // Release as a committing flick (shouldCommit == true, isLiveUnderneathRevealed == true).
+        tracker.endSyntheticTouchForTesting(x: 60, y: 200, timeMs: (t0 + 0.04) * 1000.0, nowUptime: t0 + 0.04, cancelled: false)
+
+        // Trigger viewport resize mid-commit.
+        coordinator.handleViewportResize(newSize: CGSize(width: 844, height: 390))
+
+        for _ in 0..<20 where skipScrollRestorePeekCalls == 0 {
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        XCTAssertNil(coordinator.activeSessionSeqForTesting)
+        XCTAssertFalse(coordinator.canStartNativeIdleSlideNow(), "handleViewportResize must clear stale knownState until post-reflow stateReady arrives")
+        XCTAssertEqual(skipScrollRestorePeekCalls, 1, "Committed live-underneath turn must finalize peek with skipScrollRestore: true")
+        XCTAssertEqual(fullScrollRestorePeekCalls, 0, "Committed live-underneath turn must not snap backward via scroll-restoring endSilentSnapshotPeek()")
+        XCTAssertEqual(cancelTurnCalls, 0, "handleViewportResize must not dispatch JS rollback cancel for a native-initiated (seq < 0) turn")
+
+        // JS-initiated (seq > 0) committed live-underneath turn must still finalize peek without
+        // restoring scroll AND dispatch JS cancel-only cleanup for `#pendingNativeSlideTurns`.
+        host.enablesImmediateNativeIdleTouchSlide = false
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": true,
+            "packageURL": "ebook://resize-live-jump",
+            "sectionIndex": 0,
+            "pageIndex": 2,
+            "totalPages": 10,
+            "liveNavHidden": false,
+            "presentationSignature": "light",
+            "trackingSignature": "sig-2",
+            "themeBackground": "#ffffff",
+            "reading": "ltr",
+            "hasPrevSection": true,
+            "hasNextSection": true,
+        ], webView: host.webView)
+        coordinator.storeSnapshotForTesting(currentImg, for: .init(context: ctx, pageIndex: 2, capturedNavHidden: false, trackingSignature: "sig-2"), anchorPage: 2)
+
+        let t1 = CACurrentMediaTime()
+        tracker.beginSyntheticTouchForTesting(x: 320, y: 200, timeMs: t1 * 1000.0, startUptime: t1, startEpochMs: 9_000)
+        tracker.moveSyntheticTouchForTesting(x: 160, y: 200, timeMs: (t1 + 0.02) * 1000.0, nowUptime: t1 + 0.02)
+        coordinator.handleMessage([
+            "action": "begin",
+            "seq": 42,
+            "sectionIndex": 0,
+            "page": 2,
+            "targetPage": 3,
+            "totalPages": 10,
+            "direction": 1,
+            "reading": "ltr",
+            "kind": "sameSection",
+            "isTouch": true,
+            "hasPrevSection": true,
+            "hasNextSection": true,
+            "progress": 0.4,
+        ], webView: host.webView)
+        XCTAssertEqual(coordinator.activeSessionSeqForTesting, 42)
+
+        for _ in 0..<20 where !overlay.underSheetView.paperView.isHidden {
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(overlay.underSheetView.paperView.isHidden, "JS-initiated live underneath jump should have revealed page 3")
+
+        tracker.endSyntheticTouchForTesting(x: 60, y: 200, timeMs: (t1 + 0.04) * 1000.0, nowUptime: t1 + 0.04, cancelled: false)
+        coordinator.handleViewportResize(newSize: CGSize(width: 390, height: 844))
+
+        for _ in 0..<20 where skipScrollRestorePeekCalls < 2 || cancelTurnCalls < 1 {
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        XCTAssertNil(coordinator.activeSessionSeqForTesting)
+        XCTAssertEqual(skipScrollRestorePeekCalls, 2, "JS-initiated committed live-underneath turn must finalize peek with skipScrollRestore: true")
+        XCTAssertEqual(fullScrollRestorePeekCalls, 0, "JS-initiated committed live-underneath turn must not snap backward via scroll-restoring endSilentSnapshotPeek()")
+        XCTAssertEqual(cancelTurnCalls, 1, "JS-initiated (seq > 0) turn interrupted by viewportResize must dispatch JS cancel-only cleanup")
+        XCTAssertEqual(cancelledTurnSeqs, [42])
+    }
 #endif
 }

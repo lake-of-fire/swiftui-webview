@@ -2785,7 +2785,7 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         let cancelled: Bool
         let rejectedAsVerticalOrDelayed: Bool
         let horizontalClaimDirection: Int?
-        let hadTouchTargetResolution: Bool
+        var hadTouchTargetResolution: Bool
         var consumedForBegin: Bool = false
         var touchTargetInvalidated: Bool = false
     }
@@ -2900,14 +2900,23 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
               abs(x - Double(snapshot.startX)) <= 8,
               abs(y - Double(snapshot.startY)) <= 8,
               nowUptime - snapshot.recordedAtUptime <= Self.lateTouchTargetWindowSeconds else { return nil }
-        lastEndedTouch?.touchTargetInvalidated = true
-        guard allowLeft || allowRight else { return nil }
+        guard allowLeft || allowRight else {
+            lastEndedTouch?.touchTargetInvalidated = true
+            return nil
+        }
         let dx = snapshot.endX - snapshot.startX
         let dy = snapshot.endY - snapshot.startY
         guard abs(dx) >= 12,
               abs(dx) > abs(dy),
-              snapshot.horizontalClaimDirection == (dx < 0 ? -1 : 1),
-              dx < 0 ? allowLeft : allowRight else { return nil }
+              snapshot.horizontalClaimDirection == (dx < 0 ? -1 : 1) else {
+            lastEndedTouch?.hadTouchTargetResolution = true
+            return nil
+        }
+        guard dx < 0 ? allowLeft : allowRight else {
+            lastEndedTouch?.touchTargetInvalidated = true
+            return nil
+        }
+        lastEndedTouch?.hadTouchTargetResolution = true
         return snapshot
     }
 
@@ -3026,7 +3035,7 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
             rejectedAsVerticalOrDelayed: touchRejectedAsVerticalOrDelayed,
             horizontalClaimDirection: horizontalClaimDirection,
             hadTouchTargetResolution: touchTarget != nil || touchTargetInvalidated,
-            touchTargetInvalidated: cancelled
+            touchTargetInvalidated: cancelled || touchTargetInvalidated
         )
         trackedTouchID = nil
         maxAbsDeltaX = 0
@@ -3089,8 +3098,8 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
             id: ObjectIdentifier(touch),
             x: location.x,
             y: location.y,
-            timeMs: event.timestamp * 1000.0,
-            startUptime: CACurrentMediaTime(),
+            timeMs: touch.timestamp * 1000.0,
+            startUptime: touch.timestamp,
             startEpochMs: 0
         )
     }
@@ -3230,7 +3239,9 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         includeConsumed: Bool = false
     ) -> EndedTouchSnapshot? {
         guard let snapshot = lastEndedTouch,
+              !snapshot.cancelled,
               !snapshot.rejectedAsVerticalOrDelayed,
+              !snapshot.touchTargetInvalidated,
               (includeConsumed || !snapshot.consumedForBegin),
               snapshot.maxAbsDeltaX >= minimumHorizontalTravel else { return nil }
         let nowMs = CACurrentMediaTime() * 1000.0
@@ -3240,6 +3251,10 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
 
     func consumeEndedTouch() {
         lastEndedTouch?.consumedForBegin = true
+    }
+
+    func clearEndedTouch() {
+        lastEndedTouch = nil
     }
 }
 #elseif os(macOS)
@@ -4122,26 +4137,29 @@ final class EBookNativeSlideCoordinator {
     private var harvestGate = EBookSlideHarvestGate()
     private var activeSession: ActiveSession?
     private var knownState: KnownState?
+    // All `nonisolated(unsafe)` Task, CADisplayLink, and notification-token properties below are
+    // strictly @MainActor-confined during the coordinator's lifetime and are only accessed
+    // nonisolated in `deinit` to cancel/invalidate/remove them on teardown.
     nonisolated(unsafe) private var displayLink: CADisplayLink?
-    private var idleHarvestTask: (task: Task<Void, Never>, deadline: UInt64, state: KnownState?)?
-    private var activeHarvestTask: Task<Void, Never>?
+    nonisolated(unsafe) private var idleHarvestTask: (task: Task<Void, Never>, deadline: UInt64, state: KnownState?)?
+    nonisolated(unsafe) private var activeHarvestTask: Task<Void, Never>?
     private struct PendingClearJSDeferredSwipe {
         let maxTouchStartEpochMs: Double
         let suppressActivePointer: Bool
     }
 
-    private var pendingPeekRestoreTask: Task<Void, Never>?
+    nonisolated(unsafe) private var pendingPeekRestoreTask: Task<Void, Never>?
     private var pendingPeekRestoreTaskID: UInt64 = 0
     private var interruptedHarvestRestoreID: UInt64?
     private var restoringInterruptedHarvest: Bool {
         pendingPeekRestoreTask != nil && interruptedHarvestRestoreID == pendingPeekRestoreTaskID
     }
-    private var pendingBeginSnapshotTask: Task<Void, Never>?
-    private var pendingTouchNeighborSnapshotTask: Task<Void, Never>?
+    nonisolated(unsafe) private var pendingBeginSnapshotTask: Task<Void, Never>?
+    nonisolated(unsafe) private var pendingTouchNeighborSnapshotTask: Task<Void, Never>?
     private var pendingTouchNeighborSnapshotTaskID: UInt64 = 0
-    private var clearJSDeferredSwipeTask: Task<Void, Never>?
+    nonisolated(unsafe) private var clearJSDeferredSwipeTask: Task<Void, Never>?
     private var pendingClearJSDeferredSwipe: PendingClearJSDeferredSwipe?
-    private var displayPreparationTasks: [UInt64: Task<Void, Never>] = [:]
+    nonisolated(unsafe) private var displayPreparationTasks: [UInt64: Task<Void, Never>] = [:]
     private var preparedDisplayEntryIDs: Set<UInt64> = []
     private var activeTouchPeekCurtainImage: WebViewSnapshotPlatformImage?
     private var pendingBeginAfterProtectedCommit: PendingBeginRequest?
@@ -4150,7 +4168,7 @@ final class EBookNativeSlideCoordinator {
     private var preferredHarvestDirection: Int = 1
     private var preferredHarvestDirectionStreak: Int = 2
     private var harvestTurnCadence = HarvestTurnCadence()
-    private var inFlightJSCommitTask: Task<Void, Never>?
+    nonisolated(unsafe) private var inFlightJSCommitTask: Task<Void, Never>?
     private var inFlightJSCommitID: UUID?
     private var pendingChainedCommit: PendingChainedCommit?
     private var currentTouchOwnedByNativeChain = false
@@ -4158,7 +4176,7 @@ final class EBookNativeSlideCoordinator {
     private var lastEndedTouchBeganWhileSlideDisabled = false
     private var lastNativeChainedTouchEndUptime: CFTimeInterval = 0
     private var harvestPreflightRetryCount = 0
-    private var safetyTimeoutTask: Task<Void, Never>?
+    nonisolated(unsafe) private var safetyTimeoutTask: Task<Void, Never>?
     private var pendingReharvestAfterCurrent = false
     private var pendingPurgeAfterActiveSession = false
     private var pendingCurrentInvalidationAfterActiveSession = false
@@ -4473,6 +4491,17 @@ final class EBookNativeSlideCoordinator {
 
     deinit {
         displayLink?.invalidate()
+        idleHarvestTask?.task.cancel()
+        activeHarvestTask?.cancel()
+        pendingPeekRestoreTask?.cancel()
+        pendingBeginSnapshotTask?.cancel()
+        pendingTouchNeighborSnapshotTask?.cancel()
+        clearJSDeferredSwipeTask?.cancel()
+        for task in displayPreparationTasks.values {
+            task.cancel()
+        }
+        inFlightJSCommitTask?.cancel()
+        safetyTimeoutTask?.cancel()
         for token in notificationTokens {
             NotificationCenter.default.removeObserver(token)
         }
@@ -4481,6 +4510,7 @@ final class EBookNativeSlideCoordinator {
     private func clearCommitPipelineState() {
 #if os(iOS)
         touchTracker?.invalidateTouchTarget()
+        touchTracker?.clearEndedTouch()
 #endif
         if let pending = pendingBeginAfterProtectedCommit {
             pendingBeginAfterProtectedCommit = nil
@@ -4765,6 +4795,7 @@ final class EBookNativeSlideCoordinator {
         harvestTurnCadence = HarvestTurnCadence()
         clearCommitPipelineState()
         lastNativeChainedTouchEndUptime = 0
+        lastCoverLockedAt = 0
         harvestPreflightRetryCount = 0
         _ = harvestGate.cancelForInvalidation()
         harvestGate.markPeekRestored()
@@ -4777,7 +4808,7 @@ final class EBookNativeSlideCoordinator {
     }
 
     func handleViewportResize(newSize _: CGSize) {
-        invalidateAndPurge(reason: "viewportResize", rescheduleHarvest: knownState?.enabled == true)
+        invalidateAndPurge(reason: "viewportResize", rescheduleHarvest: false)
     }
 
 #if os(macOS)
@@ -4876,10 +4907,15 @@ final class EBookNativeSlideCoordinator {
         pendingDeferredTrackingSignature = nil
         pendingForceStateSyncHarvest = false
         pendingRescheduleAfterActiveSession = false
+        var skipPeekScrollRestore = false
         if isDestructiveInvalidation {
+            if reason == "viewportResize" {
+                knownState = nil
+            }
             clearCommitPipelineState()
             if let session = activeSession {
-                endActiveSession(hideOverlay: true)
+                skipPeekScrollRestore = session.shouldCommit && session.isLiveUnderneathRevealed
+                endActiveSession(hideOverlay: true, skipPeekScrollRestore: skipPeekScrollRestore)
                 if session.seq > 0 && !session.jsCommitCompleted {
                     dispatchJSCancelOnly(seq: session.seq)
                 }
@@ -4902,7 +4938,7 @@ final class EBookNativeSlideCoordinator {
 #if DEBUG
         Self.debugLogger.debug("invalidate reason=\(reason, privacy: .public) reschedule=\(rescheduleHarvest)")
 #endif
-        cancelHarvest(restorePeekIfNeeded: true)
+        cancelHarvest(restorePeekIfNeeded: !skipPeekScrollRestore)
         harvestPreflightRetryCount = 0
         if let pending = pendingBeginAfterProtectedCommit {
             pendingBeginAfterProtectedCommit = nil
@@ -8069,7 +8105,7 @@ final class EBookNativeSlideCoordinator {
     }
 
     @discardableResult
-    private func endActiveSession(hideOverlay: Bool) -> Bool {
+    private func endActiveSession(hideOverlay: Bool, skipPeekScrollRestore: Bool = false) -> Bool {
         cancelChapterPreparation()
         stopDisplayLink()
         pendingBeginSnapshotTask?.cancel()
@@ -8081,10 +8117,10 @@ final class EBookNativeSlideCoordinator {
         if harvestGate.isPeekActive && pendingPeekRestoreTask == nil {
             let needsRestore = harvestGate.cancelForInvalidation()
             if needsRestore {
-                if hideOverlay, overlayView.curtainImage == nil, let touchPeekCurtain {
+                if !skipPeekScrollRestore, hideOverlay, overlayView.curtainImage == nil, let touchPeekCurtain {
                     overlayView.showCurtain(touchPeekCurtain)
                 }
-                triggerPeekRestoreIfNeeded()
+                triggerPeekRestoreIfNeeded(skipScrollRestore: skipPeekScrollRestore)
             }
         }
         safetyTimeoutTask?.cancel()
@@ -8097,7 +8133,7 @@ final class EBookNativeSlideCoordinator {
             // When the live drag used a synchronous `snapshotView` fallback (`touchPeekCurtain == nil`),
             // keep the current page's slide layer locked as cover until `triggerPeekRestoreIfNeeded` finishes.
             var keepSlideLayersUntilPeekRestore = false
-            if pendingPeekRestoreTask != nil {
+            if pendingPeekRestoreTask != nil && !skipPeekScrollRestore {
                 if overlayView.curtainImage == nil, let touchPeekCurtain {
                     overlayView.showCurtain(touchPeekCurtain)
                 } else if overlayView.curtainImage != nil {
@@ -8239,7 +8275,7 @@ final class EBookNativeSlideCoordinator {
         }
     }
 
-    private func triggerPeekRestoreIfNeeded() {
+    private func triggerPeekRestoreIfNeeded(skipScrollRestore: Bool = false) {
         guard pendingPeekRestoreTask == nil else { return }
         pendingPeekRestoreTaskID &+= 1
         let taskID = pendingPeekRestoreTaskID
@@ -8266,12 +8302,19 @@ final class EBookNativeSlideCoordinator {
                 return
             }
             _ = await self.callAsyncJS(
-                """
-                if (typeof window.reader?.endSilentSnapshotPeek === 'function') {
-                    return await window.reader.endSilentSnapshotPeek();
-                }
-                return null;
-                """,
+                skipScrollRestore
+                    ? """
+                    if (typeof window.reader?.endSilentSnapshotPeek === 'function') {
+                        return await window.reader.endSilentSnapshotPeek({ skipScrollRestore: true });
+                    }
+                    return null;
+                    """
+                    : """
+                    if (typeof window.reader?.endSilentSnapshotPeek === 'function') {
+                        return await window.reader.endSilentSnapshotPeek();
+                    }
+                    return null;
+                    """,
                 arguments: [:],
                 in: webView
             )
@@ -8326,8 +8369,17 @@ final class EBookNativeSlideCoordinator {
             pendingReharvestAfterCurrent = true
             return
         }
-        activeHarvestTask = Task { @MainActor [weak self] in
-            await self?.runHarvest(token: token, webView: webView)
+        activeHarvestTask = Task { @MainActor [weak self, weak webView] in
+            guard let self else { return }
+            guard let webView else {
+                if self.harvestGate.generation == token {
+                    self.activeHarvestTask = nil
+                }
+                self.harvestGate.finishHarvest(for: token)
+                self.consumePendingReharvestIfReady()
+                return
+            }
+            await self.runHarvest(token: token, webView: webView)
         }
     }
 
