@@ -5866,6 +5866,9 @@ extension WebViewCoordinator: WKNavigationDelegate {
             : nil
         let isInternalReaderLoaderNavigation = isMainDocumentNavigation
             && canonicalContentURLForReaderLoader(navigationAction.request.url) != nil
+        let activeInternalReaderLoadID = isInternalReaderLoaderNavigation
+            ? navigator.activeInternalReaderLoadSignalID
+            : nil
         // A malformed loader request has no trustworthy article identity.
         // Reject it before app callbacks can explicitly allow navigation.
         if isMainDocumentNavigation,
@@ -5907,6 +5910,19 @@ extension WebViewCoordinator: WKNavigationDelegate {
             guard ownsWebView(webView),
                   navigationPolicyGeneration == policyGeneration,
                   documentCallbackGeneration == policyDocumentGeneration else {
+                if isMainDocumentNavigation {
+                    if ownsWebView(webView) {
+                        rejectContentRulesPolicy(
+                            ownedBy: contentRulesBypassOwner,
+                            on: webView
+                        )
+                    } else if let contentRulesBypassOwner {
+                        _ = navigator.finishContentRulesBypass(contentRulesBypassOwner)
+                    }
+                }
+                if isInternalReaderLoaderNavigation {
+                    navigator.clearActiveInternalReaderLoadSignal(matching: activeInternalReaderLoadID)
+                }
                 return (.cancel, preferences)
             }
             if let decision {
@@ -6730,6 +6746,17 @@ public class WebViewNavigator: NSObject, ObservableObject {
             defaults.removeObject(forKey: activeInternalReaderLoaderURLKey)
         }
 #endif
+    }
+
+    @MainActor
+    var activeInternalReaderLoadSignalID: UUID? {
+        publishedInternalReaderLoadID
+    }
+
+    @MainActor
+    fileprivate func clearActiveInternalReaderLoadSignal(matching loadID: UUID?) {
+        guard publishedInternalReaderLoadID == loadID else { return }
+        clearActiveInternalReaderLoadSignal()
     }
 
     @MainActor
@@ -9434,7 +9461,7 @@ public class WebViewScriptCaller: /*Equatable,*/ Identifiable, ObservableObject 
 }
 
 @MainActor
-fileprivate struct WebViewBackgroundStatusUserScript {
+internal struct WebViewBackgroundStatusUserScript {
     let userScript: WebViewUserScript
     
     init() {
@@ -9465,35 +9492,34 @@ fileprivate struct WebViewBackgroundStatusUserScript {
         }
     }
 
-    const observer = new MutationObserver((mutations) => {
-        checkBodyBackground();
-        mutations.forEach((mutation) => {
-            if (mutation.type === 'childList' && document.body) {
-                checkBodyBackground();
-                observeBodyStyle();
-            } else if (mutation.type === 'attributes' && mutation.target === document.body) {
-                checkBodyBackground();
-            }
-        });
+    let isObservingBody = false;
+
+    const observer = new MutationObserver(() => {
+        if (document.body) {
+            observer.disconnect();
+            checkBodyBackground();
+            observeBodyStyle();
+        }
     });
 
     function observeBodyStyle() {
-        if (document.body) {
-            const bodyObserver = new MutationObserver((mutations) => {
-                mutations.forEach((mutation) => {
-                    if (mutation.type === 'attributes' && mutation.attributeName.startsWith('style')) {
-                        checkBodyBackground();
-                    }
-                });
-            });
-            bodyObserver.observe(document.body, { attributes: true, attributeFilter: ['style'] });
-        }
+        if (isObservingBody || !document.body) return;
+        isObservingBody = true;
+        const bodyObserver = new MutationObserver((mutations) => {
+            for (const mutation of mutations) {
+                if (mutation.type === 'attributes' && mutation.attributeName && mutation.attributeName.startsWith('style')) {
+                    checkBodyBackground();
+                    break;
+                }
+            }
+        });
+        bodyObserver.observe(document.body, { attributes: true, attributeFilter: ['style'] });
     }
 
     if (document.body) {
         checkBodyBackground();
         observeBodyStyle();
-    } else {
+    } else if (document.documentElement) {
         observer.observe(document.documentElement, { childList: true, subtree: true });
     }
 })()
@@ -11690,9 +11716,20 @@ extension WKWebView {
 
 extension WKWebViewConfiguration {
     func enableManabiPageTopColorSampling() {
-        let selector = Selector("_setSa\("mpledPageTopColorMaxDiff")erence:")
-        guard responds(to: selector) else { return }
-        perform(selector, with: 5.0 as Double)
+        Self.invokeDoubleSetter(
+            named: "_setSa\("mpledPageTopColorMaxDiff")erence:",
+            value: 5.0,
+            on: self
+        )
+    }
+
+    static func invokeDoubleSetter(named selectorName: String, value: Double, on target: NSObject) {
+        let selector = Selector(selectorName)
+        guard target.responds(to: selector),
+              let implementation = target.method(for: selector) else { return }
+        typealias Function = @convention(c) (AnyObject, Selector, Double) -> Void
+        let function = unsafeBitCast(implementation, to: Function.self)
+        function(target, selector, value)
     }
 }
 #endif

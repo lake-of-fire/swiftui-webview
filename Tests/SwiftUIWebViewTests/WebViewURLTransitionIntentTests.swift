@@ -572,6 +572,158 @@ final class WebViewURLTransitionIntentTests: XCTestCase {
         XCTAssertEqual(count.value, 2)
     }
 
+    func testRetiredSuspendedPolicyReleasesContentRulesBypassAndInternalReaderLoadSignal() async throws {
+        let capture = LoaderPolicyActionCapture()
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.setURLSchemeHandler(capture, forURLScheme: "internal")
+        let source = EnhancedWKWebView(frame: .zero, configuration: configuration)
+        defer {
+            source.stopLoading()
+            source.navigationDelegate = nil
+        }
+
+        // Load a real scheme-backed initial document so reload() produces a real .reload action.
+        let initialURL = try XCTUnwrap(URL(string: "internal://local/initial-reload-fixture"))
+        capture.htmlForURL = { $0 == initialURL ? "<html><body>Initial</body></html>" : nil }
+        let initialFinished = expectation(description: "Initial document finishes before reload capture")
+        capture.allowsMainDocument = true
+        capture.finished = { initialFinished.fulfill() }
+        source.navigationDelegate = capture
+        source.load(URLRequest(url: initialURL))
+        await fulfillment(of: [initialFinished], timeout: 10)
+
+        var reloadAction: WKNavigationAction?
+        let reloadCaptured = expectation(description: "Reload navigation action captured")
+        capture.allowsMainDocument = false
+        capture.receive = {
+            reloadAction = $0
+            reloadCaptured.fulfill()
+        }
+        _ = source.reload()
+        await fulfillment(of: [reloadCaptured], timeout: 10)
+        let capturedReloadAction = try XCTUnwrap(reloadAction)
+        XCTAssertEqual(capturedReloadAction.navigationType, .reload)
+
+        // Capture a real main-frame internal reader loader navigation action.
+        let loaderURL = try XCTUnwrap(URL(
+            string: "internal://local/load/reader?reader-url=https%3A%2F%2Fexample.invalid%2Farticle"
+        ))
+        var loaderAction: WKNavigationAction?
+        let loaderCaptured = expectation(description: "Internal reader loader navigation action captured")
+        capture.receive = {
+            loaderAction = $0
+            loaderCaptured.fulfill()
+        }
+        source.load(URLRequest(url: loaderURL))
+        await fulfillment(of: [loaderCaptured], timeout: 10)
+        let capturedLoaderAction = try XCTUnwrap(loaderAction)
+
+        // Part 1: Retired reload policy must release its consumed content-rules bypass owner.
+        do {
+            let navigator = WebViewNavigator()
+            navigator.shouldLoadFallbackOnAttach = false
+            let suspended = expectation(description: "Reload policy suspends in onNavigationAction")
+            var release: CheckedContinuation<WKNavigationActionPolicy?, Never>?
+            let model = WebView(
+                navigator: navigator,
+                state: .constant(.empty),
+                onNavigationAction: { _ in
+                    suspended.fulfill()
+                    return await withCheckedContinuation { release = $0 }
+                }
+            )
+            let coordinator = model.makeCoordinatorForTesting()
+            coordinator.setWebView(source)
+            defer { coordinator.tearDownBindingsForDetachedWebView(source) }
+
+            navigator.reloadWithoutContentRules()
+            XCTAssertTrue(navigator.peekContentRulesBypass(for: source))
+
+            let pending = Task { @MainActor in
+                await coordinator.webView(
+                    source,
+                    decidePolicyFor: capturedReloadAction,
+                    preferences: WKWebpagePreferences()
+                )
+            }
+            await fulfillment(of: [suspended], timeout: 10)
+            coordinator.webView(source, didCommit: nil)
+            XCTAssertTrue(navigator.peekContentRulesBypass(for: source))
+
+            release?.resume(returning: .allow)
+            release = nil
+            let result = await pending.value
+            XCTAssertEqual(result.0, .cancel)
+            XCTAssertFalse(
+                navigator.peekContentRulesBypass(for: source),
+                "A retired reload policy must release its consumed content-rules bypass owner"
+            )
+        }
+
+        // Part 2: Retired internal reader loader policy must clear its active pre-provisional signal.
+        do {
+            let loaderWebView = EnhancedWKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480), configuration: configuration)
+#if os(iOS)
+            let hostWindow = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+            hostWindow.addSubview(loaderWebView)
+            hostWindow.isHidden = false
+#elseif os(macOS)
+            let hostWindow = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 320, height: 480),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            hostWindow.contentView?.addSubview(loaderWebView)
+#endif
+            defer {
+                loaderWebView.stopLoading()
+                loaderWebView.navigationDelegate = nil
+                loaderWebView.removeFromSuperview()
+                withExtendedLifetime(hostWindow) {}
+            }
+            let navigator = WebViewNavigator()
+            navigator.shouldLoadFallbackOnAttach = false
+            let suspended = expectation(description: "Loader policy suspends in onNavigationAction")
+            var release: CheckedContinuation<WKNavigationActionPolicy?, Never>?
+            let model = WebView(
+                navigator: navigator,
+                state: .constant(.empty),
+                onNavigationAction: { _ in
+                    suspended.fulfill()
+                    return await withCheckedContinuation { release = $0 }
+                }
+            )
+            let coordinator = model.makeCoordinatorForTesting()
+            coordinator.setWebView(loaderWebView)
+            defer { coordinator.tearDownBindingsForDetachedWebView(loaderWebView) }
+
+            navigator.load(URLRequest(url: loaderURL))
+            XCTAssertNotNil(navigator.activeInternalReaderLoadSignalID)
+
+            let pending = Task { @MainActor in
+                await coordinator.webView(
+                    loaderWebView,
+                    decidePolicyFor: capturedLoaderAction,
+                    preferences: WKWebpagePreferences()
+                )
+            }
+            await fulfillment(of: [suspended], timeout: 10)
+            coordinator.webView(loaderWebView, didCommit: nil)
+            XCTAssertNotNil(navigator.activeInternalReaderLoadSignalID)
+
+            release?.resume(returning: .allow)
+            release = nil
+            let result = await pending.value
+            XCTAssertEqual(result.0, .cancel)
+            XCTAssertNil(
+                navigator.activeInternalReaderLoadSignalID,
+                "A retired internal reader loader policy must clear its pre-provisional load signal"
+            )
+        }
+    }
+
 }
 
 private final class WithdrawalCallbackCount: @unchecked Sendable {
@@ -588,6 +740,7 @@ private final class LoaderPolicyActionCapture: NSObject, WKNavigationDelegate, W
     var capturesAllowedMainDocument = false
     var finished: (() -> Void)?
     var started: ((WKNavigation) -> Void)?
+    var htmlForURL: ((URL) -> String?)?
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         guard let navigation else { return }
@@ -616,6 +769,18 @@ private final class LoaderPolicyActionCapture: NSObject, WKNavigationDelegate, W
     }
 
     func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+        if let url = urlSchemeTask.request.url, let html = htmlForURL?(url) {
+            let bytes = Data(html.utf8)
+            urlSchemeTask.didReceive(URLResponse(
+                url: url,
+                mimeType: "text/html",
+                expectedContentLength: bytes.count,
+                textEncodingName: "utf-8"
+            ))
+            urlSchemeTask.didReceive(bytes)
+            urlSchemeTask.didFinish()
+            return
+        }
         urlSchemeTask.didFailWithError(URLError(.cancelled))
     }
 
