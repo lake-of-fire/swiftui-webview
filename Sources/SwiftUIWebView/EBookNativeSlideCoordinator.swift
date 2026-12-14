@@ -3845,6 +3845,7 @@ final class EBookNativeSlideCoordinator {
         let seq: Int
         let body: [String: Any]
         weak var webView: EnhancedWKWebView?
+        var requiresChapterDestination = false
         var latestProgress: Double? = nil
         var pendingFinish: PendingFinishRequest? = nil
         var preemptRequested: Bool = false
@@ -3890,6 +3891,7 @@ final class EBookNativeSlideCoordinator {
         var compositorSettling = false
         var cachedSettleTrackingSignature: String? = nil
         var commitOverlappedSettle = false
+        var publishedChapterContext: EBookSlideSnapshotContext? = nil
         var commitContext: EBookSlideSnapshotContext?
         var isNativeChained: Bool = false
         var sourceNavHidden: Bool = false
@@ -3958,7 +3960,7 @@ final class EBookNativeSlideCoordinator {
         }
     }
 
-    private struct KnownState {
+    private struct KnownState: Equatable {
         let context: EBookSlideSnapshotContext
         let pageIndex: Int
         let liveNavHidden: Bool
@@ -4121,7 +4123,7 @@ final class EBookNativeSlideCoordinator {
     private var activeSession: ActiveSession?
     private var knownState: KnownState?
     nonisolated(unsafe) private var displayLink: CADisplayLink?
-    private var idleHarvestTask: Task<Void, Never>?
+    private var idleHarvestTask: (task: Task<Void, Never>, deadline: UInt64, state: KnownState?)?
     private var activeHarvestTask: Task<Void, Never>?
     private struct PendingClearJSDeferredSwipe {
         let maxTouchStartEpochMs: Double
@@ -4480,6 +4482,10 @@ final class EBookNativeSlideCoordinator {
 #if os(iOS)
         touchTracker?.invalidateTouchTarget()
 #endif
+        if let pending = pendingBeginAfterProtectedCommit {
+            pendingBeginAfterProtectedCommit = nil
+            dispatchJSCancelOnly(seq: pending.seq)
+        }
         inFlightJSCommitTask?.cancel()
         inFlightJSCommitTask = nil
         inFlightJSCommitID = nil
@@ -4727,8 +4733,7 @@ final class EBookNativeSlideCoordinator {
     func resetForWebViewChange(reason: String) {
         cancelChapterPreparation()
         stopDisplayLink()
-        idleHarvestTask?.cancel()
-        idleHarvestTask = nil
+        cancelIdleHarvest()
         activeHarvestTask?.cancel()
         activeHarvestTask = nil
         pendingPeekRestoreTask?.cancel()
@@ -4757,6 +4762,7 @@ final class EBookNativeSlideCoordinator {
         pendingBeginAfterProtectedCommit = nil
         preferredHarvestDirection = 1
         preferredHarvestDirectionStreak = 2
+        harvestTurnCadence = HarvestTurnCadence()
         clearCommitPipelineState()
         lastNativeChainedTouchEndUptime = 0
         harvestPreflightRetryCount = 0
@@ -4872,10 +4878,6 @@ final class EBookNativeSlideCoordinator {
         pendingRescheduleAfterActiveSession = false
         if isDestructiveInvalidation {
             clearCommitPipelineState()
-            if let pending = pendingBeginAfterProtectedCommit {
-                pendingBeginAfterProtectedCommit = nil
-                dispatchJSCancelOnly(seq: pending.seq)
-            }
             if let session = activeSession {
                 endActiveSession(hideOverlay: true)
                 if session.seq > 0 && !session.jsCommitCompleted {
@@ -4890,8 +4892,7 @@ final class EBookNativeSlideCoordinator {
         if ringBuffer.isEmpty && !hasActiveWork {
             cancelDisplayPreparationTasks()
             if !rescheduleHarvest {
-                idleHarvestTask?.cancel()
-                idleHarvestTask = nil
+                cancelIdleHarvest()
                 pendingReharvestAfterCurrent = false
             } else if activeSession == nil, knownState?.enabled == true, idleHarvestTask == nil {
                 scheduleIdleHarvest()
@@ -5023,11 +5024,17 @@ final class EBookNativeSlideCoordinator {
             presentationSignature: presentationSignature,
             viewportSize: webView.bounds.size
         )
+        // A destination publication may precede the commit response. Invalidate
+        // touches at the actual context change, once per handoff.
 #if os(iOS)
-        if let previous = knownState, previous.context != context {
+        let previousContext = activeSession?.publishedChapterContext ?? knownState?.context
+        if let previousContext, previousContext != context {
             touchTracker?.invalidateTouchTarget()
         }
 #endif
+        if activeSession?.kind == .crossChapter, activeSession?.jsCommitDispatched == true {
+            activeSession?.publishedChapterContext = context
+        }
         let isIdle = activeSession == nil && inFlightJSCommitTask == nil && pendingChainedCommit == nil
         if isIdle {
             Self.trace("stateReady idle p=\(pageIndex)/\(totalPages) s=\(sectionIndex) navH=\(liveNavHidden) trackSig=\(trackingSignature) cached=[\(ringBuffer.cachedPagesSummaryForTrace)]")
@@ -5172,12 +5179,15 @@ final class EBookNativeSlideCoordinator {
         let initialProgress = (body["progress"] as? NSNumber)?.doubleValue ?? 0
         if let session = activeSession, session.seq == seq, session.jsCommitDispatched { return }
 
+        let followsOverlappedChapter = activeSession?.kind == .crossChapter
+            && activeSession?.commitOverlappedSettle == true
+        let nativeOwnsSlide = activeSession?.isNativeChained == true && !followsOverlappedChapter
         let withinChainedTouchFlickCooldown = lastNativeChainedTouchEndUptime > 0
             && (CACurrentMediaTime() - lastNativeChainedTouchEndUptime) <= Self.deferredTouchFlickCooldownSeconds
-        if (isTouchHint && (currentTouchOwnedByNativeChain || activeSession?.isNativeChained == true))
+        if (isTouchHint && (currentTouchOwnedByNativeChain || nativeOwnsSlide))
             || (isDeferredTouchFlick && (
                 currentTouchOwnedByNativeChain
-                || activeSession?.isNativeChained == true
+                || nativeOwnsSlide
                 || pendingChainedCommit != nil
                 || withinChainedTouchFlickCooldown
             )) {
@@ -5206,6 +5216,24 @@ final class EBookNativeSlideCoordinator {
 #else
         let touchOwned = false
 #endif
+
+        // WebKit may resume deferred input before its commit reply reaches us.
+        // Only accept a turn originating on the confirmed destination page.
+        if let session = activeSession, followsOverlappedChapter {
+            guard sectionIndex != session.sectionIndex, host?.webView === webView else {
+                dispatchJSCancelOnly(seq: seq)
+                return
+            }
+            if let pending = pendingBeginAfterProtectedCommit {
+                if pending.seq == seq { return }
+                dispatchJSCancelOnly(seq: pending.seq)
+            }
+            pendingBeginAfterProtectedCommit = PendingBeginRequest(
+                seq: seq, body: body, webView: webView, requiresChapterDestination: true
+            )
+            preemptForPendingChapterBegin()
+            return
+        }
 
         if let state = matchingKnownState {
             knownState = state.updating(
@@ -5255,8 +5283,7 @@ final class EBookNativeSlideCoordinator {
         }
 
         // Stop any pending idle harvest; if a peek was mid-flight keep restoring behind the overlay.
-        idleHarvestTask?.cancel()
-        idleHarvestTask = nil
+        cancelIdleHarvest()
         if harvestGate.isHarvesting || harvestGate.isPeekActive {
             let needsRestore = harvestGate.cancelForTouchBegan()
             activeHarvestTask?.cancel()
@@ -6277,8 +6304,7 @@ final class EBookNativeSlideCoordinator {
                 pendingClearJSDeferredSwipe = nil
             }
         }
-        idleHarvestTask?.cancel()
-        idleHarvestTask = nil
+        cancelIdleHarvest()
         if harvestGate.isHarvesting || harvestGate.isPeekActive || activeSession != nil {
             Self.trace("touchesBegan harv=\(harvestGate.isHarvesting) peek=\(harvestGate.isPeekActive) settling=\(activeSession?.isSettling == true) covering=\(activeSession?.covering == true) cached=[\(ringBuffer.cachedPagesSummaryForTrace)]")
         }
@@ -6332,6 +6358,7 @@ final class EBookNativeSlideCoordinator {
                   allowRight: allowRight
               ) else { return }
         let dx = ended.endX - ended.startX
+        preemptLandedChapterForSwipe(dx: dx, matchedEndedTouch: true)
         if canStartNativeChainedSlideNow() {
             _ = tryStartNativeChainedSlide(
                 dx: dx,
@@ -6503,8 +6530,7 @@ final class EBookNativeSlideCoordinator {
             dispatchJSCancelOnly(seq: stalePending.seq)
         }
         host.cancelNativeLookupForSlidePageTurn()
-        idleHarvestTask?.cancel()
-        idleHarvestTask = nil
+        cancelIdleHarvest()
         if harvestGate.isPeekActive && pendingPeekRestoreTask == nil {
             if outgoingSession.isLiveUnderneathRevealed {
                 // Outgoing session already jumped the live WebView forward to `basePage`;
@@ -6857,8 +6883,7 @@ final class EBookNativeSlideCoordinator {
             maxTouchStartEpochMs: touchStartEpochMs
         )
         host.cancelNativeLookupForSlidePageTurn()
-        idleHarvestTask?.cancel()
-        idleHarvestTask = nil
+        cancelIdleHarvest()
         if harvestGate.isHarvesting {
             _ = harvestGate.cancelForTouchBegan()
             activeHarvestTask?.cancel()
@@ -6905,7 +6930,19 @@ final class EBookNativeSlideCoordinator {
         return true
     }
 
+    private func preemptLandedChapterForSwipe(dx: CGFloat, matchedEndedTouch: Bool = false) {
+        guard let session = activeSession, session.kind == .crossChapter,
+              session.commitOverlappedSettle, session.jsCommitCompleted,
+              let state = knownState, state.context.sectionIndex != session.sectionIndex,
+              pendingBeginAfterProtectedCommit == nil,
+              matchedEndedTouch || touchTracker?.eligibleTouchStartEpochMs(for: dx) != nil else { return }
+        preemptCommittingSettleIfPossible()
+    }
+
     private func handleTouchMoved(x: CGFloat) {
+        if let tracker = touchTracker, activeSession?.kind == .crossChapter {
+            preemptLandedChapterForSwipe(dx: x - tracker.startX)
+        }
         if let tracker = touchTracker, canStartNativeChainedSlideNow() {
             let dx = x - tracker.startX
             let dy = tracker.latestY - tracker.startY
@@ -6955,6 +6992,9 @@ final class EBookNativeSlideCoordinator {
             lastEndedTouchBeganWhileSlideDisabled = currentTouchBeganWhileSlideDisabled
             currentTouchOwnedByNativeChain = false
             currentTouchBeganWhileSlideDisabled = false
+        }
+        if !cancelled, let tracker = touchTracker, activeSession?.kind == .crossChapter {
+            preemptLandedChapterForSwipe(dx: x - tracker.startX)
         }
         if !cancelled,
            let tracker = touchTracker,
@@ -7059,7 +7099,7 @@ final class EBookNativeSlideCoordinator {
         Task { @MainActor [weak self, weak webView] in
             guard let self, let webView, self.host?.webView === webView,
                   self.preparingChapterSeq == seq, self.activeSession?.seq == seq,
-                  self.activeSession?.isSettling == true else { return }
+                  self.activeSession?.isSettling == true, self.activeSession?.jsCommitDispatched == false else { return }
             _ = await self.callAsyncJS(
                 "return window.reader?.view?.renderer?.prepareNativeChapterTurn?.({seq, sectionIndex, direction}) ?? false;",
                 arguments: ["seq": seq, "sectionIndex": session.sectionIndex, "direction": session.direction],
@@ -7239,8 +7279,12 @@ final class EBookNativeSlideCoordinator {
             finishDisplayLinkSettle()
             return
         }
-        guard !session.jsCommitDispatched,
-              let state = knownState, state.context == session.commitContext,
+        guard !session.jsCommitDispatched else { return }
+        if session.kind == .sameSection {
+            let leadMs = min(Self.cachedSettleCommitLeadMs, session.settleDurationMs / 2)
+            guard elapsedMs >= session.settleDurationMs - leadMs else { return }
+        }
+        guard let state = knownState, state.context == session.commitContext,
               pendingPeekRestoreTask == nil, !harvestGate.isPeekActive,
               !pendingPurgeAfterActiveSession, !pendingCurrentInvalidationAfterActiveSession,
               pendingDeferredTrackingSignature == nil, !pendingStateSyncAfterActiveSession,
@@ -7256,9 +7300,7 @@ final class EBookNativeSlideCoordinator {
             dispatchChapterCommit(overlappingSettle: true)
             return
         }
-        let leadMs = min(Self.cachedSettleCommitLeadMs, session.settleDurationMs / 2)
-        guard elapsedMs >= session.settleDurationMs - leadMs,
-              session.cachedSettleTrackingSignature == state.trackingSignature else { return }
+        guard session.cachedSettleTrackingSignature == state.trackingSignature else { return }
         // The exact snapshots continue animating while the live WebView turns
         // behind them. Neither endpoint can release the cover on its own.
         dispatchSameSectionCommit(overlappingSettle: true)
@@ -7617,6 +7659,7 @@ final class EBookNativeSlideCoordinator {
             self.inFlightJSCommitTask = nil
 
             if self.activeSession != nil {
+                self.preemptForPendingChapterBegin()
                 self.finishCommitCoverIfReady()
             } else {
                 self.setSlideTransitionActivePublished(false)
@@ -7715,7 +7758,11 @@ final class EBookNativeSlideCoordinator {
             pendingDeferredTrackingSignature = nil
         }
 
-        if kind == .crossChapter {
+        let sectionMatchesContext = commitContext.map { ctx in
+            (reportedSection == nil || reportedSection == ctx.sectionIndex)
+                && (reportedTotalPages == nil || reportedTotalPages == ctx.totalPages)
+        } ?? false
+        if kind == .crossChapter || (kind == .sameSection && !sectionMatchesContext) {
             recordTravelDirection(direction, resetStreakToFull: true)
             if shouldUpdateRingBuffer {
                 purgeRingBuffer()
@@ -7727,10 +7774,22 @@ final class EBookNativeSlideCoordinator {
                let pageIndex = reportedPage,
                let totalPages = reportedTotalPages,
                EBookSlideSnapshotRingBuffer<WebViewSnapshotPlatformImage>.isValidReadablePage(pageIndex, totalPages: totalPages) {
-                let updatedContext = existing.context.withSection(
-                    sectionIndex: sectionIndex,
-                    totalPages: totalPages
-                )
+                let published = activeSession?.publishedChapterContext
+                let updatedContext: EBookSlideSnapshotContext
+                if let published, published.packageURL == existing.context.packageURL,
+                   published.sectionIndex == sectionIndex, published.totalPages == totalPages {
+                    updatedContext = published
+                } else {
+                    updatedContext = existing.context.withSection(sectionIndex: sectionIndex, totalPages: totalPages)
+                }
+#if os(iOS)
+                if updatedContext != (published ?? existing.context) {
+                    touchTracker?.invalidateTouchTarget()
+                }
+#endif
+                if activeSession?.kind == .crossChapter {
+                    activeSession?.publishedChapterContext = updatedContext
+                }
                 knownState = existing.updating(
                     context: updatedContext,
                     pageIndex: pageIndex,
@@ -7746,41 +7805,6 @@ final class EBookNativeSlideCoordinator {
         }
 
         if kind == .sameSection {
-            let sectionMatchesContext = commitContext.map { ctx in
-                (reportedSection == nil || reportedSection == ctx.sectionIndex)
-                    && (reportedTotalPages == nil || reportedTotalPages == ctx.totalPages)
-            } ?? false
-
-            if !sectionMatchesContext {
-                recordTravelDirection(direction, resetStreakToFull: true)
-                if shouldUpdateRingBuffer {
-                    purgeRingBuffer()
-                } else {
-                    markDeferredPurgeForActiveSession()
-                }
-                if let existing = knownState,
-                   let sectionIndex = reportedSection,
-                   let pageIndex = reportedPage,
-                   let totalPages = reportedTotalPages,
-                   EBookSlideSnapshotRingBuffer<WebViewSnapshotPlatformImage>.isValidReadablePage(pageIndex, totalPages: totalPages) {
-                    let updatedContext = existing.context.withSection(
-                        sectionIndex: sectionIndex,
-                        totalPages: totalPages
-                    )
-                    knownState = existing.updating(
-                        context: updatedContext,
-                        pageIndex: pageIndex,
-                        liveNavHidden: liveNavHidden,
-                        trackingSignature: reportedTrackingSignature ?? existing.trackingSignature,
-                        enabled: true,
-                        reading: reading,
-                        hasPrevSection: hasPrevSection,
-                        hasNextSection: hasNextSection
-                    )
-                }
-                return
-            }
-
             let landedPage = reportedPage ?? expectedTargetPage
             if moved, let ctx = commitContext {
                 if shouldUpdateRingBuffer {
@@ -7838,22 +7862,6 @@ final class EBookNativeSlideCoordinator {
         }
     }
 
-    private func hasImmediatePreferredTargetCached(for state: KnownState) -> Bool {
-        let immediatePreferredPage = state.pageIndex + preferredHarvestDirection
-        guard EBookSlideSnapshotRingBuffer<WebViewSnapshotPlatformImage>.isValidReadablePage(
-            immediatePreferredPage,
-            totalPages: state.context.totalPages
-        ) else {
-            return true
-        }
-        return ringBuffer.matchingEntry(
-            forPage: immediatePreferredPage,
-            context: state.context,
-            requiredNavHidden: preferredHarvestDirection > 0,
-            requiredTrackingSignature: state.trackingSignature
-        ) != nil
-    }
-
     private func schedulePostTurnHarvest() {
         scheduleHarvestForKnownPage(
             maxNeighbors: activeMaxNeighborSnapshots(),
@@ -7885,9 +7893,17 @@ final class EBookNativeSlideCoordinator {
         } else if !rapidHarvestBatch(from: missing, for: state).isEmpty {
             delay = Self.rapidHarvestDelayNanoseconds
         } else {
-            delay = hasImmediatePreferredTargetCached(for: state)
-                ? Self.postTurnLookaheadHarvestDelayNanoseconds
-                : immediateDelayNanoseconds
+            // Only a reverse neighbor with current tracking can wait for a chrome refresh.
+            let needsNeighbor = missing.contains { target in
+                target.isImmediateNeighbor && (
+                    target.pageIndex == state.pageIndex + preferredHarvestDirection
+                    || ringBuffer.matchingEntry(
+                        forPage: target.pageIndex, context: state.context,
+                        requiredTrackingSignature: state.trackingSignature
+                    ) == nil
+                )
+            }
+            delay = needsNeighbor ? immediateDelayNanoseconds : Self.postTurnLookaheadHarvestDelayNanoseconds
         }
         scheduleIdleHarvest(delayNanoseconds: delay)
     }
@@ -7938,6 +7954,24 @@ final class EBookNativeSlideCoordinator {
         endActiveSession(hideOverlay: true)
     }
 
+    private func matchesChapterDestination(_ pending: PendingBeginRequest) -> Bool {
+        guard let state = knownState, let webView = pending.webView, host?.webView === webView else { return false }
+        return pending.body["sectionIndex"] as? Int == state.context.sectionIndex
+            && pending.body["page"] as? Int == state.pageIndex
+            && pending.body["totalPages"] as? Int == state.context.totalPages
+    }
+
+    private func preemptForPendingChapterBegin() {
+        guard let session = activeSession, session.kind == .crossChapter, session.jsCommitCompleted,
+              let pending = pendingBeginAfterProtectedCommit, pending.requiresChapterDestination else { return }
+        guard matchesChapterDestination(pending) else {
+            pendingBeginAfterProtectedCommit = nil
+            dispatchJSCancelOnly(seq: pending.seq)
+            return
+        }
+        if session.isSettling { handleJSPreempt(["seq": session.seq]) }
+    }
+
     @discardableResult
     private func replayPendingBeginIfAvailable() -> Bool {
         guard activeSession == nil,
@@ -7950,7 +7984,11 @@ final class EBookNativeSlideCoordinator {
             dispatchJSCancelOnly(seq: pending.seq)
             return false
         }
-        handleBegin(pending.body, webView: webView, isChainedContinuation: true)
+        if pending.requiresChapterDestination && !matchesChapterDestination(pending) {
+            dispatchJSCancelOnly(seq: pending.seq)
+            return false
+        }
+        handleBegin(pending.body, webView: webView, isChainedContinuation: !pending.requiresChapterDestination)
         guard activeSession?.seq == pending.seq else {
             return activeSession != nil
         }
@@ -8104,10 +8142,15 @@ final class EBookNativeSlideCoordinator {
         safetyTimeoutTask?.cancel()
         safetyTimeoutTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: nanoseconds)
-            guard let self, !Task.isCancelled, self.activeSession?.seq == seq else { return }
-            self.clearCommitPipelineState()
-            self.cancelSessionAndNotifyJS(seq: seq, notifyJS: seq > 0)
+            guard !Task.isCancelled else { return }
+            self?.handleSafetyTimeout(seq: seq)
         }
+    }
+
+    private func handleSafetyTimeout(seq: Int) {
+        guard activeSession?.seq == seq else { return }
+        clearCommitPipelineState()
+        cancelSessionAndNotifyJS(seq: seq, notifyJS: seq > 0)
     }
 
     // MARK: - Behind-the-Curtain 3-Slot Harvest
@@ -8145,10 +8188,14 @@ final class EBookNativeSlideCoordinator {
         }
     }
 
+    private func cancelIdleHarvest() {
+        idleHarvestTask?.task.cancel()
+        idleHarvestTask = nil
+    }
+
     private func scheduleIdleHarvest(delayNanoseconds: UInt64 = EBookNativeSlideCoordinator.idleHarvestDelayNanoseconds) {
         if let state = knownState, !state.enabled {
-            idleHarvestTask?.cancel()
-            idleHarvestTask = nil
+            cancelIdleHarvest()
             pendingReharvestAfterCurrent = false
             return
         }
@@ -8156,18 +8203,22 @@ final class EBookNativeSlideCoordinator {
             pendingReharvestAfterCurrent = true
             return
         }
-        idleHarvestTask?.cancel()
-        idleHarvestTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: delayNanoseconds)
+        // Repeated stateReady publications must not postpone an earlier refill.
+        let deadline = DispatchTime.now().uptimeNanoseconds + delayNanoseconds
+        if let pending = idleHarvestTask, pending.deadline <= deadline, pending.state == knownState { return }
+        idleHarvestTask?.task.cancel()
+        let task = Task { @MainActor [weak self] in
+            let now = DispatchTime.now().uptimeNanoseconds
+            if now < deadline { try? await Task.sleep(nanoseconds: deadline - now) }
             guard let self, !Task.isCancelled else { return }
             self.idleHarvestTask = nil
             self.startIdleHarvest()
         }
+        idleHarvestTask = (task, deadline, knownState)
     }
 
     private func cancelHarvest(restorePeekIfNeeded: Bool) {
-        idleHarvestTask?.cancel()
-        idleHarvestTask = nil
+        cancelIdleHarvest()
         pendingReharvestAfterCurrent = false
         let needsRestore = harvestGate.cancelForInvalidation()
         activeHarvestTask?.cancel()
@@ -8385,6 +8436,7 @@ final class EBookNativeSlideCoordinator {
             arguments: ["includeExpandDiag": Self.isSlideTraceEnabled],
             in: webView
         ) as? [String: Any]
+        guard harvestGate.isCurrent(token), !Task.isCancelled else { return }
         guard let preflight = rawPreflight, (preflight["ok"] as? Bool) == true else {
             let reason = (rawPreflight?["reason"] as? String) ?? "nilResult"
             Self.trace("harvestBlocked reason=\(reason) retry=\(harvestPreflightRetryCount)")
@@ -8705,6 +8757,7 @@ final class EBookNativeSlideCoordinator {
     internal var isPendingForceStateSyncHarvestForTesting: Bool {
         pendingForceStateSyncHarvest
     }
+    internal var idleHarvestDeadlineForTesting: UInt64? { idleHarvestTask?.deadline }
     internal var hasScheduledIdleHarvestForTesting: Bool {
         idleHarvestTask != nil || pendingReharvestAfterCurrent
     }
@@ -8717,6 +8770,8 @@ final class EBookNativeSlideCoordinator {
     internal var activeDisplayLinkPreferredFrameRateRangeForTesting: CAFrameRateRange? {
         displayLink?.preferredFrameRateRange
     }
+
+    internal func fireSafetyTimeoutForTesting(seq: Int) { handleSafetyTimeout(seq: seq) }
 
     internal func advanceCompositorSettleForTesting(remainingMs: Double) {
         guard let session = activeSession, session.compositorSettling else { return }
