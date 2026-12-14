@@ -260,15 +260,17 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertGreaterThan(rbFull, rbSmall)
         XCTAssertLessThan(rbFull, 56.0)
 
-        // Programmatic settle (velocity == nil) matches critically damped spring (omega=22, ~420ms full settle).
+        // A full turn keeps its deadline while the visible motion takes longer.
         let fullDuration = EBookSlideGeometry.settleDurationMs(start: 0, end: 1, velocity: 0)
         XCTAssertGreaterThanOrEqual(fullDuration, 415)
         XCTAssertLessThanOrEqual(fullDuration, 425)
         XCTAssertLessThan(EBookSlideGeometry.settleDurationMs(start: 0.9, end: 1, velocity: 0), fullDuration)
-        let at76ms = EBookSlideGeometry.settleProgress(t: 76.0 / fullDuration, start: 0, end: 1, velocity: nil, duration: fullDuration)
-        let at177ms = EBookSlideGeometry.settleProgress(t: 177.0 / fullDuration, start: 0, end: 1, velocity: nil, duration: fullDuration)
-        XCTAssertEqual(at76ms, 0.5, accuracy: 0.015)
-        XCTAssertEqual(at177ms, 0.9, accuracy: 0.015)
+        let at99ms = EBookSlideGeometry.settleProgress(t: 99.0 / fullDuration, start: 0, end: 1, velocity: nil, duration: fullDuration)
+        let at225ms = EBookSlideGeometry.settleProgress(t: 225.0 / fullDuration, start: 0, end: 1, velocity: nil, duration: fullDuration)
+        XCTAssertEqual(at99ms, 0.5, accuracy: 0.015)
+        XCTAssertEqual(at225ms, 0.9, accuracy: 0.015)
+        XCTAssertEqual(EBookSlideGeometry.settleProgress(t: 177 / fullDuration, start: 1, end: 0), 0.1, accuracy: 0.015)
+        XCTAssertEqual(EBookSlideGeometry.settleProgress(t: 0.1, start: 0, end: 1, velocity: 0.025), 0.5, accuracy: 0.015)
 
         // Pointer release settle is monotonic, overshoot-free, and continuous across velocity = 0.
         let cases: [(Double, Double, Double)] = [
@@ -811,6 +813,93 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         ])
     }
 
+    @MainActor
+    func testRapidHarvestCadenceActivatesAfterARepeatAndExpiresOnPauseOrReversal() {
+        var cadence = EBookNativeSlideCoordinator.HarvestTurnCadence()
+        XCTAssertNil(cadence.rapidDirection(at: 9.0))
+
+        cadence.record(direction: 1, at: 10.0)
+        XCTAssertNil(cadence.rapidDirection(at: 10.1))
+        cadence.record(direction: 1, at: 10.5)
+        XCTAssertEqual(cadence.rapidDirection(at: 10.6), 1)
+        XCTAssertNil(cadence.rapidDirection(at: 11.2))
+
+        cadence.record(direction: 1, at: 11.3)
+        XCTAssertNil(cadence.rapidDirection(at: 11.3))
+        cadence.record(direction: 1, at: 11.7)
+        XCTAssertEqual(cadence.rapidDirection(at: 11.8), 1)
+
+        cadence.record(direction: -1, at: 11.9)
+        XCTAssertNil(cadence.rapidDirection(at: 12.0))
+        cadence.record(direction: -1, at: 12.2)
+        XCTAssertEqual(cadence.rapidDirection(at: 12.3), -1)
+    }
+
+    func testRapidHarvestRefillsNearPagesAheadOfReverseChromeAcrossRepeatedTurns() {
+        for direction in [1, -1] {
+            var buffer = EBookSlideSnapshotRingBuffer<Int>()
+            let context = makeContext(totalPages: 32)
+            let liveNavHidden = direction > 0
+            func store(_ page: Int, at anchor: Int, tracking: String = "v1") {
+                XCTAssertTrue(buffer.store(
+                    page,
+                    for: .init(
+                        context: context,
+                        pageIndex: page,
+                        capturedNavHidden: liveNavHidden,
+                        trackingSignature: tracking
+                    ),
+                    anchorPage: anchor
+                ))
+            }
+            func rapidTargets(at page: Int, liveNavHidden: Bool) -> [Int] {
+                let missing = buffer.missingWindowTargets(
+                    currentPage: page,
+                    context: context,
+                    preferredDirection: direction,
+                    requiredTrackingSignature: "v1"
+                )
+                return buffer.rapidHarvestBatch(
+                    from: missing,
+                    currentPage: page,
+                    context: context,
+                    liveNavHidden: liveNavHidden,
+                    requiredTrackingSignature: "v1",
+                    direction: direction
+                ).map(\.pageIndex)
+            }
+
+            let startingPage = 10
+            store(startingPage, at: startingPage)
+            store(startingPage - direction, at: startingPage)
+            XCTAssertTrue(rapidTargets(at: startingPage, liveNavHidden: liveNavHidden).isEmpty)
+            store(startingPage + direction, at: startingPage)
+            store(startingPage - direction, at: startingPage, tracking: "stale")
+            XCTAssertTrue(rapidTargets(at: startingPage, liveNavHidden: liveNavHidden).isEmpty)
+            store(startingPage - direction, at: startingPage)
+            XCTAssertTrue(rapidTargets(at: startingPage, liveNavHidden: !liveNavHidden).isEmpty)
+
+            for turn in 0...3 {
+                let page = startingPage + turn * direction
+                _ = buffer.promoteToPage(page, context: context, liveNavHidden: liveNavHidden, preferredDirection: direction)
+                let next = buffer.matchingEntry(
+                    forPage: page + direction,
+                    context: context,
+                    requiredNavHidden: liveNavHidden,
+                    requiredTrackingSignature: "v1"
+                )
+                XCTAssertNotNil(next)
+                let targets = rapidTargets(at: page, liveNavHidden: liveNavHidden)
+                XCTAssertEqual(targets, turn == 0 ? [page + 2 * direction, page + 3 * direction] : [page + 3 * direction])
+                for target in targets {
+                    store(target, at: page)
+                }
+                XCTAssertTrue(rapidTargets(at: page, liveNavHidden: liveNavHidden).isEmpty)
+                XCTAssertEqual(buffer.matchingEntry(forPage: page + direction, context: context)?.entryID, next?.entryID)
+            }
+        }
+    }
+
     func testReplaceImageIfExactKeyMatchesSwapsOnlyExactCachedKey() {
         var buffer = EBookSlideSnapshotRingBuffer<String>()
         let ctx = makeContext(totalPages: 10)
@@ -1296,6 +1385,98 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             color.setFill()
             ctx.fill(CGRect(x: 0, y: 0, width: 20, height: 20))
         }
+    }
+
+    @MainActor
+    func testChapterNavigationOverlapsTheCardAndWaitsForBothCompletions() async throws {
+        guard !UIAccessibility.isReduceMotionEnabled,
+              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive }) else {
+            throw XCTSkip("Requires an animated foreground window")
+        }
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        let host = MockSlideHost(frame: window.bounds)
+        host.returnRealDisplayLink = true
+        host.enablesImmediateNativeIdleTouchSlide = true
+        let web = host.webView
+        let overlay = SlideTransitionOverlayView(frame: window.bounds)
+        window.rootViewController?.view.addSubview(web)
+        window.rootViewController?.view.addSubview(overlay)
+        window.makeKeyAndVisible()
+        overlay.curlEnabled = false
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
+        let reply = AsyncStream<Void>.makeStream()
+        defer {
+            reply.continuation.finish()
+            coordinator.teardown()
+            window.isHidden = true
+        }
+        var commits: [Int] = []
+        coordinator.callAsyncJSOverrideForTesting = { [weak coordinator] body, args in
+            guard let seq = args["seq"] as? Int else { return ["ok": false] }
+            if body.contains("manabiCompleteNativeSlideTurn"), args["committed"] as? Bool == true {
+                commits.append(seq)
+                coordinator?.handleMessage(["action": "coverSettled", "seq": seq], webView: web)
+                return ["ok": true, "moved": true, "sectionIndex": 3, "pageIndex": 1, "totalPages": 6]
+            }
+            if body.contains("manabiCommitNativeChainedTurn") {
+                commits.append(seq)
+                XCTAssertEqual(args["kind"] as? String, "crossChapter")
+                XCTAssertEqual(args["direction"] as? Int, -1)
+                for await _ in reply.stream { break }
+                return ["ok": true, "moved": true, "sectionIndex": 2, "pageIndex": 4, "totalPages": 6]
+            }
+            return ["ok": true]
+        }
+        func seed(_ section: Int, page: Int) {
+            let context = makeContext(sectionIndex: section, viewportSize: web.bounds.size)
+            coordinator.handleMessage([
+                "action": "stateReady", "enabled": true, "sectionIndex": section, "pageIndex": page,
+                "totalPages": 6, "packageURL": context.packageURL, "presentationSignature": context.presentationSignature,
+                "reading": "ltr", "liveNavHidden": false, "hasPrevSection": true, "hasNextSection": true,
+            ], webView: web)
+            coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(
+                context: context, pageIndex: page, capturedNavHidden: false
+            ), anchorPage: page)
+        }
+        seed(2, page: 4)
+        coordinator.handleMessage([
+            "action": "begin", "seq": 9, "sectionIndex": 2, "page": 4, "targetPage": 5,
+            "totalPages": 6, "direction": 1, "reading": "ltr", "kind": "crossChapter", "isTouch": false,
+        ], webView: web)
+        coordinator.handleMessage(["action": "finish", "seq": 9, "commit": true], webView: web)
+        coordinator.advanceCompositorSettleForTesting(remainingMs: 300)
+        XCTAssertTrue(coordinator.hasCommitPipelineWorkForTesting)
+        for _ in 0..<100 where coordinator.hasCommitPipelineWorkForTesting {
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        XCTAssertEqual(commits, [9])
+        XCTAssertEqual(coordinator.activeSessionSeqForTesting, 9)
+        XCTAssertEqual(coordinator.knownStatePageIndexForTesting, 1)
+        coordinator.advanceCompositorSettleForTesting(remainingMs: -1)
+        XCTAssertNil(coordinator.activeSessionSeqForTesting)
+
+        seed(3, page: 1)
+        beginEligibleSlideTouch(tracker, coordinator, web, x: 50, y: 200, timeMs: 0, startUptime: 100)
+        tracker.moveSyntheticTouchForTesting(x: 160, y: 200, timeMs: 40, nowUptime: 100.04)
+        tracker.endSyntheticTouchForTesting(x: 200, y: 200, timeMs: 50, nowUptime: 100.05)
+        let seq = try XCTUnwrap(coordinator.activeSessionSeqForTesting)
+        XCTAssertLessThan(seq, 0)
+        coordinator.advanceCompositorSettleForTesting(remainingMs: 200)
+        for _ in 0..<100 where commits.count < 2 { try await Task.sleep(nanoseconds: 2_000_000) }
+        XCTAssertEqual(commits, [9, seq])
+        coordinator.advanceCompositorSettleForTesting(remainingMs: -1)
+        XCTAssertEqual(coordinator.activeSessionSeqForTesting, seq)
+        XCTAssertFalse(overlay.isHidden)
+        reply.continuation.yield(())
+        for _ in 0..<100 where coordinator.hasCommitPipelineWorkForTesting {
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        XCTAssertNil(coordinator.activeSessionSeqForTesting)
+        XCTAssertEqual(coordinator.knownStatePageIndexForTesting, 4)
+        XCTAssertEqual(commits, [9, seq])
     }
 
     @MainActor

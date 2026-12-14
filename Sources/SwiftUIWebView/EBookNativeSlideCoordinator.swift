@@ -601,9 +601,13 @@ public enum EBookSlideGeometry {
         if durationMs <= 0 { return end }
         let totalSec = durationMs / 1000.0
         let v0 = clampedSpringInitialVelocitySec(delta: delta, velocityPerMs: velocity)
-        let coeffB = springOmega * delta - v0
+        // Keep the existing completion deadline and cancellation response.
+        // Spread a committed turn over more of that time, while preserving
+        // the release velocity and a monotone spring for quick flicks.
+        let omega = end == 1 ? max(17.0, v0 / delta) : springOmega
+        let coeffB = omega * delta - v0
         func evalRaw(_ tau: Double) -> Double {
-            end - (delta + coeffB * tau) * exp(-springOmega * tau)
+            end - (delta + coeffB * tau) * exp(-omega * tau)
         }
         let endRaw = evalRaw(totalSec)
         let span = endRaw - start
@@ -1387,6 +1391,37 @@ public struct EBookSlideSnapshotRingBuffer<Image> {
             + lookaheadAbsent
             + lookaheadTrackingStale
             + navHiddenRefreshOnly
+    }
+
+    /// Refill behind an exact swipe pair using the stationary paint mode.
+    /// A reverse neighbor with current tracking can wait for its chrome refresh.
+    internal func rapidHarvestBatch(
+        from missing: [WindowHarvestTarget],
+        currentPage: Int,
+        context: EBookSlideSnapshotContext,
+        liveNavHidden: Bool,
+        requiredTrackingSignature: String,
+        direction: Int
+    ) -> [WindowHarvestTarget] {
+        guard liveNavHidden == (direction > 0),
+              matchingEntry(
+                  forPage: currentPage + direction,
+                  context: context,
+                  requiredNavHidden: liveNavHidden,
+                  requiredTrackingSignature: requiredTrackingSignature
+              ) != nil else { return [] }
+        if let reverseNeighbor = missing.first(where: { $0.pageIndex == currentPage - direction }),
+           matchingEntry(
+               forPage: reverseNeighbor.pageIndex,
+               context: context,
+               requiredTrackingSignature: requiredTrackingSignature
+           ) == nil {
+            return []
+        }
+
+        return (2...3).compactMap { distance in
+            missing.first { $0.pageIndex == currentPage + direction * distance }
+        }
     }
 }
 
@@ -2469,17 +2504,26 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         spinnerView.startAnimating()
     }
 
-    // Once both sheets are immutable, let the compositor carry the spring
-    // through main-thread stalls. The display link still owns commit timing.
+    // The compositor can move a frozen page against another snapshot or
+    // the opaque chapter loading card while WebKit lays out the destination.
     private var settlingLayers: [(CALayer, String)] = []
     fileprivate func animateCachedSettle(
         start: Double, velocity: Double?, durationMs: Double, beginTime: CFTimeInterval,
-        direction: Int, reading: EBookSlideReadingDirection
+        direction: Int, reading: EBookSlideReadingDirection, kind: EBookSlideKind
     ) -> Bool {
+        let source = direction > 0 ? overSheetView : underSheetView
+        let destination = direction > 0 ? underSheetView : overSheetView
         guard window != nil, bounds.width > 0, slideLayersActive,
-              !isUnderSheetTransparentForLiveWebView,
-              overSheetView.hasStaticSnapshot, underSheetView.hasStaticSnapshot,
+              !isUnderSheetTransparentForLiveWebView, source.hasStaticSnapshot,
               durationMs > 0, start < 1 else { return false }
+        switch kind {
+        case .sameSection:
+            guard destination.hasStaticSnapshot else { return false }
+        case .crossChapter:
+            guard spinnerHostSheet === destination, !destination.paperView.isHidden else { return false }
+        case .rubberBand:
+            return false
+        }
 #if DEBUG
         guard curlSurface == nil else { return false }
 #endif
@@ -2496,7 +2540,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         // Make both sheets and the edge visible even for a turn starting at zero.
-        updatePose(progress: max(start, 0.001), direction: direction, reading: reading, kind: .sameSection)
+        updatePose(progress: max(start, 0.001), direction: direction, reading: reading, kind: kind)
         func animate(_ layer: CALayer, _ key: String, _ values: [Double]) {
             let animation = CAKeyframeAnimation(keyPath: key)
             animation.values = values
@@ -3961,6 +4005,26 @@ final class EBookNativeSlideCoordinator {
     private static let postTurnImmediateHarvestDelayNanoseconds: UInt64 = 120_000_000
     private static let postTurnLookaheadHarvestDelayNanoseconds: UInt64 = 320_000_000
     private static let lookaheadContinuationHarvestDelayNanoseconds: UInt64 = 150_000_000
+    private static let rapidHarvestDelayNanoseconds: UInt64 = 60_000_000
+
+    internal struct HarvestTurnCadence {
+        private static let rapidTurnInterval: CFTimeInterval = 0.65
+        private var lastTurn: (direction: Int, time: CFTimeInterval)?
+        private var isRapid = false
+
+        mutating func record(direction: Int, at time: CFTimeInterval) {
+            isRapid = lastTurn.map {
+                $0.direction == direction && time - $0.time <= Self.rapidTurnInterval
+            } ?? false
+            lastTurn = (direction, time)
+        }
+
+        func rapidDirection(at time: CFTimeInterval) -> Int? {
+            guard isRapid, let lastTurn, time - lastTurn.time <= Self.rapidTurnInterval else { return nil }
+            return lastTurn.direction
+        }
+    }
+
     // Warm both swipe directions before speculative pages. Avoid switching
     // paint modes in a lookahead pass, which can restyle the whole chapter.
     internal static func harvestBatch(
@@ -4081,6 +4145,7 @@ final class EBookNativeSlideCoordinator {
     private var preparingChapterSeq: Int?
     private var preferredHarvestDirection: Int = 1
     private var preferredHarvestDirectionStreak: Int = 2
+    private var harvestTurnCadence = HarvestTurnCadence()
     private var inFlightJSCommitTask: Task<Void, Never>?
     private var inFlightJSCommitID: UUID?
     private var pendingChainedCommit: PendingChainedCommit?
@@ -4484,6 +4549,11 @@ final class EBookNativeSlideCoordinator {
 
     private func recordTravelDirection(_ direction: Int, resetStreakToFull: Bool = false) {
         let normalized = direction >= 0 ? 1 : -1
+        if resetStreakToFull {
+            harvestTurnCadence = HarvestTurnCadence()
+        } else {
+            harvestTurnCadence.record(direction: normalized, at: CACurrentMediaTime())
+        }
         if normalized == preferredHarvestDirection {
             preferredHarvestDirectionStreak = resetStreakToFull
                 ? 2
@@ -4636,6 +4706,7 @@ final class EBookNativeSlideCoordinator {
     }
 
     private func purgeRingBuffer() {
+        harvestTurnCadence = HarvestTurnCadence()
         cancelDisplayPreparationTasks()
         ringBuffer.purgeAll()
         pageReadStatesByPage.removeAll(keepingCapacity: false)
@@ -4967,12 +5038,17 @@ final class EBookNativeSlideCoordinator {
                     let delta = pageIndex - previous.pageIndex
                     if delta == 1 || delta == -1 {
                         recordTravelDirection(delta)
+                    } else if delta != 0 {
+                        harvestTurnCadence = HarvestTurnCadence()
                     }
-                } else if previous.context.packageURL == context.packageURL,
-                          previous.context.sectionIndex != context.sectionIndex {
-                    let sectionDelta = context.sectionIndex - previous.context.sectionIndex
-                    if sectionDelta == 1 || sectionDelta == -1 {
-                        recordTravelDirection(sectionDelta, resetStreakToFull: true)
+                } else {
+                    harvestTurnCadence = HarvestTurnCadence()
+                    if previous.context.packageURL == context.packageURL,
+                       previous.context.sectionIndex != context.sectionIndex {
+                        let sectionDelta = context.sectionIndex - previous.context.sectionIndex
+                        if sectionDelta == 1 || sectionDelta == -1 {
+                            recordTravelDirection(sectionDelta, resetStreakToFull: true)
+                        }
                     }
                 }
             }
@@ -5017,30 +5093,10 @@ final class EBookNativeSlideCoordinator {
                     trackingSignature: trackingSignature
                 )
             }
-            let needsCurrent = ringBuffer.matchingEntry(
-                forPage: pageIndex,
-                context: context,
-                requiredNavHidden: liveNavHidden,
-                requiredTrackingSignature: trackingSignature
-            ) == nil
-            let missingTargets = ringBuffer.missingWindowTargets(
-                currentPage: pageIndex,
-                context: context,
-                preferredDirection: preferredHarvestDirection,
-                directionStreak: preferredHarvestDirectionStreak,
+            scheduleHarvestForKnownPage(
                 maxNeighbors: maxNeighbors,
-                requiredTrackingSignature: trackingSignature
+                immediateDelayNanoseconds: Self.idleHarvestDelayNanoseconds
             )
-            if needsCurrent || !missingTargets.isEmpty {
-                harvestPreflightRetryCount = 0
-                let useLookaheadDelay = !needsCurrent
-                    && knownState.map(hasImmediatePreferredTargetCached(for:)) == true
-                scheduleIdleHarvest(
-                    delayNanoseconds: useLookaheadDelay
-                        ? Self.postTurnLookaheadHarvestDelayNanoseconds
-                        : Self.idleHarvestDelayNanoseconds
-                )
-            }
         } else {
             Self.trace("stateReady busy p=\(pageIndex)/\(totalPages) s=\(sectionIndex) navH=\(liveNavHidden) trackSig=\(trackingSignature) cached=[\(ringBuffer.cachedPagesSummaryForTrace)]")
             let knownContextDiffers = knownState.map { $0.context != context } ?? false
@@ -7081,12 +7137,12 @@ final class EBookNativeSlideCoordinator {
         }
 #if os(iOS)
         prepareChapterDuringSettle(session)
-        if shouldCommit, session.kind == .sameSection, !session.ownsLiveUnderneathJump,
+        if shouldCommit, !session.ownsLiveUnderneathJump,
            let overlay = overlayView as? SlideTransitionOverlayView {
             let begin = CACurrentMediaTime()
             if overlay.animateCachedSettle(
                 start: start, velocity: velocity, durationMs: durationMs, beginTime: begin,
-                direction: session.direction, reading: session.reading
+                direction: session.direction, reading: session.reading, kind: session.kind
             ) {
                 session.compositorSettling = true
                 session.settleStartMediaTime = begin
@@ -7181,17 +7237,26 @@ final class EBookNativeSlideCoordinator {
             finishDisplayLinkSettle()
             return
         }
-        let leadMs = min(Self.cachedSettleCommitLeadMs, session.settleDurationMs / 2)
         guard !session.jsCommitDispatched,
-              elapsedMs >= session.settleDurationMs - leadMs,
-              let signature = session.cachedSettleTrackingSignature,
-              let state = knownState, state.context == session.commitContext, state.trackingSignature == signature,
+              let state = knownState, state.context == session.commitContext,
               pendingPeekRestoreTask == nil, !harvestGate.isPeekActive,
               !pendingPurgeAfterActiveSession, !pendingCurrentInvalidationAfterActiveSession,
               pendingDeferredTrackingSignature == nil, !pendingStateSyncAfterActiveSession,
               session.isNativeChained || (inFlightJSCommitTask == nil && pendingChainedCommit == nil)
         else { return }
 
+        if session.kind == .crossChapter {
+            // Start the actual foreground navigation from the first compositor
+            // tick. The existing chapter view owns layout and publication, so
+            // there is no second iframe, duplicate relocation or speculative UI.
+            guard state.pageIndex == session.page, inFlightJSCommitTask == nil,
+                  pendingChainedCommit == nil else { return }
+            dispatchChapterCommit(overlappingSettle: true)
+            return
+        }
+        let leadMs = min(Self.cachedSettleCommitLeadMs, session.settleDurationMs / 2)
+        guard elapsedMs >= session.settleDurationMs - leadMs,
+              session.cachedSettleTrackingSignature == state.trackingSignature else { return }
         // The exact snapshots continue animating while the live WebView turns
         // behind them. Neither endpoint can release the cover on its own.
         dispatchSameSectionCommit(overlappingSettle: true)
@@ -7247,6 +7312,17 @@ final class EBookNativeSlideCoordinator {
 #endif
         activeSession = session
         overlayView.lockCommittedCover(direction: session.direction)
+        if session.jsCommitDispatched {
+            finishCommitCoverIfReady()
+        } else {
+            dispatchChapterCommit(overlappingSettle: false)
+        }
+    }
+
+    private func dispatchChapterCommit(overlappingSettle: Bool) {
+        guard var session = activeSession, session.kind == .crossChapter, !session.jsCommitDispatched else { return }
+        session.commitOverlappedSettle = overlappingSettle
+        activeSession = session
         purgeRingBuffer()
         if session.isNativeChained {
             session.jsCommitDispatched = true
@@ -7777,13 +7853,20 @@ final class EBookNativeSlideCoordinator {
     }
 
     private func schedulePostTurnHarvest() {
+        scheduleHarvestForKnownPage(
+            maxNeighbors: activeMaxNeighborSnapshots(),
+            immediateDelayNanoseconds: Self.postTurnImmediateHarvestDelayNanoseconds
+        )
+    }
+
+    private func scheduleHarvestForKnownPage(maxNeighbors: Int, immediateDelayNanoseconds: UInt64) {
         guard let state = knownState, state.enabled else { return }
         let missing = ringBuffer.missingWindowTargets(
             currentPage: state.pageIndex,
             context: state.context,
             preferredDirection: preferredHarvestDirection,
             directionStreak: preferredHarvestDirectionStreak,
-            maxNeighbors: activeMaxNeighborSnapshots(),
+            maxNeighbors: maxNeighbors,
             requiredTrackingSignature: state.trackingSignature
         )
         let needsCurrent = ringBuffer.matchingEntry(
@@ -7793,13 +7876,33 @@ final class EBookNativeSlideCoordinator {
             requiredTrackingSignature: state.trackingSignature
         ) == nil
         guard pendingForceStateSyncHarvest || needsCurrent || !missing.isEmpty else { return }
-        // If our multi-page buffer already has `current` and the immediate next page in the
-        // direction of travel, wait slightly longer before harvesting far-ahead pages (+2/+3/-2)
-        // so rapid swipe bursts never collide with a DOM snapshot peek.
-        let delay = (!pendingForceStateSyncHarvest && !needsCurrent && hasImmediatePreferredTargetCached(for: state))
-            ? Self.postTurnLookaheadHarvestDelayNanoseconds
-            : Self.postTurnImmediateHarvestDelayNanoseconds
+        harvestPreflightRetryCount = 0
+        let delay: UInt64
+        if pendingForceStateSyncHarvest || needsCurrent {
+            delay = immediateDelayNanoseconds
+        } else if !rapidHarvestBatch(from: missing, for: state).isEmpty {
+            delay = Self.rapidHarvestDelayNanoseconds
+        } else {
+            delay = hasImmediatePreferredTargetCached(for: state)
+                ? Self.postTurnLookaheadHarvestDelayNanoseconds
+                : immediateDelayNanoseconds
+        }
         scheduleIdleHarvest(delayNanoseconds: delay)
+    }
+
+    private func rapidHarvestBatch(
+        from missing: [EBookSlideSnapshotRingBuffer<WebViewSnapshotPlatformImage>.WindowHarvestTarget],
+        for state: KnownState
+    ) -> [EBookSlideSnapshotRingBuffer<WebViewSnapshotPlatformImage>.WindowHarvestTarget] {
+        guard let direction = harvestTurnCadence.rapidDirection(at: CACurrentMediaTime()) else { return [] }
+        return ringBuffer.rapidHarvestBatch(
+            from: missing,
+            currentPage: state.pageIndex,
+            context: state.context,
+            liveNavHidden: state.liveNavHidden,
+            requiredTrackingSignature: state.trackingSignature,
+            direction: direction
+        )
     }
 
     private func dispatchJSCancelOnly(seq: Int) {
@@ -8247,7 +8350,7 @@ final class EBookNativeSlideCoordinator {
 
     private func runHarvest(token: UInt64, webView: EnhancedWKWebView) async {
         var shouldScheduleTransientRetry = false
-        var shouldScheduleContinuation = false
+        var continuationDelayNanoseconds: UInt64?
         defer {
             if harvestGate.generation == token {
                 activeHarvestTask = nil
@@ -8258,12 +8361,12 @@ final class EBookNativeSlideCoordinator {
                knownState?.enabled != false {
                 pendingReharvestAfterCurrent = false
                 scheduleIdleHarvest(delayNanoseconds: Self.harvestPreflightRetryDelayNanoseconds)
-            } else if shouldScheduleContinuation,
+            } else if let continuationDelayNanoseconds,
                       activeSession == nil,
                       knownState?.enabled != false,
                       needsHarvestForKnownState() {
                 pendingReharvestAfterCurrent = false
-                scheduleIdleHarvest(delayNanoseconds: Self.lookaheadContinuationHarvestDelayNanoseconds)
+                scheduleIdleHarvest(delayNanoseconds: continuationDelayNanoseconds)
             } else {
                 consumePendingReharvestIfReady()
             }
@@ -8336,7 +8439,10 @@ final class EBookNativeSlideCoordinator {
         } else if !evictedEntryIDs.isEmpty {
             cancelDisplayPreparationTasks(for: evictedEntryIDs)
         }
-        knownState = KnownState(
+        if let previous = knownState, previous.context != context || previous.pageIndex != currentPage {
+            harvestTurnCadence = HarvestTurnCadence()
+        }
+        let state = KnownState(
             context: context,
             pageIndex: currentPage,
             liveNavHidden: liveNavHidden,
@@ -8347,6 +8453,7 @@ final class EBookNativeSlideCoordinator {
             hasPrevSection: hasPrevSection,
             hasNextSection: hasNextSection
         )
+        knownState = state
         pendingForceStateSyncHarvest = false
 
         // Step A: Capture stationary `current` if missing or stale for liveNavHidden/trackingSignature.
@@ -8416,7 +8523,8 @@ final class EBookNativeSlideCoordinator {
         guard !missing.isEmpty, let curtain = currentImage else { return }
         guard harvestGate.isCurrent(token), canBeginHarvest(in: webView) else { return }
 
-        let batch = Self.harvestBatch(missing, liveNavHidden: liveNavHidden)
+        let rapidBatch = rapidHarvestBatch(from: missing, for: state)
+        let batch = rapidBatch.isEmpty ? Self.harvestBatch(missing, liveNavHidden: liveNavHidden) : rapidBatch
         let hasMoreTargetsAfterBatch = missing.count > batch.count
         Self.trace("harvestBatchStart p=\(currentPage)/\(totalPages) maxNbr=\(maxNeighbors) batch=[\(batch.map { "\($0.pageIndex)\($0.simulatedNavHidden ? "H" : "V")" }.joined(separator: ","))] remaining=\(missing.count) cached=[\(ringBuffer.cachedPagesSummaryForTrace)]")
 
@@ -8540,7 +8648,9 @@ final class EBookNativeSlideCoordinator {
                 requiredTrackingSignature: trackingSignature
             )
             if !remaining.isEmpty && remaining.count < missing.count {
-                shouldScheduleContinuation = true
+                continuationDelayNanoseconds = rapidHarvestBatch(from: remaining, for: state).isEmpty
+                    ? Self.lookaheadContinuationHarvestDelayNanoseconds
+                    : Self.rapidHarvestDelayNanoseconds
             }
         }
     }
