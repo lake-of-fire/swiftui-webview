@@ -367,6 +367,10 @@ public enum EBookSlideGeometry {
     public static let outgoingLiftMax: Double = 0.125
     public static let springOmega: Double = 22.0
     public static let springSettleEpsilon: Double = 0.001
+    // Use a longer spring for committed turns only. Normalizing the final
+    // sample lands exactly at the destination without a pause after motion.
+    private static let commitSpringOmega = 12.5
+    private static let commitSpringEpsilon = 0.005
     private static let springMaxDurationSec: Double = 0.65
 
     public static func parseCSSColor(_ raw: String?) -> EBookSlideRGBA? {
@@ -547,32 +551,33 @@ public enum EBookSlideGeometry {
         return clamped >= 0.5
     }
 
-    private static func clampedSpringInitialVelocitySec(delta: Double, velocityPerMs: Double?) -> Double {
+    private static func clampedSpringInitialVelocitySec(delta: Double, velocityPerMs: Double?, omega: Double) -> Double {
         guard delta.isFinite, delta != 0, let velocityPerMs, velocityPerMs.isFinite else { return 0 }
         let v0 = velocityPerMs * 1000.0
-        let limit = springOmega * delta
+        let limit = omega * delta
         return delta > 0
             ? max(0, min(limit, v0))
             : max(limit, min(0, v0))
     }
 
-    private static func springDisplacementRemaining(tauSec: Double, absDelta: Double, absV0: Double) -> Double {
-        (absDelta + (springOmega * absDelta - absV0) * tauSec) * exp(-springOmega * tauSec)
-    }
-
     public static func settleDurationMs(start: Double, end: Double, velocity: Double = 0) -> Double {
         let delta = (start.isFinite && end.isFinite) ? (end - start) : 1.0
         let absDelta = min(1.0, abs(delta))
-        if absDelta <= springSettleEpsilon { return 0 }
-        let absV0 = abs(clampedSpringInitialVelocitySec(delta: delta, velocityPerMs: velocity))
+        let omega = end == 1 ? commitSpringOmega : springOmega
+        let epsilon = end == 1 ? commitSpringEpsilon : springSettleEpsilon
+        if absDelta <= epsilon { return 0 }
+        let absV0 = abs(clampedSpringInitialVelocitySec(delta: delta, velocityPerMs: velocity, omega: omega))
+        func remaining(_ seconds: Double) -> Double {
+            (absDelta + (omega * absDelta - absV0) * seconds) * exp(-omega * seconds)
+        }
         var lo = 0.0
         var hi = springMaxDurationSec
-        if springDisplacementRemaining(tauSec: hi, absDelta: absDelta, absV0: absV0) > springSettleEpsilon {
+        if remaining(hi) > epsilon {
             return (hi * 1000.0).rounded()
         }
         for _ in 0..<20 {
             let mid = 0.5 * (lo + hi)
-            if springDisplacementRemaining(tauSec: mid, absDelta: absDelta, absV0: absV0) > springSettleEpsilon {
+            if remaining(mid) > epsilon {
                 lo = mid
             } else {
                 hi = mid
@@ -600,11 +605,8 @@ public enum EBookSlideGeometry {
         }
         if durationMs <= 0 { return end }
         let totalSec = durationMs / 1000.0
-        let v0 = clampedSpringInitialVelocitySec(delta: delta, velocityPerMs: velocity)
-        // Keep the existing completion deadline and cancellation response.
-        // Spread a committed turn over more of that time, while preserving
-        // the release velocity and a monotone spring for quick flicks.
-        let omega = end == 1 ? max(17.0, v0 / delta) : springOmega
+        let omega = end == 1 ? commitSpringOmega : springOmega
+        let v0 = clampedSpringInitialVelocitySec(delta: delta, velocityPerMs: velocity, omega: omega)
         let coeffB = omega * delta - v0
         func evalRaw(_ tau: Double) -> Double {
             end - (delta + coeffB * tau) * exp(-omega * tau)
@@ -3884,7 +3886,7 @@ final class EBookNativeSlideCoordinator {
         var settleStartProgress: Double = 0
         var settleEndProgress: Double = 0
         var settleVelocity: Double? = nil
-        var settleDurationMs: Double = 420
+        var settleDurationMs: Double = 0
         var compositorSettling = false
         var cachedSettleTrackingSignature: String? = nil
         var commitOverlappedSettle = false
@@ -4008,7 +4010,7 @@ final class EBookNativeSlideCoordinator {
     private static let rapidHarvestDelayNanoseconds: UInt64 = 60_000_000
 
     internal struct HarvestTurnCadence {
-        private static let rapidTurnInterval: CFTimeInterval = 0.65
+        private static let rapidTurnInterval: CFTimeInterval = 0.85
         private var lastTurn: (direction: Int, time: CFTimeInterval)?
         private var isRapid = false
 

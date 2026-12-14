@@ -260,17 +260,14 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertGreaterThan(rbFull, rbSmall)
         XCTAssertLessThan(rbFull, 56.0)
 
-        // A full turn keeps its deadline while the visible motion takes longer.
-        let fullDuration = EBookSlideGeometry.settleDurationMs(start: 0, end: 1, velocity: 0)
-        XCTAssertGreaterThanOrEqual(fullDuration, 415)
-        XCTAssertLessThanOrEqual(fullDuration, 425)
-        XCTAssertLessThan(EBookSlideGeometry.settleDurationMs(start: 0.9, end: 1, velocity: 0), fullDuration)
-        let at99ms = EBookSlideGeometry.settleProgress(t: 99.0 / fullDuration, start: 0, end: 1, velocity: nil, duration: fullDuration)
-        let at225ms = EBookSlideGeometry.settleProgress(t: 225.0 / fullDuration, start: 0, end: 1, velocity: nil, duration: fullDuration)
-        XCTAssertEqual(at99ms, 0.5, accuracy: 0.015)
-        XCTAssertEqual(at225ms, 0.9, accuracy: 0.015)
-        XCTAssertEqual(EBookSlideGeometry.settleProgress(t: 177 / fullDuration, start: 1, end: 0), 0.1, accuracy: 0.015)
-        XCTAssertEqual(EBookSlideGeometry.settleProgress(t: 0.1, start: 0, end: 1, velocity: 0.025), 0.5, accuracy: 0.015)
+        // Committed turns carry visible motion through the longer settle.
+        let fullDuration = EBookSlideGeometry.settleDurationMs(start: 0, end: 1)
+        XCTAssertEqual(fullDuration, 594, accuracy: 1)
+        XCTAssertEqual(EBookSlideGeometry.settleProgress(t: 134 / fullDuration, start: 0, end: 1), 0.5, accuracy: 0.015)
+        XCTAssertEqual(EBookSlideGeometry.settleProgress(t: 307 / fullDuration, start: 0, end: 1), 0.9, accuracy: 0.015)
+        XCTAssertEqual(EBookSlideGeometry.settleDurationMs(start: 0.25, end: 1, velocity: 0.004), 526, accuracy: 1)
+        XCTAssertEqual(EBookSlideGeometry.settleDurationMs(start: 1, end: 0), 420, accuracy: 1)
+        XCTAssertLessThan(EBookSlideGeometry.settleDurationMs(start: 0.9, end: 1), fullDuration)
 
         // Pointer release settle is monotonic, overshoot-free, and continuous across velocity = 0.
         let cases: [(Double, Double, Double)] = [
@@ -820,19 +817,19 @@ final class WebViewSlideSnapshotTests: XCTestCase {
 
         cadence.record(direction: 1, at: 10.0)
         XCTAssertNil(cadence.rapidDirection(at: 10.1))
-        cadence.record(direction: 1, at: 10.5)
-        XCTAssertEqual(cadence.rapidDirection(at: 10.6), 1)
-        XCTAssertNil(cadence.rapidDirection(at: 11.2))
+        cadence.record(direction: 1, at: 10.7)
+        XCTAssertEqual(cadence.rapidDirection(at: 10.8), 1)
+        XCTAssertNil(cadence.rapidDirection(at: 11.6))
 
-        cadence.record(direction: 1, at: 11.3)
-        XCTAssertNil(cadence.rapidDirection(at: 11.3))
-        cadence.record(direction: 1, at: 11.7)
-        XCTAssertEqual(cadence.rapidDirection(at: 11.8), 1)
+        cadence.record(direction: 1, at: 12.3)
+        XCTAssertNil(cadence.rapidDirection(at: 12.3))
+        cadence.record(direction: 1, at: 12.7)
+        XCTAssertEqual(cadence.rapidDirection(at: 12.8), 1)
 
-        cadence.record(direction: -1, at: 11.9)
-        XCTAssertNil(cadence.rapidDirection(at: 12.0))
-        cadence.record(direction: -1, at: 12.2)
-        XCTAssertEqual(cadence.rapidDirection(at: 12.3), -1)
+        cadence.record(direction: -1, at: 12.9)
+        XCTAssertNil(cadence.rapidDirection(at: 13.0))
+        cadence.record(direction: -1, at: 13.2)
+        XCTAssertEqual(cadence.rapidDirection(at: 13.3), -1)
     }
 
     func testRapidHarvestRefillsNearPagesAheadOfReverseChromeAcrossRepeatedTurns() {
