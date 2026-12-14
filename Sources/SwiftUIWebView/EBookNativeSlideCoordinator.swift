@@ -4179,6 +4179,7 @@ final class EBookNativeSlideCoordinator {
     nonisolated(unsafe) private var safetyTimeoutTask: Task<Void, Never>?
     private var pendingReharvestAfterCurrent = false
     private var pendingPurgeAfterActiveSession = false
+    private var pendingClearKnownStateAfterActiveSession = false
     private var pendingCurrentInvalidationAfterActiveSession = false
     private var pendingCurrentInvalidationPageIndex: Int?
     private var pendingCurrentInvalidationLiveNavHidden: Bool?
@@ -4769,6 +4770,7 @@ final class EBookNativeSlideCoordinator {
         pendingPeekRestoreTask?.cancel()
         pendingPeekRestoreTask = nil
         pendingPeekRestoreTaskID &+= 1
+        interruptedHarvestRestoreID = nil
         pendingBeginSnapshotTask?.cancel()
         pendingBeginSnapshotTask = nil
         pendingTouchNeighborSnapshotTask?.cancel()
@@ -4782,6 +4784,7 @@ final class EBookNativeSlideCoordinator {
         safetyTimeoutTask = nil
         pendingReharvestAfterCurrent = false
         pendingPurgeAfterActiveSession = false
+        pendingClearKnownStateAfterActiveSession = false
         pendingCurrentInvalidationAfterActiveSession = false
         pendingCurrentInvalidationPageIndex = nil
         pendingCurrentInvalidationLiveNavHidden = nil
@@ -4868,6 +4871,7 @@ final class EBookNativeSlideCoordinator {
                 // The captured page turns with the old width, so lock it to the
                 // resized viewport while the already dispatched navigation finishes.
                 pendingPurgeAfterActiveSession = true
+                pendingClearKnownStateAfterActiveSession = true
                 pendingRescheduleAfterActiveSession = rescheduleHarvest
 #if os(iOS)
                 touchTracker?.invalidateTouchTarget()
@@ -4878,7 +4882,6 @@ final class EBookNativeSlideCoordinator {
                 }
                 return
             }
-            cancelOrRestoreActiveSessionForInterruption()
         }
 #if os(iOS)
         touchTracker?.invalidateTouchTarget()
@@ -4900,6 +4903,7 @@ final class EBookNativeSlideCoordinator {
             return
         }
         pendingPurgeAfterActiveSession = false
+        pendingClearKnownStateAfterActiveSession = false
         pendingCurrentInvalidationAfterActiveSession = false
         pendingCurrentInvalidationPageIndex = nil
         pendingCurrentInvalidationLiveNavHidden = nil
@@ -5148,6 +5152,9 @@ final class EBookNativeSlideCoordinator {
             let ringBufferContextDiffers = ringBuffer.cachedContext.map { $0 != context } ?? false
             if knownContextDiffers || ringBufferContextDiffers {
                 markDeferredPurgeForActiveSession()
+                if knownContextDiffers {
+                    pendingRescheduleAfterActiveSession = true
+                }
             } else if knownState == nil
                 || knownState?.trackingSignature != trackingSignature
                 || trackingReuse != nil
@@ -5217,8 +5224,11 @@ final class EBookNativeSlideCoordinator {
 
         let followsOverlappedChapter = activeSession?.kind == .crossChapter
             && activeSession?.commitOverlappedSettle == true
+        let followsOverlappedChapterDestination = followsOverlappedChapter
+            && sectionIndex != activeSession?.sectionIndex
         let nativeOwnsSlide = activeSession?.isNativeChained == true && !followsOverlappedChapter
-        let withinChainedTouchFlickCooldown = lastNativeChainedTouchEndUptime > 0
+        let withinChainedTouchFlickCooldown = !followsOverlappedChapterDestination
+            && lastNativeChainedTouchEndUptime > 0
             && (CACurrentMediaTime() - lastNativeChainedTouchEndUptime) <= Self.deferredTouchFlickCooldownSeconds
         if (isTouchHint && (currentTouchOwnedByNativeChain || nativeOwnsSlide))
             || (isDeferredTouchFlick && (
@@ -5320,21 +5330,7 @@ final class EBookNativeSlideCoordinator {
 
         // Stop any pending idle harvest; if a peek was mid-flight keep restoring behind the overlay.
         cancelIdleHarvest()
-        if harvestGate.isHarvesting || harvestGate.isPeekActive {
-            let needsRestore = harvestGate.cancelForTouchBegan()
-            activeHarvestTask?.cancel()
-            activeHarvestTask = nil
-            pendingTouchNeighborSnapshotTask?.cancel()
-            pendingTouchNeighborSnapshotTask = nil
-            if needsRestore {
-                if overlayView.curtainImage == nil, let touchPeekCurtain = activeTouchPeekCurtainImage {
-                    overlayView.showCurtain(touchPeekCurtain)
-                }
-                triggerPeekRestoreIfNeeded()
-            } else {
-                overlayView.hideCurtain()
-            }
-        }
+        interruptHarvestForSlide(showTouchPeekCurtainOnRestore: true)
 
         // Immediately cancel native lookup recognizer and clear any pressed segment outline on Frame 0.
         host?.cancelNativeLookupForSlidePageTurn()
@@ -5395,54 +5391,17 @@ final class EBookNativeSlideCoordinator {
 
         let lookupContext = matchingKnownState?.context
 
-        var currentMatchesExactTracking = false
-        let currentImage: WebViewSnapshotPlatformImage? = {
-            if let ctx = lookupContext {
-                // Prefer exact navHidden + tracking match, then navHidden match, then same-layout page
-                // snapshot rather than flashing blank paper while a soft tracking re-harvest is pending.
-                if let exact = ringBuffer.matchingEntry(
-                    in: .current,
-                    context: ctx,
-                    pageIndex: page,
-                    requiredNavHidden: knownState?.liveNavHidden,
-                    requiredTrackingSignature: knownState?.trackingSignature
-                )?.image {
-                    currentMatchesExactTracking = true
-                    return exact
-                }
-                if let navMatch = ringBuffer.matchingEntry(
-                    in: .current,
-                    context: ctx,
-                    pageIndex: page,
-                    requiredNavHidden: knownState?.liveNavHidden
-                )?.image {
-                    return navMatch
-                }
-                if let any = ringBuffer.matchingEntry(in: .current, context: ctx, pageIndex: page)?.image {
-                    return any
-                }
-            }
-            return overlayView.curtainImage
-        }()
-#if os(iOS)
-        // When `current` is missing (e.g., immediate swipe after settle or cross-chapter turn)
-        // or its tracking signature is stale, synchronously snapshot the live composited WebView
-        // framebuffer (<1ms) so the settled page never blanks out or loses live highlights.
-        let currentFallbackView: AnyObject? = {
-            guard currentImage == nil || !currentMatchesExactTracking else { return nil }
-            guard !harvestGate.isPeekActive,
-                  pendingPeekRestoreTask == nil,
-                  overlayView.isCurtainHidden,
-                  webView.window != nil,
-                  webView.bounds.width >= 2,
-                  webView.bounds.height >= 2 else {
-                return nil
-            }
-            return webView.snapshotView(afterScreenUpdates: false)
-        }()
-#else
-        let currentFallbackView: AnyObject? = nil
-#endif
+        let currentResolution = resolveCurrentPageSnapshot(
+            forPage: page,
+            context: lookupContext,
+            requiredNavHidden: knownState?.liveNavHidden,
+            requiredTrackingSignature: knownState?.trackingSignature,
+            fallbackToCurtainImage: true,
+            webView: webView
+        )
+        let currentMatchesExactTracking = currentResolution.isExactMatch
+        let currentImage = currentResolution.image
+        let currentFallbackView = currentResolution.fallbackView
 
         let neighborResolution = resolveNeighborSnapshot(
             forPage: targetPage,
@@ -5907,6 +5866,95 @@ final class EBookNativeSlideCoordinator {
             || (pendingTouchNeighborSnapshotTask != nil && harvestGate.isPeekActive)
     }
 
+    private func interruptHarvestForSlide(
+        showTouchPeekCurtainOnRestore: Bool = false,
+        hideCurtainIfNoRestore: Bool = true,
+        cancelTouchNeighborSnapshot: Bool = true
+    ) {
+        guard harvestGate.isHarvesting || harvestGate.isPeekActive else { return }
+        let interruptedIdlePass = activeSession == nil && activeHarvestTask != nil
+            && harvestGate.isHarvesting && overlayView.curtainImage != nil
+        let needsRestore = harvestGate.cancelForTouchBegan()
+        activeHarvestTask?.cancel()
+        activeHarvestTask = nil
+        if cancelTouchNeighborSnapshot {
+            pendingTouchNeighborSnapshotTask?.cancel()
+            pendingTouchNeighborSnapshotTask = nil
+        }
+        if needsRestore {
+            if showTouchPeekCurtainOnRestore,
+               overlayView.curtainImage == nil,
+               let touchPeekCurtain = activeTouchPeekCurtainImage {
+                overlayView.showCurtain(touchPeekCurtain)
+            }
+            triggerPeekRestoreIfNeeded()
+            if interruptedIdlePass {
+                interruptedHarvestRestoreID = pendingPeekRestoreTaskID
+            }
+        } else if hideCurtainIfNoRestore {
+            overlayView.hideCurtain()
+        }
+    }
+
+    private func resolveCurrentPageSnapshot(
+        forPage pageIndex: Int,
+        context: EBookSlideSnapshotContext?,
+        requiredNavHidden: Bool?,
+        requiredTrackingSignature: String?,
+        fallbackToCurtainImage: Bool,
+        webView: EnhancedWKWebView
+    ) -> (image: WebViewSnapshotPlatformImage?, isExactMatch: Bool, fallbackView: AnyObject?) {
+        var isExactMatch = false
+        let currentImage: WebViewSnapshotPlatformImage? = {
+            if let ctx = context {
+                // Prefer exact navHidden + tracking match, then navHidden match, then same-layout page
+                // snapshot rather than flashing blank paper while a soft tracking re-harvest is pending.
+                if let exact = ringBuffer.matchingEntry(
+                    in: .current,
+                    context: ctx,
+                    pageIndex: pageIndex,
+                    requiredNavHidden: requiredNavHidden,
+                    requiredTrackingSignature: requiredTrackingSignature
+                )?.image {
+                    isExactMatch = true
+                    return exact
+                }
+                if let navMatch = ringBuffer.matchingEntry(
+                    in: .current,
+                    context: ctx,
+                    pageIndex: pageIndex,
+                    requiredNavHidden: requiredNavHidden
+                )?.image {
+                    return navMatch
+                }
+                if let any = ringBuffer.matchingEntry(in: .current, context: ctx, pageIndex: pageIndex)?.image {
+                    return any
+                }
+            }
+            return fallbackToCurtainImage ? overlayView.curtainImage : nil
+        }()
+#if os(iOS)
+        // When `current` is missing (e.g., immediate swipe after settle or cross-chapter turn)
+        // or its tracking signature is stale, synchronously snapshot the live composited WebView
+        // framebuffer (<1ms) so the settled page never blanks out or loses live highlights.
+        let fallbackView: AnyObject? = {
+            guard currentImage == nil || !isExactMatch else { return nil }
+            guard !harvestGate.isPeekActive,
+                  pendingPeekRestoreTask == nil,
+                  overlayView.isCurtainHidden,
+                  webView.window != nil,
+                  webView.bounds.width >= 2,
+                  webView.bounds.height >= 2 else {
+                return nil
+            }
+            return webView.snapshotView(afterScreenUpdates: false)
+        }()
+#else
+        let fallbackView: AnyObject? = nil
+#endif
+        return (currentImage, isExactMatch, fallbackView)
+    }
+
     internal func resolveNeighborSnapshot(
         forPage targetPage: Int,
         direction: Int,
@@ -6352,20 +6400,8 @@ final class EBookNativeSlideCoordinator {
             cancelOrRestoreSessionForInterruption(session)
         }
         let activeSessionOwnsLiveJump = activeSession?.ownsLiveUnderneathJump == true
-        if !activeSessionOwnsLiveJump, (harvestGate.isHarvesting || harvestGate.isPeekActive) {
-            let interruptedIdlePass = activeSession == nil && activeHarvestTask != nil
-                && harvestGate.isHarvesting && overlayView.curtainImage != nil
-            let needsRestore = harvestGate.cancelForTouchBegan()
-            activeHarvestTask?.cancel()
-            activeHarvestTask = nil
-            pendingTouchNeighborSnapshotTask?.cancel()
-            pendingTouchNeighborSnapshotTask = nil
-            if needsRestore {
-                triggerPeekRestoreIfNeeded()
-                if interruptedIdlePass { interruptedHarvestRestoreID = pendingPeekRestoreTaskID }
-            } else {
-                overlayView.hideCurtain()
-            }
+        if !activeSessionOwnsLiveJump {
+            interruptHarvestForSlide()
         }
     }
 
@@ -6574,15 +6610,11 @@ final class EBookNativeSlideCoordinator {
                 activeHarvestTask?.cancel()
                 activeHarvestTask = nil
             } else {
-                let needsRestore = harvestGate.cancelForTouchBegan()
-                activeHarvestTask?.cancel()
-                activeHarvestTask = nil
-                if needsRestore {
-                    if overlayView.curtainImage == nil, let touchPeekCurtain = activeTouchPeekCurtainImage {
-                        overlayView.showCurtain(touchPeekCurtain)
-                    }
-                    triggerPeekRestoreIfNeeded()
-                }
+                interruptHarvestForSlide(
+                    showTouchPeekCurtainOnRestore: true,
+                    hideCurtainIfNoRestore: false,
+                    cancelTouchNeighborSnapshot: false
+                )
             }
         }
         pendingBeginSnapshotTask?.cancel()
@@ -6867,28 +6899,16 @@ final class EBookNativeSlideCoordinator {
             kind = .crossChapter
         }
 
-        var currentMatchesExactTracking = false
-        let currentImage: WebViewSnapshotPlatformImage? = {
-            if let exact = ringBuffer.matchingEntry(
-                in: .current,
-                context: context,
-                pageIndex: basePage,
-                requiredNavHidden: state.liveNavHidden,
-                requiredTrackingSignature: state.trackingSignature
-            )?.image {
-                currentMatchesExactTracking = true
-                return exact
-            }
-            if let navMatch = ringBuffer.matchingEntry(
-                in: .current,
-                context: context,
-                pageIndex: basePage,
-                requiredNavHidden: state.liveNavHidden
-            )?.image {
-                return navMatch
-            }
-            return ringBuffer.matchingEntry(in: .current, context: context, pageIndex: basePage)?.image
-        }()
+        let currentResolution = resolveCurrentPageSnapshot(
+            forPage: basePage,
+            context: context,
+            requiredNavHidden: state.liveNavHidden,
+            requiredTrackingSignature: state.trackingSignature,
+            fallbackToCurtainImage: false,
+            webView: webView
+        )
+        let currentMatchesExactTracking = currentResolution.isExactMatch
+        let currentImage = currentResolution.image
         // During idle peek restoration only an exact pair can move. Never
         // sample the live view or start another peek from a speculative page.
         if restoringInterruptedHarvest {
@@ -6898,18 +6918,7 @@ final class EBookNativeSlideCoordinator {
                     requiredTrackingSignature: state.trackingSignature
                   ) != nil else { return false }
         }
-        let currentFallbackView: AnyObject? = {
-            guard currentImage == nil || !currentMatchesExactTracking else { return nil }
-            guard !harvestGate.isPeekActive,
-                  pendingPeekRestoreTask == nil,
-                  overlayView.isCurtainHidden,
-                  webView.window != nil,
-                  webView.bounds.width >= 2,
-                  webView.bounds.height >= 2 else {
-                return nil
-            }
-            return webView.snapshotView(afterScreenUpdates: false)
-        }()
+        let currentFallbackView = currentResolution.fallbackView
         guard currentImage != nil || currentFallbackView != nil else {
             return false
         }
@@ -8020,9 +8029,12 @@ final class EBookNativeSlideCoordinator {
             dispatchJSCancelOnly(seq: pending.seq)
             return false
         }
-        if pending.requiresChapterDestination && !matchesChapterDestination(pending) {
-            dispatchJSCancelOnly(seq: pending.seq)
-            return false
+        if pending.requiresChapterDestination {
+            guard matchesChapterDestination(pending) else {
+                dispatchJSCancelOnly(seq: pending.seq)
+                return false
+            }
+            lastNativeChainedTouchEndUptime = 0
         }
         handleBegin(pending.body, webView: webView, isChainedContinuation: !pending.requiresChapterDestination)
         guard activeSession?.seq == pending.seq else {
@@ -8060,7 +8072,9 @@ final class EBookNativeSlideCoordinator {
         }
         if pendingPurgeAfterActiveSession {
             let shouldReschedule = pendingRescheduleAfterActiveSession
+            let shouldClearKnownState = pendingClearKnownStateAfterActiveSession
             pendingPurgeAfterActiveSession = false
+            pendingClearKnownStateAfterActiveSession = false
             pendingCurrentInvalidationAfterActiveSession = false
             pendingCurrentInvalidationPageIndex = nil
             pendingCurrentInvalidationLiveNavHidden = nil
@@ -8068,7 +8082,13 @@ final class EBookNativeSlideCoordinator {
             pendingDeferredTrackingSignature = nil
             pendingForceStateSyncHarvest = false
             pendingRescheduleAfterActiveSession = false
+            if shouldClearKnownState {
+                knownState = nil
+            }
             purgeRingBuffer()
+            if shouldReschedule && knownState == nil {
+                scheduleIdleHarvest()
+            }
             return shouldReschedule
         }
         if pendingCurrentInvalidationAfterActiveSession {
@@ -8800,6 +8820,7 @@ final class EBookNativeSlideCoordinator {
         return ringBuffer.matchingEntry(forPage: pageIndex, context: ctx) != nil
     }
     internal var isPendingPurgeAfterActiveSessionForTesting: Bool { pendingPurgeAfterActiveSession }
+    internal var isRestoringInterruptedHarvestForTesting: Bool { restoringInterruptedHarvest }
     internal var isPendingCurrentInvalidationAfterActiveSessionForTesting: Bool {
         pendingCurrentInvalidationAfterActiveSession
     }
