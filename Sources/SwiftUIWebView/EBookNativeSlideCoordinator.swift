@@ -1546,6 +1546,7 @@ internal final class SlideSheetLayerView: UIView {
     let liftView = UIView()
     let shadeView = UIView()
     private var fallbackSnapshotView: UIView?
+    var hasStaticSnapshot: Bool { imageView.image != nil || fallbackSnapshotView != nil }
     private var appliedCornerRadii: EBookSlideCornerRadii = .zero
     private(set) var appliedLabels: EBookSlideSheetLabels?
 
@@ -2301,6 +2302,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         paperLiftMax: Double,
         isNearBlackPaper: Bool
     ) {
+        clearCachedSettle()
         let paperColor = UIColor.manabiSlideColor(from: rgba)
         let fallbackUIView = currentFallbackView as? UIView
         currentPaperLiftMax = paperLiftMax
@@ -2427,6 +2429,73 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         spinnerView.startAnimating()
     }
 
+    // Once both sheets are immutable, let the compositor carry the spring
+    // through main-thread stalls. The display link still owns commit timing.
+    private var settlingLayers: [(CALayer, String)] = []
+    fileprivate func animateCachedSettle(
+        start: Double, velocity: Double?, durationMs: Double, beginTime: CFTimeInterval,
+        direction: Int, reading: EBookSlideReadingDirection
+    ) -> Bool {
+        guard window != nil, bounds.width > 0, slideLayersActive,
+              !isUnderSheetTransparentForLiveWebView,
+              overSheetView.hasStaticSnapshot, underSheetView.hasStaticSnapshot,
+              durationMs > 0, start < 1 else { return false }
+#if DEBUG
+        guard curlSurface == nil else { return false }
+#endif
+        let count = max(2, Int(ceil(durationMs * 0.12)))
+        let poses = (0...count).map { index in
+            let progress = EBookSlideGeometry.settleProgress(
+                t: Double(index) / Double(count), start: start, end: 1, velocity: velocity, duration: durationMs
+            )
+            return EBookSlideGeometry.slideGeometry(
+                value: progress, turn: direction, reading: reading, width: bounds.width, paperLiftMax: currentPaperLiftMax
+            )
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        // Make both sheets and the edge visible even for a turn starting at zero.
+        updatePose(progress: max(start, 0.001), direction: direction, reading: reading, kind: .sameSection)
+        func animate(_ layer: CALayer, _ key: String, _ values: [Double]) {
+            let animation = CAKeyframeAnimation(keyPath: key)
+            animation.values = values
+            animation.duration = durationMs / 1000
+            animation.beginTime = layer.convertTime(beginTime, from: nil)
+            animation.fillMode = .both
+            animation.isRemovedOnCompletion = false
+            layer.add(animation, forKey: "reader.card.\(key)")
+            settlingLayers.append((layer, key))
+        }
+        let forward = direction > 0
+        let top = poses.map { Double(forward ? $0.currentX : $0.neighborX) }
+        animate(overSheetView.layer, "transform.translation.x", top)
+        animate(edgeShadowView.layer, "transform.translation.x", top)
+        animate(underSheetView.layer, "transform.translation.x", poses.map { Double(forward ? $0.neighborX : $0.currentX) })
+        let lift = (forward ? overSheetView : underSheetView).liftView
+        if currentPaperLiftMax > 0 {
+            lift.isHidden = false
+            animate(lift.layer, "opacity", poses.map { $0.currentLift })
+        }
+        underSheetView.shadeView.isHidden = false
+        animate(underSheetView.shadeView.layer, "opacity", poses.map { forward ? $0.neighborShade : $0.currentShade })
+        let fades = poses.map { Double(EBookSlideGeometry.edgeShadowMetrics(
+            pose: $0, turn: direction, reading: reading, width: bounds.width
+        ).opacity) }
+        edgeShadowView.setOpacityFactor(1)
+        let peak = Double(edgeShadowView.layer.shadowOpacity)
+        animate(edgeShadowView.layer, "shadowOpacity", fades.map { $0 * peak })
+        animate(edgeShadowView.hairlineLayer, "opacity", fades)
+        return true
+    }
+
+    private func clearCachedSettle() {
+        for (layer, key) in settlingLayers {
+            layer.removeAnimation(forKey: "reader.card.\(key)")
+        }
+        settlingLayers.removeAll(keepingCapacity: true)
+    }
+
     func updatePose(
         progress: Double,
         direction: Int,
@@ -2547,6 +2616,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
     }
 
     func lockCommittedCover(direction: Int) {
+        clearCachedSettle()
 #if DEBUG
         endCurl()
 #endif
@@ -2574,6 +2644,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
     }
 
     func hideSlideLayers() {
+        clearCachedSettle()
 #if DEBUG
         endCurl()
 #endif
@@ -3730,6 +3801,7 @@ final class EBookNativeSlideCoordinator {
         var settleEndProgress: Double = 0
         var settleVelocity: Double? = nil
         var settleDurationMs: Double = 420
+        var compositorSettling = false
         var commitContext: EBookSlideSnapshotContext?
         var isNativeChained: Bool = false
         var sourceNavHidden: Bool = false
@@ -3845,9 +3917,22 @@ final class EBookNativeSlideCoordinator {
 
     private static let idleHarvestDelayNanoseconds: UInt64 = 90_000_000
     private static let postTurnImmediateHarvestDelayNanoseconds: UInt64 = 120_000_000
-    private static let postTurnLookaheadHarvestDelayNanoseconds: UInt64 = 180_000_000
-    private static let lookaheadContinuationHarvestDelayNanoseconds: UInt64 = 60_000_000
-    private static let maxPagesPerHarvestPass = 5
+    private static let postTurnLookaheadHarvestDelayNanoseconds: UInt64 = 320_000_000
+    private static let lookaheadContinuationHarvestDelayNanoseconds: UInt64 = 150_000_000
+    // Warm both swipe directions before speculative pages. Avoid switching
+    // paint modes in a lookahead pass, which can restyle the whole chapter.
+    internal static func harvestBatch(
+        _ missing: [EBookSlideSnapshotRingBuffer<WebViewSnapshotPlatformImage>.WindowHarvestTarget],
+        liveNavHidden: Bool
+    ) -> [EBookSlideSnapshotRingBuffer<WebViewSnapshotPlatformImage>.WindowHarvestTarget] {
+        let adjacent = missing.filter { $0.isImmediateNeighbor }
+        if !adjacent.isEmpty {
+            return adjacent.filter { $0.simulatedNavHidden == liveNavHidden }
+                + adjacent.filter { $0.simulatedNavHidden != liveNavHidden }
+        }
+        guard let first = missing.first else { return [] }
+        return Array(missing.lazy.filter { $0.simulatedNavHidden == first.simulatedNavHidden }.prefix(3))
+    }
     private static let harvestPreflightRetryDelayNanoseconds: UInt64 = 150_000_000
     private static let maxHarvestPreflightRetries = 5
     private static let commitSafetyTimeoutNanoseconds: UInt64 = 4_000_000_000
@@ -3936,6 +4021,10 @@ final class EBookNativeSlideCoordinator {
 
     private var pendingPeekRestoreTask: Task<Void, Never>?
     private var pendingPeekRestoreTaskID: UInt64 = 0
+    private var interruptedHarvestRestoreID: UInt64?
+    private var restoringInterruptedHarvest: Bool {
+        pendingPeekRestoreTask != nil && interruptedHarvestRestoreID == pendingPeekRestoreTaskID
+    }
     private var pendingBeginSnapshotTask: Task<Void, Never>?
     private var pendingTouchNeighborSnapshotTask: Task<Void, Never>?
     private var pendingTouchNeighborSnapshotTaskID: UInt64 = 0
@@ -6026,6 +6115,8 @@ final class EBookNativeSlideCoordinator {
         }
         let activeSessionOwnsLiveJump = activeSession?.ownsLiveUnderneathJump == true
         if !activeSessionOwnsLiveJump, (harvestGate.isHarvesting || harvestGate.isPeekActive) {
+            let interruptedIdlePass = activeSession == nil && activeHarvestTask != nil
+                && harvestGate.isHarvesting && overlayView.curtainImage != nil
             let needsRestore = harvestGate.cancelForTouchBegan()
             activeHarvestTask?.cancel()
             activeHarvestTask = nil
@@ -6033,6 +6124,7 @@ final class EBookNativeSlideCoordinator {
             pendingTouchNeighborSnapshotTask = nil
             if needsRestore {
                 triggerPeekRestoreIfNeeded()
+                if interruptedIdlePass { interruptedHarvestRestoreID = pendingPeekRestoreTaskID }
             } else {
                 overlayView.hideCurtain()
             }
@@ -6088,7 +6180,7 @@ final class EBookNativeSlideCoordinator {
     }
 
     internal func canStartNativeChainedSlideNow() -> Bool {
-        guard !pendingPurgeAfterActiveSession,
+        guard !pendingPurgeAfterActiveSession, !restoringInterruptedHarvest,
               let session = activeSession,
               session.kind == .sameSection,
               (session.isSettling && session.shouldCommit) || session.covering,
@@ -6465,8 +6557,7 @@ final class EBookNativeSlideCoordinator {
               inFlightJSCommitTask == nil,
               pendingChainedCommit == nil,
               pendingBeginAfterProtectedCommit == nil,
-              !harvestGate.isPeekActive,
-              pendingPeekRestoreTask == nil,
+              (!harvestGate.isPeekActive && pendingPeekRestoreTask == nil) || restoringInterruptedHarvest,
               let state = knownState,
               state.enabled,
               EBookSlideSnapshotRingBuffer<WebViewSnapshotPlatformImage>.isValidReadablePage(
@@ -6550,6 +6641,15 @@ final class EBookNativeSlideCoordinator {
             }
             return ringBuffer.matchingEntry(in: .current, context: context, pageIndex: basePage)?.image
         }()
+        // During idle peek restoration only an exact pair can move. Never
+        // sample the live view or start another peek from a speculative page.
+        if restoringInterruptedHarvest {
+            guard currentMatchesExactTracking, kind == .sameSection,
+                  ringBuffer.matchingEntry(
+                    forPage: targetPage, context: context, requiredNavHidden: direction > 0,
+                    requiredTrackingSignature: state.trackingSignature
+                  ) != nil else { return false }
+        }
         let currentFallbackView: AnyObject? = {
             guard currentImage == nil || !currentMatchesExactTracking else { return nil }
             guard !harvestGate.isPeekActive,
@@ -6816,7 +6916,22 @@ final class EBookNativeSlideCoordinator {
                 kind: session.kind
             )
             finishDisplayLinkSettle()
+            return
         }
+#if os(iOS)
+        if shouldCommit, session.kind == .sameSection, !session.ownsLiveUnderneathJump,
+           let overlay = overlayView as? SlideTransitionOverlayView {
+            let begin = CACurrentMediaTime()
+            if overlay.animateCachedSettle(
+                start: start, velocity: velocity, durationMs: durationMs, beginTime: begin,
+                direction: session.direction, reading: session.reading
+            ) {
+                session.compositorSettling = true
+                session.settleStartMediaTime = begin
+                activeSession = session
+            }
+        }
+#endif
     }
 
     @discardableResult
@@ -6870,6 +6985,13 @@ final class EBookNativeSlideCoordinator {
         }
         let elapsedMs = (frameTargetTime - session.settleStartMediaTime) * 1000.0
         let t = session.settleDurationMs > 0 ? min(1.0, max(0.0, elapsedMs / session.settleDurationMs)) : 1.0
+        if session.compositorSettling {
+            if t >= 1 {
+                stopDisplayLink()
+                finishDisplayLinkSettle()
+            }
+            return
+        }
         let progress = EBookSlideGeometry.settleProgress(
             t: t,
             start: session.settleStartProgress,
@@ -7049,7 +7171,10 @@ final class EBookNativeSlideCoordinator {
             neighborCaptureTask?.cancel()
             pendingTouchNeighborSnapshotTask = nil
         }
-        if committed && !preserveBackwardNeighborCapture {
+        // A cached drag may animate before the DOM returns, but a navigation
+        // must never commit against the speculative position.
+        let waitForIdleRestore = restoringInterruptedHarvest
+        if committed && !preserveBackwardNeighborCapture && !waitForIdleRestore {
             cancelPendingPeekRestore(hideCurtain: true)
         }
 
@@ -7069,7 +7194,7 @@ final class EBookNativeSlideCoordinator {
             if committed && preserveBackwardNeighborCapture {
                 self.cancelPendingPeekRestore(hideCurtain: true)
             }
-            if !committed, let pendingRestore = self.pendingPeekRestoreTask {
+            if !committed || waitForIdleRestore, let pendingRestore = self.pendingPeekRestoreTask {
                 let waitStart = CACurrentMediaTime()
                 await pendingRestore.value
                 Self.trace("commit waited pendingPeekRestore ms=\(Int((CACurrentMediaTime() - waitStart) * 1000.0))")
@@ -8074,10 +8199,7 @@ final class EBookNativeSlideCoordinator {
             currentImage = captured
         }
 
-        // Step B: Raise opaque `current` curtain only when a same-section page in our
-        // multi-page sliding window (`+1, -1, +2…+8, -2` biased by travel direction) is missing.
-        // Chunk each curtain pass to `maxPagesPerHarvestPass` pages so we never hold
-        // `snapshotPeekActive` for long unbroken stretches while still warming all 8 pages ahead.
+        // Step B: Cover only the selected missing pages in this pass.
         let missing = ringBuffer.missingWindowTargets(
             currentPage: currentPage,
             context: context,
@@ -8089,11 +8211,7 @@ final class EBookNativeSlideCoordinator {
         guard !missing.isEmpty, let curtain = currentImage else { return }
         guard harvestGate.isCurrent(token), canBeginHarvest(in: webView) else { return }
 
-        let rawBatch = Array(missing.prefix(Self.maxPagesPerHarvestPass))
-        // Group targets matching the live page's navHidden state first so we avoid
-        // alternating H -> V -> H full-chapter style recalcs (50-80ms each) inside one pass.
-        let batch = rawBatch.filter { $0.simulatedNavHidden == liveNavHidden }
-            + rawBatch.filter { $0.simulatedNavHidden != liveNavHidden }
+        let batch = Self.harvestBatch(missing, liveNavHidden: liveNavHidden)
         let hasMoreTargetsAfterBatch = missing.count > batch.count
         Self.trace("harvestBatchStart p=\(currentPage)/\(totalPages) maxNbr=\(maxNeighbors) batch=[\(batch.map { "\($0.pageIndex)\($0.simulatedNavHidden ? "H" : "V")" }.joined(separator: ","))] remaining=\(missing.count) cached=[\(ringBuffer.cachedPagesSummaryForTrace)]")
 

@@ -4553,6 +4553,208 @@ final class WebViewSlideSnapshotTests: XCTestCase {
     }
 
     @MainActor
+    func testSnapshotPassCapturesBothNeighborsBeforeSpeculativePages() {
+        typealias Target = EBookSlideSnapshotRingBuffer<UIImage>.WindowHarvestTarget
+        let targets = [10, 11, 12, 13, 14, 8, 7].map {
+            Target(pageIndex: $0, simulatedNavHidden: $0 > 9, isImmediateNeighbor: abs($0 - 9) == 1)
+        }
+        XCTAssertEqual(EBookNativeSlideCoordinator.harvestBatch(targets, liveNavHidden: true).map(\.pageIndex), [10, 8])
+        XCTAssertEqual(EBookNativeSlideCoordinator.harvestBatch(targets, liveNavHidden: false).map(\.pageIndex), [8, 10])
+        let distant = targets.filter { !$0.isImmediateNeighbor }
+        XCTAssertEqual(EBookNativeSlideCoordinator.harvestBatch(distant, liveNavHidden: true).map(\.pageIndex), [11, 12, 13])
+    }
+
+    @MainActor
+    private final class FrameProbe: NSObject {
+        var ticks: [CFTimeInterval] = []
+        @objc func tick(_ link: CADisplayLink) { ticks.append(link.timestamp) }
+    }
+
+    // Use real WebKit captures with a deterministic chapter and bridge. Report
+    // device timings for comparisons without wall-clock performance assertions.
+    @MainActor
+    func testDeviceCardSnapshotHandoff() async throws {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive }) else {
+            throw XCTSkip("Requires a foreground window scene")
+        }
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        let host = MockSlideHost(frame: window.bounds)
+        host.returnRealDisplayLink = true
+        let web = host.webView
+        let overlay = SlideTransitionOverlayView(frame: window.bounds)
+        window.rootViewController?.view.addSubview(web)
+        window.rootViewController?.view.addSubview(overlay)
+        window.makeKeyAndVisible()
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
+#if DEBUG
+        overlay.curlEnabled = false
+#endif
+        let probe = FrameProbe()
+        let link = CADisplayLink(target: probe, selector: #selector(FrameProbe.tick(_:)))
+        link.preferredFramesPerSecond = scene.screen.maximumFramesPerSecond
+        link.add(to: .main, forMode: .common)
+        defer {
+            link.invalidate()
+            coordinator.teardown()
+            window.isHidden = true
+        }
+        web.loadHTMLString("""
+            <meta name="viewport" content="width=device-width,initial-scale=1">
+            <body style="writing-mode:vertical-rl;font:22px/1.7 system-ui">
+            <b id="page">9</b>\(String(repeating: "図書館で<ruby>本<rt>ほん</rt></ruby>を読む。", count: 80))
+            </body>
+            """, baseURL: nil)
+        let start = CACurrentMediaTime()
+        while web.isLoading && CACurrentMediaTime() - start < 5 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        // Establish an idle callback baseline without a running slide, JS
+        // navigation, or capture. Include test-host startup in this sample.
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        let idleGaps = zip(probe.ticks.dropFirst(), probe.ticks).map { $0 - $1 }
+        let idleMaxMs = Int((idleGaps.max() ?? 0) * 1000)
+        var state: [String: Any] = ["action": "stateReady", "enabled": true, "ok": true,
+            "packageURL": "ebook://profile", "sectionIndex": 0, "pageIndex": 9, "totalPages": 26,
+            "liveNavHidden": true, "presentationSignature": "light", "trackingSignature": "stable",
+            "themeBackground": "#ffffff", "reading": "ltr"]
+        var batches: [[Int]] = []
+        var passStart: CFTimeInterval?
+        var passTimes: [Int] = []
+        var destination = 9
+        var commitAt = start
+        var committedSequences: [Int] = []
+        var waitingForTouch = true
+        coordinator.callAsyncJSOverrideForTesting = { body, args in
+            if body.contains("canRunSilentSnapshotHarvest") { return state }
+            if body.contains("beginSilentSnapshotPeek"), let page = args["page"] as? Int {
+                if passStart == nil {
+                    passStart = CACurrentMediaTime()
+                    batches.append([])
+                }
+                batches[batches.count - 1].append(page)
+                if batches.count == 2 {
+                    let deadline = CACurrentMediaTime() + 4
+                    while waitingForTouch && !Task.isCancelled && CACurrentMediaTime() < deadline {
+                        try? await Task.sleep(nanoseconds: 2_000_000)
+                    }
+                }
+                _ = try? await web.evaluateJavaScript("document.getElementById('page').textContent='\(page)'")
+                return ["ok": true, "page": page]
+            }
+            if body.contains("endSilentSnapshotPeek"), let since = passStart {
+                passTimes.append(Int((CACurrentMediaTime() - since) * 1000))
+                // The real viewer holds restoration for two display frames.
+                let frame = probe.ticks.count
+                let restoreBegan = CACurrentMediaTime()
+                while probe.ticks.count < frame + 2 && CACurrentMediaTime() - restoreBegan < 0.3 {
+                    try? await Task.sleep(nanoseconds: 2_000_000)
+                }
+                passStart = nil
+                _ = try? await web.evaluateJavaScript("document.getElementById('page').textContent='\(state["pageIndex"]!)'")
+            }
+            if body.contains("manabiCompleteNativeSlideTurn") {
+                guard args["committed"] as? Bool == true else { return ["ok": true, "moved": false] }
+                committedSequences.append(args["seq"] as? Int ?? -1)
+                commitAt = CACurrentMediaTime()
+                state["pageIndex"] = destination
+                state["liveNavHidden"] = destination == 10
+                _ = try? await web.evaluateJavaScript("document.getElementById('page').textContent='\(destination)'")
+                return state.merging(["committed": true, "moved": true]) { _, new in new }
+            }
+            return ["ok": true]
+        }
+        coordinator.handleMessage(state, webView: web)
+        let deadline = CACurrentMediaTime() + 8
+        while (coordinator.ringBufferCachedPageCountForTesting < 3 || coordinator.isPeekActiveForTesting)
+            && CACurrentMediaTime() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(coordinator.ringBufferHasPageForTesting(10))
+        XCTAssertEqual(batches.first, [10, 8])
+        // Interrupt a speculative capture after both adjacent pages are hot.
+        // Replay an eligible finger drag once per frame until claimed.
+        let peekDeadline = CACurrentMediaTime() + 3
+        while !coordinator.isPeekActiveForTesting && CACurrentMediaTime() < peekDeadline {
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        XCTAssertTrue(coordinator.isPeekActiveForTesting)
+        waitingForTouch = false
+        host.enablesImmediateNativeIdleTouchSlide = true
+        let touchStart = CACurrentMediaTime()
+        beginEligibleSlideTouch(tracker, coordinator, web, x: 250, y: 300, timeMs: touchStart * 1000, startUptime: touchStart)
+        for step in 1...20 {
+            tracker.moveSyntheticTouchForTesting(x: 250 - CGFloat(step * 6), y: 300, timeMs: CACurrentMediaTime() * 1000)
+            if coordinator.activeSessionSeqForTesting != nil { break }
+            try await Task.sleep(nanoseconds: 8_333_333)
+        }
+        let claimMs = (CACurrentMediaTime() - touchStart) * 1000
+        let claimedDuringRestore = coordinator.hasPendingPeekRestoreForTesting
+        XCTAssertTrue(claimedDuringRestore, "An exact cached pair should respond before the DOM restores")
+        XCTAssertNotNil(coordinator.activeSessionSeqForTesting)
+        tracker.endSyntheticTouchForTesting(x: tracker.latestX, y: 300, timeMs: CACurrentMediaTime() * 1000, cancelled: true)
+        while (coordinator.activeSessionSeqForTesting != nil || coordinator.hasPendingPeekRestoreForTesting)
+            && CACurrentMediaTime() - touchStart < 3 {
+            try await Task.sleep(nanoseconds: 4_000_000)
+        }
+        XCTAssertEqual(coordinator.knownStatePageIndexForTesting, 9)
+        host.enablesImmediateNativeIdleTouchSlide = false
+        let coldPasses = batches
+        let coldTimes = passTimes
+        var turns: [String] = []
+        let sheets = [overlay.overSheetView, overlay.underSheetView]
+        let layers = sheets.flatMap { [$0.layer, $0.shadeView.layer, $0.liftView.layer] }
+            + [overlay.edgeShadowView.layer, overlay.edgeShadowView.hairlineLayer]
+        func assertReset() {
+            for layer in layers {
+                XCTAssertFalse(layer.animationKeys()?.contains { $0.hasPrefix("reader.card.") } == true)
+            }
+            for sheet in sheets { XCTAssertTrue(sheet.transform.isIdentity) }
+        }
+        for seq in 1...7 {
+            let page = try XCTUnwrap(coordinator.knownStatePageIndexForTesting)
+            destination = seq.isMultiple(of: 2) ? 9 : 10
+            let began = CACurrentMediaTime()
+            probe.ticks.removeAll(keepingCapacity: true)
+            coordinator.handleMessage(["action": "begin", "seq": seq, "sectionIndex": 0,
+                "page": page, "targetPage": destination, "totalPages": 26,
+                "direction": destination - page, "reading": "ltr", "kind": "sameSection",
+                "isTouch": false, "progress": 0.001, "themeBackground": "#ffffff"], webView: web)
+            coordinator.handleMessage(["action": "finish", "seq": seq, "commit": true], webView: web)
+            let setupMs = (CACurrentMediaTime() - began) * 1000
+            let animationKey = "reader.card.transform.translation.x"
+            if !UIAccessibility.isReduceMotionEnabled {
+                XCTAssertNotNil(overlay.overSheetView.layer.animation(forKey: animationKey))
+            }
+            if seq == 5 {
+                coordinator.handleMessage(["action": "preempt", "seq": seq], webView: web)
+            } else if seq == 7 {
+                coordinator.handleViewportResize(newSize: CGSize(width: 320, height: 640))
+                assertReset()
+                break
+            }
+            while coordinator.activeSessionSeqForTesting != nil && CACurrentMediaTime() - began < 3 {
+                try await Task.sleep(nanoseconds: 4_000_000)
+            }
+            XCTAssertEqual(coordinator.knownStatePageIndexForTesting, destination)
+            assertReset()
+            guard seq <= 4 else { continue }
+            let gaps = zip(probe.ticks.dropFirst(), probe.ticks).map { $0 - $1 }
+            let largestGap = gaps.indices.max { gaps[$0] < gaps[$1] }
+            let gapAt = largestGap.map { Int((probe.ticks[$0] - began) * 1000) } ?? -1
+            turns.append("setup=\(Int(setupMs)) gapAt=\(gapAt) settle=\(Int((commitAt - began) * 1000)) handoff=\(Int((CACurrentMediaTime() - commitAt) * 1000)) frames=\(probe.ticks.count) worstGap=\(Int((gaps.max() ?? 0) * 1000))")
+        }
+        XCTAssertEqual(committedSequences, Array(1...6))
+        let report = "idleMaxMs=\(idleMaxMs) claimMs=\(claimMs) duringRestore=\(claimedDuringRestore) coldPages=\(coldPasses) coldMs=\(coldTimes) turnsMs=\(turns) allBatches=\(batches)"
+        let attachment = XCTAttachment(string: report)
+        attachment.name = "Card snapshot timings"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    @MainActor
     func testProgrammaticPageTurnRuns120HzDisplayLinkAndChainedSwipesAdvanceChromeLabels() {
         let host = MockSlideHost()
         host.returnRealDisplayLink = true
