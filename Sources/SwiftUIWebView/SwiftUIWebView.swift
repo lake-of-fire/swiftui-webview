@@ -9412,7 +9412,7 @@ public class WebViewScriptCaller: /*Equatable,*/ Identifiable, ObservableObject 
 }
 
 @MainActor
-fileprivate struct WebViewBackgroundStatusUserScript {
+struct WebViewBackgroundStatusUserScript {
     let userScript: WebViewUserScript
     
     init() {
@@ -9443,36 +9443,22 @@ fileprivate struct WebViewBackgroundStatusUserScript {
         }
     }
 
-    const observer = new MutationObserver((mutations) => {
+    function observeBodyStyle(body) {
         checkBodyBackground();
-        mutations.forEach((mutation) => {
-            if (mutation.type === 'childList' && document.body) {
-                checkBodyBackground();
-                observeBodyStyle();
-            } else if (mutation.type === 'attributes' && mutation.target === document.body) {
-                checkBodyBackground();
-            }
-        });
-    });
-
-    function observeBodyStyle() {
-        if (document.body) {
-            const bodyObserver = new MutationObserver((mutations) => {
-                mutations.forEach((mutation) => {
-                    if (mutation.type === 'attributes' && mutation.attributeName.startsWith('style')) {
-                        checkBodyBackground();
-                    }
-                });
-            });
-            bodyObserver.observe(document.body, { attributes: true, attributeFilter: ['style'] });
-        }
+        const bodyObserver = new MutationObserver(checkBodyBackground);
+        bodyObserver.observe(body, { attributes: true, attributeFilter: ['style'] });
     }
 
     if (document.body) {
-        checkBodyBackground();
-        observeBodyStyle();
+        observeBodyStyle(document.body);
     } else {
-        observer.observe(document.documentElement, { childList: true, subtree: true });
+        const rootObserver = new MutationObserver(() => {
+            const body = document.body;
+            if (!body) return;
+            rootObserver.disconnect();
+            observeBodyStyle(body);
+        });
+        rootObserver.observe(document.documentElement || document, { childList: true, subtree: true });
     }
 })()
 """
