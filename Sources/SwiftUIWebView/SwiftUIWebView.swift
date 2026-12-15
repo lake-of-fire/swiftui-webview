@@ -5721,6 +5721,11 @@ extension WebViewCoordinator: WKNavigationDelegate {
         let isMainDocumentNavigation = navigationAction.targetFrame?.isMainFrame == true
         let requestedURL = navigationAction.request.url
         let loaderRequestedURL = navigator.readerLoadRequestedURL
+        let isInternalReaderLoaderNavigation = isMainDocumentNavigation
+            && canonicalContentURLForReaderLoader(requestedURL) != nil
+        let internalReaderLoadID = isInternalReaderLoaderNavigation && requestedURL == loaderRequestedURL
+            ? navigator.activeInternalReaderLoadSignalID
+            : nil
         let isLateCanonicalRedirect = isMainDocumentNavigation
             && navigationAction.navigationType == .other
             && requestedURL.map { canonicalContentURLForReaderLoader(loaderRequestedURL) == $0 } == true
@@ -5743,8 +5748,6 @@ extension WebViewCoordinator: WKNavigationDelegate {
         let contentRulesBypassOwner = isMainDocumentNavigation
             ? beginContentRulesPolicy(for: navigationAction, on: webView)
             : nil
-        let isInternalReaderLoaderNavigation = isMainDocumentNavigation
-            && canonicalContentURLForReaderLoader(navigationAction.request.url) != nil
         // A malformed loader request has no trustworthy article identity.
         // Reject it before app callbacks can explicitly allow navigation.
         if isMainDocumentNavigation,
@@ -5777,15 +5780,23 @@ extension WebViewCoordinator: WKNavigationDelegate {
         if let onNavigationAction {
             let decision = await onNavigationAction(navigationAction)
             // An app callback can suspend while a newer main-document policy
-            // starts on this same WebView. Neither an older document nor one of
-            // its subframes still owns loading state, reader-load signals, or
-            // per-site scripts. Subframes do not advance the generation.
+            // starts on this same WebView. Retired policies may release their
+            // own bypass or loader signal but cannot change the current
+            // document's loading state or per-site scripts.
             // Document retirement also revokes suspended policy work, including
             // termination or a detach/rebind of the very same WebView without
             // another navigation-policy receipt.
             guard ownsWebView(webView),
                   navigationPolicyGeneration == policyGeneration,
                   documentCallbackGeneration == policyDocumentGeneration else {
+                if let contentRulesBypassOwner {
+                    if ownsWebView(webView) {
+                        rejectContentRulesPolicy(ownedBy: contentRulesBypassOwner, on: webView)
+                    } else {
+                        _ = navigator.finishContentRulesBypass(contentRulesBypassOwner)
+                    }
+                }
+                navigator.clearActiveInternalReaderLoadSignal(matching: internalReaderLoadID)
                 return (.cancel, preferences)
             }
             if let decision {
@@ -5795,8 +5806,8 @@ extension WebViewCoordinator: WKNavigationDelegate {
                         on: webView
                     )
                 }
-                if isInternalReaderLoaderNavigation, decision != .allow {
-                    navigator.clearActiveInternalReaderLoadSignal()
+                if decision != .allow {
+                    navigator.clearActiveInternalReaderLoadSignal(matching: internalReaderLoadID)
                 }
                 // App callbacks may authorize navigation, but an allowed
                 // reader-loader still needs its source-host block policy and
@@ -5813,9 +5824,7 @@ extension WebViewCoordinator: WKNavigationDelegate {
             ?? navigationAction.request.url
         if let host = canonicalRequestedURL?.host, let blockedHosts = self.webView.blockedHosts {
             if blockedHosts.contains(where: { host.contains($0) }) {
-                if isInternalReaderLoaderNavigation {
-                    navigator.clearActiveInternalReaderLoadSignal()
-                }
+                navigator.clearActiveInternalReaderLoadSignal(matching: internalReaderLoadID)
                 if isMainDocumentNavigation {
                     rejectContentRulesPolicy(
                         ownedBy: contentRulesBypassOwner,
@@ -6631,6 +6640,17 @@ public class WebViewNavigator: NSObject, ObservableObject {
             defaults.removeObject(forKey: activeInternalReaderLoaderURLKey)
         }
 #endif
+    }
+
+    @MainActor
+    var activeInternalReaderLoadSignalID: UUID? {
+        publishedInternalReaderLoadID
+    }
+
+    @MainActor
+    fileprivate func clearActiveInternalReaderLoadSignal(matching loadID: UUID?) {
+        guard let loadID, publishedInternalReaderLoadID == loadID else { return }
+        clearActiveInternalReaderLoadSignal()
     }
 
     @MainActor
