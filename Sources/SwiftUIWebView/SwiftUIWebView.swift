@@ -98,6 +98,10 @@ private let readerLoadVerboseUIViewControllerLoggingEnabled: Bool = {
 #endif
 }()
 
+#if DEBUG
+private let readerLoadUITestTraceEnabled = ProcessInfo.processInfo.arguments.contains("--reader-load-trace")
+#endif
+
 /// Tracks reader loads between issuance and WebKit's provisional-navigation callback.
 ///
 /// `ReaderContent` uses this narrow signal to ignore transient `about:blank` loads
@@ -5413,6 +5417,9 @@ extension WebViewCoordinator: WKNavigationDelegate {
         }
         navigator.observeStartedIssuedNavigation(navigation, in: webView)
         guard ownsWebView(webView), !navigator.isRetiredIssuedNavigation(navigation, in: webView) else { return }
+#if DEBUG
+        navigator.recordUITestMainFrame(navigation, in: webView, committed: true)
+#endif
         invalidatePageStateExtraction()
         invalidateDocumentCallbackContext()
         hasCommittedDocument = true
@@ -5548,6 +5555,9 @@ extension WebViewCoordinator: WKNavigationDelegate {
         }
         navigator.observeStartedIssuedNavigation(navigation, in: webView)
         guard ownsWebView(webView), !navigator.isRetiredIssuedNavigation(navigation, in: webView) else { return }
+#if DEBUG
+        navigator.recordUITestMainFrame(navigation, in: webView, committed: false)
+#endif
         invalidatePageStateExtraction()
         invalidateDocumentCallbackContext()
         navigator.nativeLookupHitTesting.removeAllTargets()
@@ -5711,6 +5721,11 @@ extension WebViewCoordinator: WKNavigationDelegate {
         let isMainDocumentNavigation = navigationAction.targetFrame?.isMainFrame == true
         let requestedURL = navigationAction.request.url
         let loaderRequestedURL = navigator.readerLoadRequestedURL
+        let isInternalReaderLoaderNavigation = isMainDocumentNavigation
+            && canonicalContentURLForReaderLoader(requestedURL) != nil
+        let internalReaderLoadID = isInternalReaderLoaderNavigation && requestedURL == loaderRequestedURL
+            ? navigator.activeInternalReaderLoadSignalID
+            : nil
         let isLateCanonicalRedirect = isMainDocumentNavigation
             && navigationAction.navigationType == .other
             && requestedURL.map { canonicalContentURLForReaderLoader(loaderRequestedURL) == $0 } == true
@@ -5733,8 +5748,6 @@ extension WebViewCoordinator: WKNavigationDelegate {
         let contentRulesBypassOwner = isMainDocumentNavigation
             ? beginContentRulesPolicy(for: navigationAction, on: webView)
             : nil
-        let isInternalReaderLoaderNavigation = isMainDocumentNavigation
-            && canonicalContentURLForReaderLoader(navigationAction.request.url) != nil
         // A malformed loader request has no trustworthy article identity.
         // Reject it before app callbacks can explicitly allow navigation.
         if isMainDocumentNavigation,
@@ -5767,15 +5780,23 @@ extension WebViewCoordinator: WKNavigationDelegate {
         if let onNavigationAction {
             let decision = await onNavigationAction(navigationAction)
             // An app callback can suspend while a newer main-document policy
-            // starts on this same WebView. Neither an older document nor one of
-            // its subframes still owns loading state, reader-load signals, or
-            // per-site scripts. Subframes do not advance the generation.
+            // starts on this same WebView. Retired policies may release their
+            // own bypass or loader signal but cannot change the current
+            // document's loading state or per-site scripts.
             // Document retirement also revokes suspended policy work, including
             // termination or a detach/rebind of the very same WebView without
             // another navigation-policy receipt.
             guard ownsWebView(webView),
                   navigationPolicyGeneration == policyGeneration,
                   documentCallbackGeneration == policyDocumentGeneration else {
+                if let contentRulesBypassOwner {
+                    if ownsWebView(webView) {
+                        rejectContentRulesPolicy(ownedBy: contentRulesBypassOwner, on: webView)
+                    } else {
+                        _ = navigator.finishContentRulesBypass(contentRulesBypassOwner)
+                    }
+                }
+                navigator.clearActiveInternalReaderLoadSignal(matching: internalReaderLoadID)
                 return (.cancel, preferences)
             }
             if let decision {
@@ -5785,8 +5806,8 @@ extension WebViewCoordinator: WKNavigationDelegate {
                         on: webView
                     )
                 }
-                if isInternalReaderLoaderNavigation, decision != .allow {
-                    navigator.clearActiveInternalReaderLoadSignal()
+                if decision != .allow {
+                    navigator.clearActiveInternalReaderLoadSignal(matching: internalReaderLoadID)
                 }
                 // App callbacks may authorize navigation, but an allowed
                 // reader-loader still needs its source-host block policy and
@@ -5803,9 +5824,7 @@ extension WebViewCoordinator: WKNavigationDelegate {
             ?? navigationAction.request.url
         if let host = canonicalRequestedURL?.host, let blockedHosts = self.webView.blockedHosts {
             if blockedHosts.contains(where: { host.contains($0) }) {
-                if isInternalReaderLoaderNavigation {
-                    navigator.clearActiveInternalReaderLoadSignal()
-                }
+                navigator.clearActiveInternalReaderLoadSignal(matching: internalReaderLoadID)
                 if isMainDocumentNavigation {
                     rejectContentRulesPolicy(
                         ownedBy: contentRulesBypassOwner,
@@ -6254,6 +6273,54 @@ public class WebViewNavigator: NSObject, ObservableObject {
     fileprivate var lastLoadedHTML: (html: String, baseURL: URL?)?
     fileprivate var lastLoadedDataLoad: (data: Data, mimeType: String, characterEncodingName: String, baseURL: URL)?
     @Published public private(set) var hasAttachedWebView = false
+#if DEBUG
+    // Observe only accepted HTML loads. A staged about:blank or a retired
+    // navigation on the same WebView cannot count toward the article.
+    private struct ReaderLoadCounts {
+        var dispatches = 0
+        var starts = 0
+        var commits = 0
+    }
+    @MainActor @Published public private(set) var uiTestReaderLoadTraceRevision = 0
+
+    @MainActor
+    private func refreshUITestLoadTrace() {
+        // Observers may navigate. Publish only after the native callback or
+        // load operation has finished updating its own state.
+        Task { @MainActor [weak self] in self?.uiTestReaderLoadTraceRevision &+= 1 }
+    }
+
+    @MainActor private var readerLoadCounts: [String: ReaderLoadCounts] = [:]
+    @MainActor private var tracedHTMLLoad: (progressID: UUID, key: String)?
+
+    @MainActor
+    public func uiTestReaderLoadTraceSummary(for url: URL) -> String {
+        let counts = readerLoadCounts[url.absoluteString] ?? ReaderLoadCounts()
+        return "htmlDispatches=\(counts.dispatches);mainFrameStarts=\(counts.starts);mainFrameCommits=\(counts.commits)"
+    }
+
+    @MainActor
+    private func recordUITestHTMLDispatch(baseURL: URL?, progressID: UUID?, mimeType: String = "text/html") {
+        guard readerLoadUITestTraceEnabled, let baseURL, let progressID,
+              mimeType.caseInsensitiveCompare("text/html") == .orderedSame else { return }
+        let key = baseURL.absoluteString
+        tracedHTMLLoad = (progressID, key)
+        readerLoadCounts[key, default: ReaderLoadCounts()].dispatches += 1
+        refreshUITestLoadTrace()
+    }
+
+    @MainActor
+    fileprivate func recordUITestMainFrame(_ navigation: WKNavigation?, in webView: WKWebView, committed: Bool) {
+        guard readerLoadUITestTraceEnabled, let load = tracedHTMLLoad,
+              progressIdentity(for: navigation, in: webView) == load.progressID else { return }
+        if committed {
+            readerLoadCounts[load.key]?.commits += 1
+        } else {
+            readerLoadCounts[load.key]?.starts += 1
+        }
+        refreshUITestLoadTrace()
+    }
+#endif
     public var debugIdentifier: String?
     public var debugObjectID: String {
         String(describing: ObjectIdentifier(self))
@@ -6573,6 +6640,17 @@ public class WebViewNavigator: NSObject, ObservableObject {
             defaults.removeObject(forKey: activeInternalReaderLoaderURLKey)
         }
 #endif
+    }
+
+    @MainActor
+    var activeInternalReaderLoadSignalID: UUID? {
+        publishedInternalReaderLoadID
+    }
+
+    @MainActor
+    fileprivate func clearActiveInternalReaderLoadSignal(matching loadID: UUID?) {
+        guard let loadID, publishedInternalReaderLoadID == loadID else { return }
+        clearActiveInternalReaderLoadSignal()
     }
 
     @MainActor
@@ -7472,6 +7550,10 @@ public class WebViewNavigator: NSObject, ObservableObject {
                 }
                 if let issuedIdentity {
                     guard rememberIssuedNavigation(navigation, in: webView, for: issuedIdentity) else { return }
+#if DEBUG
+                    recordUITestHTMLDispatch(baseURL: pendingDataLoad.baseURL, progressID: issuedIdentity.id,
+                                             mimeType: pendingDataLoad.mimeType)
+#endif
                 }
                 beginPooledContentUnkeyedNavigation(
                     webView,
@@ -7652,6 +7734,9 @@ public class WebViewNavigator: NSObject, ObservableObject {
             baseURL: baseURL
         )
         guard rememberIssuedNavigation(navigation, in: webView, for: issuedIdentity) else { return nil }
+#if DEBUG
+        recordUITestHTMLDispatch(baseURL: baseURL, progressID: issuedIdentity.id, mimeType: mimeType)
+#endif
         beginPooledContentUnkeyedNavigation(
             webView,
             navigation: navigation
@@ -7758,6 +7843,9 @@ public class WebViewNavigator: NSObject, ObservableObject {
         }
         issuedNativeNavigation = navigation
         issuedNavigationWebView = webView
+#if DEBUG
+        recordUITestHTMLDispatch(baseURL: baseURL, progressID: progressID)
+#endif
         if let enhancedWebView {
             if let contentID {
                 enhancedWebView.beginKeyedNavigation(
@@ -9338,7 +9426,7 @@ public class WebViewScriptCaller: /*Equatable,*/ Identifiable, ObservableObject 
 }
 
 @MainActor
-fileprivate struct WebViewBackgroundStatusUserScript {
+struct WebViewBackgroundStatusUserScript {
     let userScript: WebViewUserScript
     
     init() {
@@ -9369,36 +9457,22 @@ fileprivate struct WebViewBackgroundStatusUserScript {
         }
     }
 
-    const observer = new MutationObserver((mutations) => {
+    function observeBodyStyle(body) {
         checkBodyBackground();
-        mutations.forEach((mutation) => {
-            if (mutation.type === 'childList' && document.body) {
-                checkBodyBackground();
-                observeBodyStyle();
-            } else if (mutation.type === 'attributes' && mutation.target === document.body) {
-                checkBodyBackground();
-            }
-        });
-    });
-
-    function observeBodyStyle() {
-        if (document.body) {
-            const bodyObserver = new MutationObserver((mutations) => {
-                mutations.forEach((mutation) => {
-                    if (mutation.type === 'attributes' && mutation.attributeName.startsWith('style')) {
-                        checkBodyBackground();
-                    }
-                });
-            });
-            bodyObserver.observe(document.body, { attributes: true, attributeFilter: ['style'] });
-        }
+        const bodyObserver = new MutationObserver(checkBodyBackground);
+        bodyObserver.observe(body, { attributes: true, attributeFilter: ['style'] });
     }
 
     if (document.body) {
-        checkBodyBackground();
-        observeBodyStyle();
+        observeBodyStyle(document.body);
     } else {
-        observer.observe(document.documentElement, { childList: true, subtree: true });
+        const rootObserver = new MutationObserver(() => {
+            const body = document.body;
+            if (!body) return;
+            rootObserver.disconnect();
+            observeBodyStyle(body);
+        });
+        rootObserver.observe(document.documentElement || document, { childList: true, subtree: true });
     }
 })()
 """

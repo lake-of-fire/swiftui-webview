@@ -2,6 +2,11 @@ import Foundation
 import SwiftUI
 import WebKit
 import XCTest
+#if os(iOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 @testable import SwiftUIWebView
 
 @MainActor
@@ -454,6 +459,155 @@ final class WebViewURLTransitionIntentTests: XCTestCase {
         XCTAssertEqual(state.pageURL.host, "allowed.example")
     }
 
+    func testRetiredReloadPolicyReleasesContentRulesBypass() async throws {
+        let capture = LoaderPolicyActionCapture()
+        capture.schemeResponseHTML = "<html><body>Reload fixture</body></html>"
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.setURLSchemeHandler(capture, forURLScheme: "internal")
+        let source = EnhancedWKWebView(frame: .zero, configuration: configuration)
+        let navigator = WebViewNavigator()
+        navigator.shouldLoadFallbackOnAttach = false
+        let hold = HeldPolicyDecision(expectation(description: "Reload policy suspends"))
+        let model = WebView(navigator: navigator, state: .constant(.empty), onNavigationAction: { _ in
+            await hold.suspend()
+        })
+        let coordinator = model.makeCoordinatorForTesting()
+        coordinator.setWebView(source)
+        source.navigationDelegate = capture
+        defer {
+            source.stopLoading()
+            source.navigationDelegate = nil
+            coordinator.tearDownBindingsForDetachedWebView(source)
+        }
+
+        capture.allowsMainDocument = true
+        let loaded = expectation(description: "Reload fixture finishes")
+        capture.finished = { loaded.fulfill() }
+        source.load(URLRequest(url: URL(string: "internal://local/reload-fixture")!))
+        await fulfillment(of: [loaded], timeout: 10)
+
+        let captured = expectation(description: "Native reload reaches policy")
+        var reload: WKNavigationAction?
+        capture.allowsMainDocument = false
+        capture.receive = { reload = $0; captured.fulfill() }
+        navigator.reloadWithoutContentRules()
+        await fulfillment(of: [captured], timeout: 10)
+        let action = try XCTUnwrap(reload)
+        XCTAssertEqual(action.navigationType, .reload)
+        XCTAssertTrue(navigator.peekContentRulesBypass(for: source))
+
+        let pending = Task { @MainActor in
+            await coordinator.webView(source, decidePolicyFor: action, preferences: WKWebpagePreferences())
+        }
+        guard await hold.waitForSuspension() else {
+            hold.complete(with: .cancel)
+            _ = await pending.value
+            return
+        }
+        coordinator.webView(source, didCommit: nil)
+        XCTAssertTrue(navigator.peekContentRulesBypass(for: source))
+        hold.complete(with: .allow)
+        let result = await pending.value
+        XCTAssertEqual(result.0, .cancel)
+        XCTAssertFalse(navigator.peekContentRulesBypass(for: source))
+    }
+
+    func testRetiredLoaderPolicyClearsItsOwnLoadSignal() async throws {
+        try await verifyLoaderSignalCleanup(issuesSuccessor: false, decision: .allow)
+    }
+
+    func testCancelledOrBlockedLoaderPolicyPreservesSuccessorLoadSignal() async throws {
+        for decision in [WKNavigationActionPolicy.cancel, .allow] {
+            try await verifyLoaderSignalCleanup(issuesSuccessor: true, decision: decision)
+        }
+    }
+
+    private func verifyLoaderSignalCleanup(
+        issuesSuccessor: Bool,
+        decision: WKNavigationActionPolicy
+    ) async throws {
+        let first = URL(string: "internal://local/load/reader?reader-url=https://blocked.example/article")!
+        let second = URL(string: "internal://local/load/reader?reader-url=https://allowed.example/article")!
+        let capture = LoaderPolicyActionCapture()
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.setURLSchemeHandler(capture, forURLScheme: "internal")
+        let source = EnhancedWKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480), configuration: configuration)
+#if os(iOS)
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: source.frame)
+        window.frame = source.frame
+        let host = UIViewController()
+        window.rootViewController = host
+        host.view.addSubview(source)
+        window.isHidden = false
+#elseif os(macOS)
+        let window = NSWindow(contentRect: source.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let host = NSView(frame: source.frame)
+        host.addSubview(source)
+        window.contentView = host
+#endif
+        let navigator = WebViewNavigator()
+        navigator.shouldLoadFallbackOnAttach = false
+        let hold = HeldPolicyDecision(expectation(description: "Loader policy suspends"))
+        let model = WebView(
+            navigator: navigator,
+            state: .constant(.empty),
+            blockedHosts: ["blocked.example"],
+            onNavigationAction: { _ in await hold.suspend() }
+        )
+        let coordinator = model.makeCoordinatorForTesting()
+        coordinator.setWebView(source)
+        source.navigationDelegate = capture
+        defer {
+            source.stopLoading()
+            source.navigationDelegate = nil
+            coordinator.tearDownBindingsForDetachedWebView(source)
+#if os(iOS)
+            window.isHidden = true
+            window.rootViewController = nil
+#elseif os(macOS)
+            window.close()
+#endif
+        }
+
+        let captured = expectation(description: "Native loader reaches policy")
+        var loaderAction: WKNavigationAction?
+        capture.receive = { loaderAction = $0; captured.fulfill() }
+        navigator.load(URLRequest(url: first))
+        let firstSignal = try XCTUnwrap(navigator.activeInternalReaderLoadSignalID)
+        await fulfillment(of: [captured], timeout: 10)
+        let action = try XCTUnwrap(loaderAction)
+        XCTAssertEqual(action.targetFrame?.isMainFrame, true)
+
+        let pending = Task { @MainActor in
+            await coordinator.webView(source, decidePolicyFor: action, preferences: WKWebpagePreferences())
+        }
+        guard await hold.waitForSuspension() else {
+            hold.complete(with: .cancel)
+            _ = await pending.value
+            return
+        }
+        let expectedSignal: UUID?
+        if issuesSuccessor {
+            navigator.load(URLRequest(url: second))
+            expectedSignal = navigator.activeInternalReaderLoadSignalID
+            XCTAssertNotNil(expectedSignal)
+            XCTAssertNotEqual(expectedSignal, firstSignal)
+        } else {
+            coordinator.webView(source, didCommit: nil)
+            XCTAssertEqual(navigator.activeInternalReaderLoadSignalID, firstSignal)
+            expectedSignal = nil
+        }
+        hold.complete(with: decision)
+        let result = await pending.value
+        XCTAssertEqual(result.0, .cancel)
+        XCTAssertEqual(navigator.activeInternalReaderLoadSignalID, expectedSignal)
+    }
+
     func testReaderLoaderSameDocumentFragmentUsesOriginalArticleURL() throws {
         let original = try XCTUnwrap(URL(string: "https://example.com/a%2Fb?q=x%26y#old"))
         let encoded = try XCTUnwrap(original.absoluteString.addingPercentEncoding(withAllowedCharacters: .alphanumerics))
@@ -648,12 +802,48 @@ private final class WithdrawalCallbackCount: @unchecked Sendable {
 }
 
 @MainActor
+private final class HeldPolicyDecision {
+    private let suspended: XCTestExpectation
+    private var continuation: CheckedContinuation<WKNavigationActionPolicy?, Never>?
+    private var isClosed = false
+
+    init(_ suspended: XCTestExpectation) {
+        self.suspended = suspended
+    }
+
+    func suspend() async -> WKNavigationActionPolicy? {
+        guard !isClosed else { return .cancel }
+        return await withCheckedContinuation { continuation in
+            self.continuation = continuation
+            suspended.fulfill()
+        }
+    }
+
+    func waitForSuspension() async -> Bool {
+        guard await XCTWaiter.fulfillment(of: [suspended], timeout: 10) == .completed,
+              continuation != nil else {
+            XCTFail("Navigation policy did not suspend")
+            return false
+        }
+        return true
+    }
+
+    func complete(with decision: WKNavigationActionPolicy) {
+        isClosed = true
+        let continuation = self.continuation
+        self.continuation = nil
+        continuation?.resume(returning: decision)
+    }
+}
+
+@MainActor
 private final class LoaderPolicyActionCapture: NSObject, WKNavigationDelegate, WKURLSchemeHandler {
     var receive: ((WKNavigationAction) -> Void)?
     var allowsMainDocument = false
     var capturesAllowedMainDocument = false
     var finished: (() -> Void)?
     var started: ((WKNavigation) -> Void)?
+    var schemeResponseHTML: String?
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         guard let navigation else { return }
@@ -682,6 +872,18 @@ private final class LoaderPolicyActionCapture: NSObject, WKNavigationDelegate, W
     }
 
     func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+        if let url = urlSchemeTask.request.url, let schemeResponseHTML {
+            let data = Data(schemeResponseHTML.utf8)
+            urlSchemeTask.didReceive(URLResponse(
+                url: url,
+                mimeType: "text/html",
+                expectedContentLength: data.count,
+                textEncodingName: "utf-8"
+            ))
+            urlSchemeTask.didReceive(data)
+            urlSchemeTask.didFinish()
+            return
+        }
         urlSchemeTask.didFailWithError(URLError(.cancelled))
     }
 
