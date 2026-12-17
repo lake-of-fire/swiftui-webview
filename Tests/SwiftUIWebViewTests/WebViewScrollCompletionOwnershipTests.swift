@@ -236,20 +236,26 @@ final class WebViewScrollCompletionOwnershipTests: XCTestCase {
                 <div style='width:960px;height:240px'>Horizontal scroll content</div>
                 """, in: view)
             coordinator.webView(view, didCommit: nil)
-            view.scrollView.bounds = view.bounds
-            view.scrollView.contentSize = CGSize(width: 960, height: 240)
-            view.scrollView.contentOffset = CGPoint(x: startX, y: 0)
-            let sampled = expectation(description: "First horizontal bottom sample for \(writingMode)")
+            let evaluated = expectation(description: "Initial writing mode for \(writingMode)")
+            view.evaluationFinished = evaluated
+            view.holdNextEvaluation = true
             var publications: [Bool] = []
             coordinator.onScrollBottomStateChanged = {
                 publications.append($0)
-                if publications.count == 1 { sampled.fulfill() }
             }
             view.completeNextRendererWait = true
             coordinator.webView(view, didFinish: nil)
-            await fulfillment(of: [sampled], timeout: 5)
+            await fulfillment(of: [evaluated], timeout: 5)
+            XCTAssertNil(view.heldError)
+            XCTAssertTrue(publications.isEmpty)
+            // WebKit can replace synthetic scroll geometry during layout while
+            // evaluating the script. Set it immediately before the real callback.
+            view.scrollView.bounds = view.bounds
+            view.scrollView.contentSize = CGSize(width: 960, height: 240)
+            view.scrollView.contentOffset = CGPoint(x: startX, y: 0)
+            view.deliver()
             XCTAssertEqual(coordinator.navigationScrollAxis, .horizontal)
-            XCTAssertEqual(publications, [false])
+            XCTAssertEqual(publications, [false], writingMode)
 
             view.scrollView.contentOffset.x = bottomX
             coordinator.scrollViewDidScroll(view.scrollView)
