@@ -10,7 +10,7 @@ import WebKit
 @MainActor
 final class WebViewNativeLookupHitTestStoreTests: XCTestCase {
 #if os(macOS)
-    func testMacHostRoutesBlankPointToWebViewWhileClaimingSegmentPoint() {
+    func testMacHostPassesPointerEventsToWebKitAndRecognizesSegmentClicks() throws {
         let webView = EnhancedWKWebView(
             frame: CGRect(x: 0, y: 0, width: 320, height: 480),
             configuration: WKWebViewConfiguration()
@@ -23,6 +23,7 @@ final class WebViewNativeLookupHitTestStoreTests: XCTestCase {
             defer: false
         )
         window.contentView = host
+        defer { host.teardownNativeLookupHitTest(); window.contentView = nil }
         host.layoutSubtreeIfNeeded()
 
         let store = WebViewNativeLookupHitTestStore()
@@ -36,16 +37,22 @@ final class WebViewNativeLookupHitTestStoreTests: XCTestCase {
         XCTAssertEqual(host.frame.size, CGSize(width: 320, height: 480))
         XCTAssertEqual(webView.frame.size, host.frame.size)
         XCTAssertTrue(store.containsClaimableTarget(at: CGPoint(x: 16, y: 16)))
-        let overlay = host.subviews.last
-        XCTAssertTrue(overlay?.hitTest(CGPoint(x: 16, y: 16)) === overlay)
-
+        // WebKit receives raw pointer events, including drags on text. The
+        // recognizer attached to WebKit owns the native lookup interaction.
+        let overlay = try XCTUnwrap(host.subviews.last)
+        XCTAssertNil(overlay.hitTest(CGPoint(x: 16, y: 16)))
         let segmentPoint = host.convert(CGPoint(x: 16, y: 16), to: host.superview)
-        let segmentHit = host.hitTest(segmentPoint)
-        XCTAssertNotNil(segmentHit)
-        XCTAssertFalse(
-            segmentHit === webView || segmentHit?.isDescendant(of: webView) == true,
-            "A segment hit should be claimed by the native overlay; subviews=\(host.subviews.map { "\(type(of: $0)):\($0.frame)" })"
-        )
+        let segmentHit = try XCTUnwrap(host.hitTest(segmentPoint))
+        XCTAssertTrue(segmentHit === webView || segmentHit.isDescendant(of: webView))
+        let click = try XCTUnwrap(webView.gestureRecognizers.compactMap { $0 as? NSClickGestureRecognizer }
+            .first { !$0.delaysPrimaryMouseButtonEvents && $0.numberOfClicksRequired == 1 })
+        let event = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: host.convert(CGPoint(x: 16, y: 16), to: nil),
+            modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+        ))
+        click.mouseDown(with: event)
+        XCTAssertEqual(store.activeNativeTouchElementID, "visible-word")
 
         let blankPoint = host.convert(CGPoint(x: 200, y: 300), to: host.superview)
         let blankHit = host.hitTest(blankPoint)
@@ -53,17 +60,10 @@ final class WebViewNativeLookupHitTestStoreTests: XCTestCase {
             blankHit === webView || blankHit?.isDescendant(of: webView) == true,
             "A blank click must reach WebKit instead of the native segment overlay"
         )
-        if let target = store.hitTarget(at: CGPoint(x: 16, y: 16)) {
-            store.beginNativeTouchStream(on: target)
-            let blankAfterLookup = host.hitTest(blankPoint)
-            XCTAssertTrue(
-                blankAfterLookup === webView || blankAfterLookup?.isDescendant(of: webView) == true,
-                "An active native touch stream must not make the blank area claimable"
-            )
-        } else {
-            XCTFail("Expected the visible segment target")
-        }
-        window.contentView = nil
+        host.cancelNativeLookupForSlidePageTurn()
+        XCTAssertNil(store.activeNativeTouchElementID)
+        let hitAfterCancellation = try XCTUnwrap(host.hitTest(blankPoint))
+        XCTAssertTrue(hitAfterCancellation === webView || hitAfterCancellation.isDescendant(of: webView))
     }
 #endif
 
