@@ -28,12 +28,25 @@ private final class UploadOpenPanel: NSOpenPanel {
 }
 
 @MainActor
+private final class UploadPanelFrameProbe: NSObject, WKScriptMessageHandler {
+    let ready = XCTestExpectation(description: "upload panel source frame")
+    var frame: WKFrameInfo?
+
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage) {
+        guard frame == nil, message.frameInfo.isMainFrame else { return }
+        frame = message.frameInfo
+        ready.fulfill()
+    }
+}
+
+@MainActor
 final class WebViewOpenPanelTests: XCTestCase {
-    func testSingleFileInputDisablesMultipleSelection() {
+    func testSingleFileInputDisablesMultipleSelection() async throws {
         let panel = makePanel()
         panel.selection = [URL(fileURLWithPath: "/tmp/upload.txt")]
 
-        let result = runPanel(panel, parameters: UploadPanelParameters())
+        let result = try await runPanel(panel, parameters: UploadPanelParameters())
 
         XCTAssertFalse(panel.allowsMultipleSelection)
         XCTAssertFalse(panel.canChooseDirectories)
@@ -41,7 +54,7 @@ final class WebViewOpenPanelTests: XCTestCase {
         XCTAssertEqual(result, panel.selection)
     }
 
-    func testMultipleFileInputReturnsEverySelectedURL() {
+    func testMultipleFileInputReturnsEverySelectedURL() async throws {
         let parameters = UploadPanelParameters()
         parameters.supportsMultipleSelection = true
         let panel = makePanel()
@@ -50,37 +63,39 @@ final class WebViewOpenPanelTests: XCTestCase {
             URL(fileURLWithPath: "/tmp/二番目.txt")
         ]
 
-        let result = runPanel(panel, parameters: parameters)
+        let result = try await runPanel(panel, parameters: parameters)
 
         XCTAssertTrue(panel.allowsMultipleSelection)
         XCTAssertEqual(result, panel.selection)
     }
 
-    func testDirectoryInputPermitsDirectorySelection() {
+    func testDirectoryInputPermitsDirectorySelection() async throws {
         let parameters = UploadPanelParameters()
         parameters.supportsDirectories = true
         let panel = makePanel()
         panel.selection = [URL(fileURLWithPath: "/tmp/upload-folder", isDirectory: true)]
 
-        let result = runPanel(panel, parameters: parameters)
+        let result = try await runPanel(panel, parameters: parameters)
 
         XCTAssertTrue(panel.canChooseDirectories)
         XCTAssertEqual(result, panel.selection)
     }
 
-    func testCancelDiscardsPanelSelection() {
+    func testCancelDiscardsPanelSelection() async throws {
         let panel = makePanel()
         panel.selection = [URL(fileURLWithPath: "/tmp/upload.txt")]
         panel.response = .cancel
 
-        XCTAssertNil(runPanel(panel, parameters: UploadPanelParameters()))
+        let result = try await runPanel(panel, parameters: UploadPanelParameters())
+        XCTAssertNil(result)
     }
 
-    func testAbortedPanelCompletesWithNoSelection() {
+    func testAbortedPanelCompletesWithNoSelection() async throws {
         let panel = makePanel()
         panel.response = .abort
 
-        XCTAssertNil(runPanel(panel, parameters: UploadPanelParameters()))
+        let result = try await runPanel(panel, parameters: UploadPanelParameters())
+        XCTAssertNil(result)
     }
 
     private func makePanel() -> UploadOpenPanel {
@@ -93,11 +108,21 @@ final class WebViewOpenPanelTests: XCTestCase {
         parameters: UploadPanelParameters,
         file: StaticString = #filePath,
         line: UInt = #line
-    ) -> [URL]? {
+    ) async throws -> [URL]? {
         let navigator = WebViewNavigator()
         let view = WebView(navigator: navigator, state: .constant(.empty))
         let coordinator = view.makeCoordinatorForTesting()
-        let webView = WKWebView(frame: .zero)
+        // WebKit owns the backing frame. A directly initialized WKFrameInfo
+        // can trap in dealloc and terminate the entire XCTest worker.
+        let probe = UploadPanelFrameProbe()
+        let configuration = WKWebViewConfiguration()
+        configuration.userContentController.add(probe, name: "uploadPanelFrame")
+        defer { configuration.userContentController.removeScriptMessageHandler(forName: "uploadPanelFrame") }
+        let webView = WKWebView(frame: .zero, configuration: configuration)
+        webView.loadHTMLString("<script>window.webkit.messageHandlers.uploadPanelFrame.postMessage(1)</script>",
+                               baseURL: nil)
+        await fulfillment(of: [probe.ready], timeout: 10)
+        let sourceFrame = try XCTUnwrap(probe.frame, file: file, line: line)
         navigator.webView = webView
         defer { navigator.webView = nil }
         coordinator.makeOpenPanel = { panel }
@@ -107,7 +132,7 @@ final class WebViewOpenPanelTests: XCTestCase {
         coordinator.webView(
             webView,
             runOpenPanelWith: parameters,
-            initiatedByFrame: WKFrameInfo()
+            initiatedByFrame: sourceFrame
         ) { urls in
             completionCount += 1
             result = urls
