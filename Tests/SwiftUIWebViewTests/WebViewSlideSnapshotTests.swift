@@ -6173,7 +6173,11 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         tracker.moveSyntheticTouchForTesting(x: 180, y: 300, timeMs: now4Ms - 12, nowUptime: now4 - 0.012)
         tracker.endSyntheticTouchForTesting(x: 120, y: 300, timeMs: now4Ms, nowUptime: now4, cancelled: false)
         sendSlideTouchTarget(coordinator, host.webView, x: 260, y: 300, startEpochMs: 4_000, allowLeft: true, allowRight: true)
-        XCTAssertNotNil(tracker.recentEndedTouch(withinMs: 400), "Valid touchTarget when native idle slide is unavailable must remain adoptable by handleBegin")
+        tracker.reset()
+        XCTAssertNotNil(tracker.recentEndedTouch(withinMs: 400), "Valid touchTarget when native idle slide is unavailable must survive UIKit reset and remain adoptable by handleBegin")
+        tracker.consumeEndedTouch()
+        tracker.reset()
+        XCTAssertNil(tracker.lastEndedTouch, "Consumed ended touch must be cleared on UIKit reset")
         coordinator.resetForWebViewChange(reason: "test")
         XCTAssertNil(tracker.lastEndedTouch, "resetForWebViewChange must clear lastEndedTouch")
     }

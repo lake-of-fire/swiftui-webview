@@ -3150,8 +3150,8 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         touchTarget = nil
         touchTargetInvalidated = true
         if hadActiveTouch || lastEndedTouch?.horizontalClaimDirection == nil
-            || lastEndedTouch?.hadTouchTargetResolution == true
-            || lastEndedTouch?.touchTargetInvalidated == true || lastEndedTouch?.consumedForBegin == true {
+            || lastEndedTouch?.touchTargetInvalidated == true
+            || lastEndedTouch?.consumedForBegin == true {
             lastEndedTouch = nil
         }
         samples.removeAll()
@@ -4175,6 +4175,7 @@ final class EBookNativeSlideCoordinator {
     private var currentTouchBeganWhileSlideDisabled = false
     private var lastEndedTouchBeganWhileSlideDisabled = false
     private var lastNativeChainedTouchEndUptime: CFTimeInterval = 0
+    private var lastNativeChainedTouchEndSectionIndex: Int?
     private var harvestPreflightRetryCount = 0
     nonisolated(unsafe) private var safetyTimeoutTask: Task<Void, Never>?
     private var pendingReharvestAfterCurrent = false
@@ -4798,6 +4799,7 @@ final class EBookNativeSlideCoordinator {
         harvestTurnCadence = HarvestTurnCadence()
         clearCommitPipelineState()
         lastNativeChainedTouchEndUptime = 0
+        lastNativeChainedTouchEndSectionIndex = nil
         lastCoverLockedAt = 0
         harvestPreflightRetryCount = 0
         _ = harvestGate.cancelForInvalidation()
@@ -4873,6 +4875,10 @@ final class EBookNativeSlideCoordinator {
                 pendingPurgeAfterActiveSession = true
                 pendingClearKnownStateAfterActiveSession = true
                 pendingRescheduleAfterActiveSession = rescheduleHarvest
+                if let pending = pendingBeginAfterProtectedCommit {
+                    pendingBeginAfterProtectedCommit = nil
+                    dispatchJSCancelOnly(seq: pending.seq)
+                }
 #if os(iOS)
                 touchTracker?.invalidateTouchTarget()
 #endif
@@ -5186,7 +5192,8 @@ final class EBookNativeSlideCoordinator {
     private func handleBegin(
         _ body: [String: Any],
         webView: EnhancedWKWebView,
-        isChainedContinuation: Bool = false
+        isChainedContinuation: Bool = false,
+        hasPendingFinish: Bool = false
     ) {
         guard let seq = (body["seq"] as? NSNumber)?.intValue,
               let direction = (body["direction"] as? NSNumber)?.intValue,
@@ -5227,7 +5234,9 @@ final class EBookNativeSlideCoordinator {
         let followsOverlappedChapterDestination = followsOverlappedChapter
             && sectionIndex != activeSession?.sectionIndex
         let nativeOwnsSlide = activeSession?.isNativeChained == true && !followsOverlappedChapter
+        let cooldownMatchesSection = lastNativeChainedTouchEndSectionIndex.map { $0 == sectionIndex } ?? true
         let withinChainedTouchFlickCooldown = !followsOverlappedChapterDestination
+            && cooldownMatchesSection
             && lastNativeChainedTouchEndUptime > 0
             && (CACurrentMediaTime() - lastNativeChainedTouchEndUptime) <= Self.deferredTouchFlickCooldownSeconds
         if (isTouchHint && (currentTouchOwnedByNativeChain || nativeOwnsSlide))
@@ -5247,7 +5256,7 @@ final class EBookNativeSlideCoordinator {
             ? tracker?.recentEndedTouch(withinMs: 400)
             : nil
         let touchOwned = isTouchHint && (tracker?.hasActiveTouch == true || endedFlick != nil)
-        if isTouchHint && !touchOwned {
+        if isTouchHint && !touchOwned && !hasPendingFinish {
             // JS won't send `finish` for touch-originated drags, so if UIKit does not own an
             // active or recently-ended touch, cancel immediately without disturbing any active
             // session, native lookup, or background harvest work.
@@ -6695,6 +6704,7 @@ final class EBookNativeSlideCoordinator {
             currentTouchOwnedByNativeChain = true
         } else {
             lastNativeChainedTouchEndUptime = CACurrentMediaTime()
+            lastNativeChainedTouchEndSectionIndex = sectionIndex
         }
 
         let sign: Double = reading == .rtl ? 1 : -1
@@ -7033,6 +7043,7 @@ final class EBookNativeSlideCoordinator {
         defer {
             if currentTouchOwnedByNativeChain {
                 lastNativeChainedTouchEndUptime = CACurrentMediaTime()
+                lastNativeChainedTouchEndSectionIndex = activeSession?.sectionIndex ?? knownState?.context.sectionIndex
             }
             lastEndedTouchBeganWhileSlideDisabled = currentTouchBeganWhileSlideDisabled
             currentTouchOwnedByNativeChain = false
@@ -8035,8 +8046,14 @@ final class EBookNativeSlideCoordinator {
                 return false
             }
             lastNativeChainedTouchEndUptime = 0
+            lastNativeChainedTouchEndSectionIndex = nil
         }
-        handleBegin(pending.body, webView: webView, isChainedContinuation: !pending.requiresChapterDestination)
+        handleBegin(
+            pending.body,
+            webView: webView,
+            isChainedContinuation: !pending.requiresChapterDestination,
+            hasPendingFinish: pending.pendingFinish != nil
+        )
         guard activeSession?.seq == pending.seq else {
             return activeSession != nil
         }
@@ -8084,6 +8101,10 @@ final class EBookNativeSlideCoordinator {
             pendingRescheduleAfterActiveSession = false
             if shouldClearKnownState {
                 knownState = nil
+                if let pending = pendingBeginAfterProtectedCommit {
+                    pendingBeginAfterProtectedCommit = nil
+                    dispatchJSCancelOnly(seq: pending.seq)
+                }
             }
             purgeRingBuffer()
             if shouldReschedule && knownState == nil {
