@@ -15,6 +15,7 @@ final class WebViewNativeLookupHitTestStoreTests: XCTestCase {
             frame: CGRect(x: 0, y: 0, width: 320, height: 480),
             configuration: WKWebViewConfiguration()
         )
+        let originalRecognizers = webView.gestureRecognizers
         let host = WebViewHostNSView(webView: webView)
         let window = NSWindow(
             contentRect: CGRect(x: 0, y: 0, width: 320, height: 480),
@@ -44,13 +45,20 @@ final class WebViewNativeLookupHitTestStoreTests: XCTestCase {
         let segmentPoint = host.convert(CGPoint(x: 16, y: 16), to: host.superview)
         let segmentHit = try XCTUnwrap(host.hitTest(segmentPoint))
         XCTAssertTrue(segmentHit === webView || segmentHit.isDescendant(of: webView))
-        let click = try XCTUnwrap(webView.gestureRecognizers.compactMap { $0 as? NSClickGestureRecognizer }
-            .first { !$0.delaysPrimaryMouseButtonEvents && $0.numberOfClicksRequired == 1 })
+        let addedClicks = webView.gestureRecognizers.compactMap { $0 as? NSClickGestureRecognizer }
+            .filter { click in !originalRecognizers.contains { $0 === click } }
+        XCTAssertEqual(addedClicks.count, 1)
+        let click = try XCTUnwrap(addedClicks.first)
+        XCTAssertFalse(click.delaysPrimaryMouseButtonEvents)
+        XCTAssertEqual(click.numberOfClicksRequired, 1)
         let event = try XCTUnwrap(NSEvent.mouseEvent(
             with: .leftMouseDown, location: host.convert(CGPoint(x: 16, y: 16), to: nil),
             modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
             windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
         ))
+        let location = overlay.convert(event.locationInWindow, from: nil)
+        XCTAssertEqual(location, CGPoint(x: 16, y: 16))
+        XCTAssertEqual(store.hitTarget(at: location, in: overlay.bounds.size)?.elementID, "visible-word")
         click.mouseDown(with: event)
         XCTAssertEqual(store.activeNativeTouchElementID, "visible-word")
 
