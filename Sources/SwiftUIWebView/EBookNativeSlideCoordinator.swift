@@ -166,6 +166,7 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
     public let showsMarkReadButton: Bool
     public let hidesMarkReadWhenNavHidden: Bool
     public let currentPageIsRead: Bool
+    public let liveNavigationHidden: Bool?
     public let markReadBottomPadding: CGFloat
     public let isDarkMode: Bool
 
@@ -186,6 +187,7 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
         showsMarkReadButton: Bool = false,
         hidesMarkReadWhenNavHidden: Bool = false,
         currentPageIsRead: Bool = false,
+        liveNavigationHidden: Bool? = nil,
         markReadBottomPadding: CGFloat = 27,
         isDarkMode: Bool = false
     ) {
@@ -205,6 +207,7 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
         self.showsMarkReadButton = showsMarkReadButton
         self.hidesMarkReadWhenNavHidden = hidesMarkReadWhenNavHidden
         self.currentPageIsRead = currentPageIsRead
+        self.liveNavigationHidden = liveNavigationHidden
         self.markReadBottomPadding = markReadBottomPadding.isFinite ? max(0, markReadBottomPadding) : 27
         self.isDarkMode = isDarkMode
     }
@@ -235,10 +238,15 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
         kind: EBookSlideKind,
         isCurrentSheet: Bool,
         direction: Int = 1,
-        pageIsReadOverride: Bool? = nil
+        pageIsReadOverride: Bool? = nil,
+        isChainedContinuation: Bool = false
     ) -> EBookSlideSheetLabels {
         let anchorPage = (self.sectionIndex == currentSectionIndex ? self.sectionPageIndex : nil) ?? sourcePage
         let pageDelta = pageIndex - anchorPage
+        // Only the first outgoing card is the original live overlay. Returning
+        // to its page in a chain carries the visibility of the arriving card.
+        let isLiveAnchor = isCurrentSheet && pageDelta == 0 && !isChainedContinuation
+        let navHidden = isLiveAnchor ? liveNavigationHidden ?? navHidden : navHidden
         let resolvedMarkRead: (visible: Bool, isRead: Bool) = {
             guard showsMarkReadButton else { return (false, false) }
             if hidesMarkReadWhenNavHidden && navHidden {
@@ -283,8 +291,8 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
         }()
         // The anchor owns the live visibility. Chained outgoing sheets and
         // destinations use their own navigation state, even on a reversal.
-        let isLiveAnchor = isCurrentSheet && pageDelta == 0
-        let showTop = isLiveAnchor ? showsTopLabels : allowsTopLabelsWhenNavVisible && !navHidden
+        let showTop = isLiveAnchor ? showsTopLabels
+            : !navHidden && (allowsTopLabelsWhenNavVisible || !usesPhoneTopLayout)
         if kind == .crossChapter && !isCurrentSheet {
             let showCrossChapterTitle = showTop && usesPhoneTopLayout && !bookTitleLabel.isEmpty
             return EBookSlideSheetLabels(
@@ -324,7 +332,7 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
                     return ""
                 }
             }
-            if isCurrentSheet && pageDelta == 0 {
+            if isLiveAnchor {
                 return pagesLeftLabel
             }
             return Self.formattedPagesLeft(
@@ -3951,6 +3959,8 @@ final class EBookNativeSlideCoordinator {
         var isNativeChained: Bool = false
         var sourceNavHidden: Bool = false
         var sourceImage: WebViewSnapshotPlatformImage? = nil
+        var sourceImageTrackingSignature: String? = nil
+        var waitingForNeighborPaint = false
         var destinationImage: WebViewSnapshotPlatformImage? = nil
         var didStartLiveUnderneathJump: Bool = false
         var isLiveUnderneathRevealed: Bool = false
@@ -4453,7 +4463,8 @@ final class EBookNativeSlideCoordinator {
             kind: kind,
             isCurrentSheet: true,
             direction: direction,
-            pageIsReadOverride: currentPageReadOverride
+            pageIsReadOverride: currentPageReadOverride,
+            isChainedContinuation: isChainedContinuation
         )
         let neighborLabels: EBookSlideSheetLabels? = kind == .rubberBand
             ? nil
@@ -4956,9 +4967,9 @@ final class EBookNativeSlideCoordinator {
     ) {
         Self.trace("invalidate reason=\(reason) resched=\(rescheduleHarvest) active=\(activeSession != nil) inFlight=\(inFlightJSCommitTask != nil) cached=[\(ringBuffer.cachedPagesSummaryForTrace)]")
 #if os(iOS)
-        if reason == "close" || reason == "destroy" || reason == "pageTurnStyleInstant" {
+        if reason == "close" || reason == "destroy" {
             clearEndcapChrome(reset: true)
-        } else if reason == "viewportResize" || reason == "viewDidDisappear" {
+        } else if reason == "viewportResize" || reason == "viewDidDisappear" || reason == "pageTurnStyleInstant" {
             clearEndcapChrome(reset: false)
         }
 #endif
@@ -5603,6 +5614,7 @@ final class EBookNativeSlideCoordinator {
             commitContext: lookupContext,
             sourceNavHidden: sourceNavHidden,
             sourceImage: currentImage,
+            sourceImageTrackingSignature: currentMatchesExactTracking ? matchingKnownState?.trackingSignature : nil,
             destinationImage: neighborImage
         )
 
@@ -5844,6 +5856,9 @@ final class EBookNativeSlideCoordinator {
                 )
             }
         }
+        if neighborResolution.hasOppositePaint && touchOwned {
+            holdForNeighborPaintIfCapturing(seq: seq)
+        }
         if touchOwned && endedFlick == nil {
             startHighFrameRateDisplayLink()
         }
@@ -5907,7 +5922,7 @@ final class EBookNativeSlideCoordinator {
         if abs(session.progress - clamped) < 1e-6 { return }
         session.progress = clamped
         activeSession = session
-        guard !session.awaitingCurrentSnapshot else { return }
+        guard !session.awaitingCurrentSnapshot, !session.waitingForNeighborPaint else { return }
         overlayView.updatePose(
             progress: clamped,
             direction: session.direction,
@@ -6094,24 +6109,14 @@ final class EBookNativeSlideCoordinator {
         kind: EBookSlideKind,
         context: EBookSlideSnapshotContext?,
         requiredTrackingSignature: String?
-    ) -> (image: WebViewSnapshotPlatformImage?, isExactMatch: Bool) {
-        guard kind == .sameSection, let ctx = context else {
-            return (nil, false)
+    ) -> (image: WebViewSnapshotPlatformImage?, isExactMatch: Bool, hasOppositePaint: Bool) {
+        guard kind == .sameSection, let context,
+              let entry = ringBuffer.matchingEntry(forPage: targetPage, context: context) else {
+            return (nil, false, false)
         }
-        if let exact = ringBuffer.matchingEntry(
-            forPage: targetPage,
-            context: ctx,
-            requiredNavHidden: sourceNavHidden,
-            requiredTrackingSignature: requiredTrackingSignature
-        )?.image {
-            return (exact, true)
-        }
-        let fallback = ringBuffer.matchingEntry(
-            forPage: targetPage,
-            context: ctx,
-            requiredNavHidden: sourceNavHidden
-        )?.image ?? ringBuffer.matchingEntry(forPage: targetPage, context: ctx)?.image
-        return (fallback, false)
+        let opposite = entry.key.capturedNavHidden != sourceNavHidden
+        let current = requiredTrackingSignature.map { $0 == entry.key.trackingSignature } ?? true
+        return (entry.image, !opposite && current, opposite)
     }
 
 #if os(iOS)
@@ -6128,6 +6133,33 @@ final class EBookNativeSlideCoordinator {
             return true
         default:
             return false
+        }
+    }
+
+    // A quick reversal can find only the opposite highlight variant. Keep
+    // the outgoing card over it while the live jump or recapture is in flight.
+    // Preserve the original image as a nonblank fallback on capture failure.
+    private func holdForNeighborPaintIfCapturing(seq: Int) {
+        guard var session = activeSession, session.seq == seq, pendingTouchNeighborSnapshotTask != nil else { return }
+        session.waitingForNeighborPaint = true
+        activeSession = session
+        overlayView.updatePose(progress: 0, direction: session.direction, reading: session.reading, kind: session.kind)
+    }
+
+    private func finishNeighborPaintCapture(seq: Int) {
+        guard var session = activeSession, session.seq == seq, session.waitingForNeighborPaint else { return }
+        session.waitingForNeighborPaint = false
+        let finish = session.pendingFinish
+        session.pendingFinish = nil
+        if finish != nil { session.progress = 0 }
+        activeSession = session
+        if let finish {
+            safetyTimeoutTask?.cancel()
+            safetyTimeoutTask = nil
+            beginSettle(commit: finish.commit, velocity: finish.velocity)
+        } else {
+            overlayView.updatePose(progress: session.progress, direction: session.direction,
+                                   reading: session.reading, kind: session.kind)
         }
     }
 
@@ -6165,8 +6197,11 @@ final class EBookNativeSlideCoordinator {
             var jsDidNotEnterPeek = false
             defer {
                 if let self {
-                    if self.pendingTouchNeighborSnapshotTaskID == taskID {
-                        self.pendingTouchNeighborSnapshotTask = nil
+                    defer {
+                        if self.pendingTouchNeighborSnapshotTaskID == taskID {
+                            self.pendingTouchNeighborSnapshotTask = nil
+                            if !Task.isCancelled { self.finishNeighborPaintCapture(seq: seq) }
+                        }
                     }
                     let ownsGate = self.harvestGate.isCurrent(token)
                     self.harvestGate.finishHarvest(for: token)
@@ -6329,8 +6364,11 @@ final class EBookNativeSlideCoordinator {
                     if !liveCapSucceeded {
                         Self.trace("liveCap ABORT seq=\(seq) p=\(targetPage) cancelled=\(Task.isCancelled) settling=\(self.activeSession?.isSettling == true) dispatched=\(self.activeSession?.jsCommitDispatched == true)")
                     }
-                    if self.pendingTouchNeighborSnapshotTaskID == taskID {
-                        self.pendingTouchNeighborSnapshotTask = nil
+                    defer {
+                        if self.pendingTouchNeighborSnapshotTaskID == taskID {
+                            self.pendingTouchNeighborSnapshotTask = nil
+                            if !Task.isCancelled { self.finishNeighborPaintCapture(seq: seq) }
+                        }
                     }
                     if let peekToken = acquiredToken {
                         let ownsGate = self.harvestGate.isCurrent(peekToken)
@@ -6677,10 +6715,8 @@ final class EBookNativeSlideCoordinator {
                 requiredTrackingSignature: matchingKnownState?.trackingSignature
             )?.image
         }
-        let exactOutgoingImage = cachedOutgoingImage
-            ?? (outgoingSession.isLiveUnderneathRevealed ? nil : outgoingSession.destinationImage)
         let outgoingFallbackView: AnyObject? = {
-            guard exactOutgoingImage == nil,
+            guard cachedOutgoingImage == nil,
                   outgoingSession.isLiveUnderneathRevealed,
                   webView.window != nil,
                   webView.bounds.width >= 2,
@@ -6689,7 +6725,7 @@ final class EBookNativeSlideCoordinator {
             }
             return webView.snapshotView(afterScreenUpdates: false)
         }()
-        let candidateCurrentImage = exactOutgoingImage ?? (
+        let candidateCurrentImage = cachedOutgoingImage ?? (
             outgoingFallbackView == nil
                 ? (outgoingSession.destinationImage
                     ?? context.flatMap {
@@ -6877,6 +6913,7 @@ final class EBookNativeSlideCoordinator {
             isNativeChained: true,
             sourceNavHidden: sourceNavHidden,
             sourceImage: currentImage,
+            sourceImageTrackingSignature: sourceMatchesExactCache ? trackingSignature : nil,
             destinationImage: neighborImage
         )
 
@@ -6930,6 +6967,10 @@ final class EBookNativeSlideCoordinator {
                     webView: webView
                 )
             }
+        }
+
+        if neighborResolution.hasOppositePaint {
+            holdForNeighborPaintIfCapturing(seq: seq)
         }
 
         if isInitialFlick {
@@ -7153,7 +7194,9 @@ final class EBookNativeSlideCoordinator {
         let signed = session.baseProgress + sign * Double(x - session.startX) / Double(max(1, session.width))
         let progress = max(0, min(1, signed * Double(session.direction)))
         session.progress = progress
-        if displayLink != nil {
+        if session.waitingForNeighborPaint {
+            activeSession = session
+        } else if displayLink != nil {
             session.dragPoseDirty = true
             activeSession = session
         } else {
@@ -7309,6 +7352,17 @@ final class EBookNativeSlideCoordinator {
     private func beginSettle(commit: Bool, velocity: Double?, skipAnimationOverride: Bool = false) {
         guard var session = activeSession, !session.isSettling else { return }
         let shouldCommit = commit && session.kind != .rubberBand
+        if session.waitingForNeighborPaint {
+            if shouldCommit && pendingTouchNeighborSnapshotTask != nil && !skipAnimationOverride {
+                session.pendingFinish = PendingFinishRequest(commit: true, velocity: velocity)
+                activeSession = session
+                scheduleSafetyTimeout(seq: session.seq, nanoseconds: Self.commitSafetyTimeoutNanoseconds)
+                return
+            }
+            session.waitingForNeighborPaint = false
+            session.pendingFinish = nil
+            session.progress = 0
+        }
         let end: Double = shouldCommit ? 1.0 : 0.0
         let start = session.progress
         let durationMs = EBookSlideGeometry.settleDurationMs(
@@ -7638,7 +7692,10 @@ final class EBookNativeSlideCoordinator {
            let sourceImage = snapshot.sourceImage,
            let ctx = snapshot.commitContext {
             let trackingSig = knownState?.trackingSignature ?? ""
-            if ringBuffer.matchingEntry(
+            // A provisional image may have different paint or tracking. Never
+            // promote it to an exact reverse hit under the current live key.
+            if snapshot.sourceImageTrackingSignature == trackingSig,
+               ringBuffer.matchingEntry(
                 forPage: snapshot.page,
                 context: ctx,
                 requiredNavHidden: snapshot.sourceNavHidden,
