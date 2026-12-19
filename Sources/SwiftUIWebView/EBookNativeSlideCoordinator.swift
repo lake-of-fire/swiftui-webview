@@ -113,6 +113,7 @@ public struct EBookSlideSheetLabels: Equatable, Sendable {
     public let bottomPadding: CGFloat
     public let showsMarkReadButton: Bool
     public let markReadIsRead: Bool
+    public fileprivate(set) var markReadCanUnmark: Bool
     public let markReadNavHidden: Bool
     public let markReadBottomPadding: CGFloat
     public let isDarkMode: Bool
@@ -125,6 +126,7 @@ public struct EBookSlideSheetLabels: Equatable, Sendable {
         bottomPadding: CGFloat = 73,
         showsMarkReadButton: Bool = false,
         markReadIsRead: Bool = false,
+        markReadCanUnmark: Bool = false,
         markReadNavHidden: Bool = false,
         markReadBottomPadding: CGFloat = 27,
         isDarkMode: Bool = false
@@ -136,6 +138,7 @@ public struct EBookSlideSheetLabels: Equatable, Sendable {
         self.bottomPadding = bottomPadding.isFinite ? max(0, bottomPadding) : 73
         self.showsMarkReadButton = showsMarkReadButton
         self.markReadIsRead = markReadIsRead
+        self.markReadCanUnmark = markReadIsRead && markReadCanUnmark
         self.markReadNavHidden = markReadNavHidden
         self.markReadBottomPadding = markReadBottomPadding.isFinite ? max(0, markReadBottomPadding) : 27
         self.isDarkMode = isDarkMode
@@ -166,6 +169,7 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
     public let showsMarkReadButton: Bool
     public let hidesMarkReadWhenNavHidden: Bool
     public let currentPageIsRead: Bool
+    public fileprivate(set) var currentPageCanUnmark: Bool
     public let liveNavigationHidden: Bool?
     public let markReadBottomPadding: CGFloat
     public let isDarkMode: Bool
@@ -187,6 +191,7 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
         showsMarkReadButton: Bool = false,
         hidesMarkReadWhenNavHidden: Bool = false,
         currentPageIsRead: Bool = false,
+        currentPageCanUnmark: Bool = false,
         liveNavigationHidden: Bool? = nil,
         markReadBottomPadding: CGFloat = 27,
         isDarkMode: Bool = false
@@ -207,6 +212,7 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
         self.showsMarkReadButton = showsMarkReadButton
         self.hidesMarkReadWhenNavHidden = hidesMarkReadWhenNavHidden
         self.currentPageIsRead = currentPageIsRead
+        self.currentPageCanUnmark = currentPageIsRead && currentPageCanUnmark
         self.liveNavigationHidden = liveNavigationHidden
         self.markReadBottomPadding = markReadBottomPadding.isFinite ? max(0, markReadBottomPadding) : 27
         self.isDarkMode = isDarkMode
@@ -239,6 +245,7 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
         isCurrentSheet: Bool,
         direction: Int = 1,
         pageIsReadOverride: Bool? = nil,
+        pageCanUnmarkOverride: Bool? = nil,
         isChainedContinuation: Bool = false
     ) -> EBookSlideSheetLabels {
         let anchorPage = (self.sectionIndex == currentSectionIndex ? self.sectionPageIndex : nil) ?? sourcePage
@@ -263,6 +270,10 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
             }
             return (false, false)
         }()
+        // The slide is presentation only. A neighboring page never inherits
+        // the anchor's Undo appearance just because both pages are read.
+        let canUnmark = resolvedMarkRead.isRead
+            && (pageCanUnmarkOverride ?? (pageDelta == 0 && currentPageCanUnmark))
         let resolvedPercent: String = {
             guard !bottomPercentText.isEmpty else { return "" }
             if kind == .crossChapter && !isCurrentSheet {
@@ -303,6 +314,7 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
                 bottomPadding: bottomPadding,
                 showsMarkReadButton: resolvedMarkRead.visible,
                 markReadIsRead: resolvedMarkRead.isRead,
+                markReadCanUnmark: canUnmark,
                 markReadNavHidden: navHidden,
                 markReadBottomPadding: markReadBottomPadding,
                 isDarkMode: isDarkMode
@@ -317,6 +329,7 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
                 bottomPadding: bottomPadding,
                 showsMarkReadButton: resolvedMarkRead.visible,
                 markReadIsRead: resolvedMarkRead.isRead,
+                markReadCanUnmark: canUnmark,
                 markReadNavHidden: navHidden,
                 markReadBottomPadding: markReadBottomPadding,
                 isDarkMode: isDarkMode
@@ -351,6 +364,7 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
             bottomPadding: bottomPadding,
             showsMarkReadButton: resolvedMarkRead.visible,
             markReadIsRead: resolvedMarkRead.isRead,
+            markReadCanUnmark: canUnmark,
             markReadNavHidden: navHidden,
             markReadBottomPadding: markReadBottomPadding,
             isDarkMode: isDarkMode
@@ -1571,6 +1585,7 @@ internal protocol EBookSlideOverlayControlling: AnyObject {
         _ neighbor: EBookSlideSheetLabels?,
         direction: Int
     )
+    func retireMarkReadUndoAppearance()
     func updatePose(
         progress: Double,
         direction: Int,
@@ -1585,6 +1600,7 @@ internal protocol EBookSlideOverlayControlling: AnyObject {
 }
 
 extension EBookSlideOverlayControlling {
+    func retireMarkReadUndoAppearance() {}
     func revealLiveWebViewUnderneath(direction _: Int) {}
     func setChromeLabels(
         current _: EBookSlideSheetLabels?,
@@ -1650,16 +1666,19 @@ internal extension UIColor {
 public struct EBookMarkReadFace: View {
     public nonisolated static let controlSize: CGFloat = 43
     public let isRead: Bool
+    public let canUnmark: Bool
     public let navigationHidden: Bool
     @Environment(\.colorScheme) private var colorScheme
 
-    public init(isRead: Bool, navigationHidden: Bool) {
+    public init(isRead: Bool, canUnmark: Bool = false, navigationHidden: Bool) {
         self.isRead = isRead
+        self.canUnmark = isRead && canUnmark
         self.navigationHidden = navigationHidden
     }
 
     public var diameter: CGFloat {
-        Self.controlSize - (isRead ? 10 : navigationHidden ? 6 : 0)
+        if isRead { return canUnmark ? Self.controlSize : Self.controlSize - 20 }
+        return navigationHidden ? Self.controlSize - 6 : Self.controlSize
     }
 
     public var body: some View {
@@ -1676,7 +1695,7 @@ public struct EBookMarkReadFace: View {
             .frame(width: Self.controlSize, height: Self.controlSize)
         Group {
             if #available(iOS 26, *), !isRead {
-                icon.glassEffect(.regular.interactive(), in: Circle())
+                icon.glassEffect(.regular, in: Circle())
             } else {
                 icon.background {
                     Circle()
@@ -1695,6 +1714,19 @@ public struct EBookMarkReadFace: View {
     }
 }
 
+// A slide sheet positions its control in physical coordinates. Keep the
+// hosting root edge-to-edge on iOS 15/16.0–16.3 as well, where the controller
+// cannot opt out of receiving the window's safe area.
+@MainActor
+struct SlideMarkReadRoot: View {
+    let face: EBookMarkReadFace
+
+    var body: some View {
+        face.frame(maxWidth: .infinity, maxHeight: .infinity)
+            .ignoresSafeArea()
+    }
+}
+
 @MainActor
 internal final class SlideSheetLayerView: UIView {
     let paperView = UIView()
@@ -1705,8 +1737,8 @@ internal final class SlideSheetLayerView: UIView {
     let markReadContainerView = UIView()
     // Use the live SwiftUI face here too. Approximating a large glass
     // button with a UIKit lens changed both scale and tint at handoff.
-    private var markReadHost: UIHostingController<EBookMarkReadFace>?
-    var markReadFace: EBookMarkReadFace? { markReadHost?.rootView }
+    private(set) var markReadHost: UIHostingController<SlideMarkReadRoot>?
+    var markReadFace: EBookMarkReadFace? { markReadHost?.rootView.face }
     let liftView = UIView()
     let shadeView = UIView()
     private var fallbackSnapshotView: UIView?
@@ -1825,11 +1857,19 @@ internal final class SlideSheetLayerView: UIView {
             bottomPercentLabel.isHidden = normalized.bottomPercentText.isEmpty
             markReadContainerView.isHidden = !normalized.showsMarkReadButton
             if normalized.showsMarkReadButton {
-                let face = EBookMarkReadFace(isRead: normalized.markReadIsRead, navigationHidden: normalized.markReadNavHidden)
+                let face = EBookMarkReadFace(
+                    isRead: normalized.markReadIsRead,
+                    canUnmark: normalized.markReadCanUnmark,
+                    navigationHidden: normalized.markReadNavHidden
+                )
+                let root = SlideMarkReadRoot(face: face)
                 if let markReadHost {
-                    markReadHost.rootView = face
+                    markReadHost.rootView = root
                 } else {
-                    let host = UIHostingController(rootView: face)
+                    let host = UIHostingController(rootView: root)
+                    // Even this small host can inherit part of the home-indicator
+                    // inset, shifting the face off the live button's center.
+                    if #available(iOS 16.4, *) { host.safeAreaRegions = [] }
                     host.view.backgroundColor = .clear
                     host.view.isUserInteractionEnabled = false
                     markReadContainerView.addSubview(host.view)
@@ -2545,6 +2585,19 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
             refreshCurl()
 #endif
         }
+    }
+
+    func retireMarkReadUndoAppearance() {
+        guard slideLayersActive else { return }
+        for sheet in [overSheetView, underSheetView] {
+            guard var labels = sheet.appliedLabels, labels.markReadCanUnmark else { continue }
+            labels.markReadCanUnmark = false
+            sheet.applyLabels(labels)
+        }
+#if DEBUG
+        curlSurface?.updateLabels(from: overSheetView)
+        refreshCurl()
+#endif
     }
 
     private func attachSpinner(to sheet: SlideSheetLayerView) {
@@ -4310,13 +4363,30 @@ final class EBookNativeSlideCoordinator {
 #endif
     private var isSlideTransitionActivePublished = false
     private var chromeLabelsAnchor: (chrome: EBookSlideChromeLabels, sectionIndex: Int, pageIndex: Int)?
-    private var pageReadStatesByPage: [Int: Bool] = [:]
+    private struct PageReadState {
+        let isRead: Bool
+        let canUnmark: Bool
+
+        init(isRead: Bool, canUnmark: Bool) {
+            self.isRead = isRead
+            self.canUnmark = isRead && canUnmark
+        }
+
+        init?(peek: [String: Any]?, undoSequence: UInt64) {
+            guard let isRead = peek?["pageIsRead"] as? Bool else { return nil }
+            self.init(isRead: isRead, canUnmark: peek?["pageCanUnmark"] as? Bool == true
+                && undoSequence != 0 && (peek?["pageUndoSequence"] as? NSNumber)?.uint64Value == undoSequence)
+        }
+    }
+
+    private var pageUndoSequence: UInt64 = 0
+    private var pageReadStatesByPage: [Int: PageReadState] = [:]
     private var pageReadStatesContext: EBookSlideSnapshotContext?
     private var pageReadStatesTrackingSignature: String = ""
     nonisolated(unsafe) private var notificationTokens: [NSObjectProtocol] = []
 
     private func recordPageReadState(
-        _ isRead: Bool,
+        _ state: PageReadState,
         forPage pageIndex: Int,
         context: EBookSlideSnapshotContext?,
         trackingSignature: String?
@@ -4328,14 +4398,14 @@ final class EBookNativeSlideCoordinator {
             pageReadStatesContext = context
             pageReadStatesTrackingSignature = normalizedSignature
         }
-        pageReadStatesByPage[pageIndex] = isRead
+        pageReadStatesByPage[pageIndex] = state
     }
 
     private func cachedPageReadState(
         forPage pageIndex: Int,
         context: EBookSlideSnapshotContext?,
         trackingSignature: String?
-    ) -> Bool? {
+    ) -> PageReadState? {
         guard let context, pageReadStatesContext == context else { return nil }
         let normalizedSignature = trackingSignature ?? knownState?.trackingSignature ?? ""
         if !normalizedSignature.isEmpty && pageReadStatesTrackingSignature != normalizedSignature {
@@ -4360,7 +4430,7 @@ final class EBookNativeSlideCoordinator {
     }
 
     private func updateNeighborMarkReadLabelIfNeeded(
-        pageIsRead: Bool,
+        state: PageReadState,
         forSession session: ActiveSession
     ) {
         guard session.kind == .sameSection,
@@ -4378,7 +4448,8 @@ final class EBookNativeSlideCoordinator {
             kind: session.kind,
             isCurrentSheet: false,
             direction: session.direction,
-            pageIsReadOverride: pageIsRead
+            pageIsReadOverride: state.isRead,
+            pageCanUnmarkOverride: state.canUnmark
         )
         overlayView.updateNeighborChromeLabels(neighborLabels, direction: session.direction)
     }
@@ -4438,13 +4509,14 @@ final class EBookNativeSlideCoordinator {
            currentPageReadOverride == nil,
            chrome.showsMarkReadButton,
            let lookupContext {
+            let live = PageReadState(isRead: chrome.currentPageIsRead, canUnmark: chrome.currentPageCanUnmark)
             recordPageReadState(
-                chrome.currentPageIsRead,
+                live,
                 forPage: page,
                 context: lookupContext,
                 trackingSignature: trackingSig
             )
-            currentPageReadOverride = chrome.currentPageIsRead
+            currentPageReadOverride = live
         }
         let neighborPageReadOverride = kind == .sameSection
             ? cachedPageReadState(
@@ -4463,7 +4535,8 @@ final class EBookNativeSlideCoordinator {
             kind: kind,
             isCurrentSheet: true,
             direction: direction,
-            pageIsReadOverride: currentPageReadOverride,
+            pageIsReadOverride: currentPageReadOverride?.isRead,
+            pageCanUnmarkOverride: currentPageReadOverride?.canUnmark,
             isChainedContinuation: isChainedContinuation
         )
         let neighborLabels: EBookSlideSheetLabels? = kind == .rubberBand
@@ -4478,7 +4551,8 @@ final class EBookNativeSlideCoordinator {
                 kind: kind,
                 isCurrentSheet: false,
                 direction: direction,
-                pageIsReadOverride: neighborPageReadOverride
+                pageIsReadOverride: neighborPageReadOverride?.isRead,
+                pageCanUnmarkOverride: neighborPageReadOverride?.canUnmark
             )
         overlayView.setChromeLabels(
             current: currentLabels,
@@ -5151,6 +5225,11 @@ final class EBookNativeSlideCoordinator {
                     scheduleIdleHarvest()
                 }
             }
+        case "pageUndoRetired":
+            guard host?.webView === webView, pageUndoSequence != 0,
+                  let packageURL = body["packageURL"] as? String, packageURL == knownState?.context.packageURL,
+                  (body["pageUndoSequence"] as? NSNumber)?.uint64Value == pageUndoSequence else { return }
+            updatePageUndoSequence(0)
         case "stateReady":
             handleStateReady(body, webView: webView)
         case "invalidate":
@@ -5170,6 +5249,20 @@ final class EBookNativeSlideCoordinator {
         }
     }
 
+    // Undo is a native control. Retire its cached eligibility without
+    // recapturing the WebKit images or discarding confirmed read markers.
+    private func updatePageUndoSequence(_ sequence: UInt64) {
+        guard pageUndoSequence != sequence else { return }
+        if pageUndoSequence != 0 {
+            chromeLabelsAnchor?.chrome.currentPageCanUnmark = false
+            overlayView.retireMarkReadUndoAppearance()
+        }
+        pageUndoSequence = sequence
+        pageReadStatesByPage = pageReadStatesByPage.mapValues {
+            PageReadState(isRead: $0.isRead, canUnmark: false)
+        }
+    }
+
     private func handleStateReady(_ body: [String: Any], webView: EnhancedWKWebView) {
         let enabled = (body["enabled"] as? Bool) ?? true
         guard enabled else {
@@ -5184,6 +5277,7 @@ final class EBookNativeSlideCoordinator {
         let liveNavHidden = (body["liveNavHidden"] as? Bool) ?? false
         let presentationSignature = (body["presentationSignature"] as? String) ?? ""
         let trackingSignature = (body["trackingSignature"] as? String) ?? ""
+        updatePageUndoSequence((body["pageUndoSequence"] as? NSNumber)?.uint64Value ?? 0)
         let trackingReuse: TrackingSnapshotReuse? = {
             guard let payload = body["trackingReuse"] as? [String: Any],
                   let from = payload["from"] as? String,
@@ -5272,12 +5366,12 @@ final class EBookNativeSlideCoordinator {
                     forPage: pageIndex,
                     context: context,
                     trackingSignature: trackingSignature
-                ), capturedRead != currentPageIsRead,
+                ), capturedRead.isRead != currentPageIsRead,
                    let removed = ringBuffer.removeEntry(forPage: pageIndex) {
                     cancelDisplayPreparationTasks(for: [removed])
                 }
                 recordPageReadState(
-                    currentPageIsRead,
+                    PageReadState(isRead: currentPageIsRead, canUnmark: body["currentPageCanUnmark"] as? Bool == true),
                     forPage: pageIndex,
                     context: context,
                     trackingSignature: trackingSignature
@@ -5700,9 +5794,9 @@ final class EBookNativeSlideCoordinator {
                                self.activeSession?.seq == seq,
                                self.harvestGate.isCurrent(peekToken),
                                (peekResult?["ok"] as? Bool) == true {
-                                if let peekPageIsRead = peekResult?["pageIsRead"] as? Bool {
+                                if let pageState = PageReadState(peek: peekResult, undoSequence: self.pageUndoSequence) {
                                     self.recordPageReadState(
-                                        peekPageIsRead,
+                                        pageState,
                                         forPage: targetPage,
                                         context: lookupContext,
                                         trackingSignature: self.knownState?.trackingSignature
@@ -6298,15 +6392,15 @@ final class EBookNativeSlideCoordinator {
                 return
             }
             jumpSucceeded = true
-            if let jumpPageIsRead = jumpResult?["pageIsRead"] as? Bool {
+            if let pageState = PageReadState(peek: jumpResult, undoSequence: self.pageUndoSequence) {
                 self.recordPageReadState(
-                    jumpPageIsRead,
+                    pageState,
                     forPage: targetPage,
                     context: lookupContext,
                     trackingSignature: self.knownState?.trackingSignature
                 )
                 if let currentSession = self.activeSession, currentSession.seq == seq {
-                    self.updateNeighborMarkReadLabelIfNeeded(pageIsRead: jumpPageIsRead, forSession: currentSession)
+                    self.updateNeighborMarkReadLabelIfNeeded(state: pageState, forSession: currentSession)
                 }
             }
             if var currentSession = self.activeSession, currentSession.seq == seq {
@@ -6450,15 +6544,15 @@ final class EBookNativeSlideCoordinator {
                   ok else {
                 return
             }
-            if let peekPageIsRead = peekResult?["pageIsRead"] as? Bool {
+            if let pageState = PageReadState(peek: peekResult, undoSequence: self.pageUndoSequence) {
                 self.recordPageReadState(
-                    peekPageIsRead,
+                    pageState,
                     forPage: targetPage,
                     context: lookupContext,
                     trackingSignature: self.knownState?.trackingSignature
                 )
                 if let currentSession = self.activeSession, currentSession.seq == seq {
-                    self.updateNeighborMarkReadLabelIfNeeded(pageIsRead: peekPageIsRead, forSession: currentSession)
+                    self.updateNeighborMarkReadLabelIfNeeded(state: pageState, forSession: currentSession)
                 }
             }
             webView.layoutIfNeeded()
@@ -7715,7 +7809,7 @@ final class EBookNativeSlideCoordinator {
                anchor.pageIndex == snapshot.page,
                anchor.chrome.showsMarkReadButton {
                 recordPageReadState(
-                    anchor.chrome.currentPageIsRead,
+                    PageReadState(isRead: anchor.chrome.currentPageIsRead, canUnmark: anchor.chrome.currentPageCanUnmark),
                     forPage: snapshot.page,
                     context: ctx,
                     trackingSignature: trackingSig
@@ -8907,9 +9001,9 @@ final class EBookNativeSlideCoordinator {
                 completedFullBatch = false
                 break
             }
-            if let peekPageIsRead = peekResult?["pageIsRead"] as? Bool {
+            if let pageState = PageReadState(peek: peekResult, undoSequence: self.pageUndoSequence) {
                 recordPageReadState(
-                    peekPageIsRead,
+                    pageState,
                     forPage: target.pageIndex,
                     context: context,
                     trackingSignature: trackingSignature

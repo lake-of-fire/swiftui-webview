@@ -2,6 +2,7 @@ import CoreGraphics
 import WebKit
 import XCTest
 #if os(iOS)
+import class SwiftUI.UIHostingController
 import UIKit
 #if DEBUG
 import Metal
@@ -5763,6 +5764,99 @@ final class WebViewSlideSnapshotTests: XCTestCase {
     }
 
     @MainActor
+    func testRenderedReadCircleStaysCenteredOverHomeIndicator() throws {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive }) else {
+            throw XCTSkip("Requires a foreground window")
+        }
+        let window = UIWindow(windowScene: scene)
+        let controller = UIViewController()
+        window.rootViewController = controller
+        let sheet = SlideSheetLayerView(frame: window.bounds)
+        controller.view.addSubview(sheet)
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+
+        // Put the bottom of the host inside the home-indicator inset. The
+        // frame alone won't detect SwiftUI moving its contents up to avoid it.
+        for canUndo in [true, false] {
+            sheet.applyLabels(.init(showsMarkReadButton: true, markReadIsRead: true,
+                                    markReadCanUnmark: canUndo, markReadBottomPadding: 14))
+            let control = sheet.markReadContainerView
+            sheet.layoutIfNeeded()
+            control.layoutIfNeeded()
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            let image = UIGraphicsImageRenderer(bounds: control.bounds, format: format).image { _ in
+                control.drawHierarchy(in: control.bounds, afterScreenUpdates: true)
+            }
+            let cgImage = try XCTUnwrap(image.cgImage)
+            let width = cgImage.width, height = cgImage.height
+            var pixels = [UInt8](repeating: 0, count: width * height * 4)
+            try pixels.withUnsafeMutableBytes { buffer in
+                let context = try XCTUnwrap(CGContext(data: buffer.baseAddress, width: width, height: height,
+                    bitsPerComponent: 8, bytesPerRow: 4 * width, space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+                context.draw(cgImage, in: control.bounds)
+            }
+            let greenRows = (0..<height).filter { y in
+                (0..<width).contains { x in
+                    let index = 4 * (y * width + x)
+                    return Int(pixels[index + 1]) - Int(pixels[index]) > 40
+                }
+            }
+            let first = try XCTUnwrap(greenRows.first)
+            let last = try XCTUnwrap(greenRows.last)
+            XCTAssertEqual(CGFloat(first + last + 1) / 2, control.bounds.midY, accuracy: 0.5)
+            XCTAssertEqual(last - first + 1, canUndo ? 43 : 23, accuracy: 1)
+        }
+    }
+
+    @MainActor
+    func testUndoExpiresOnDisplayedCardWhileDragging() {
+        let host = MockSlideHost()
+        host.slideChromeLabels = EBookSlideChromeLabels(bookTitleLabel: "Book", pagesLeftLabel: "",
+            showsTopLabels: false, showsPagesLeft: false, allowsTopLabelsWhenNavVisible: true,
+            usesPhoneTopLayout: true, bottomPercentText: "20%", currentPageNumber: 3,
+            totalBookPages: 10, topInset: 59, bottomPadding: 73, showsMarkReadButton: true,
+            currentPageIsRead: true, currentPageCanUnmark: true)
+        let overlay = SlideTransitionOverlayView(frame: host.webView.bounds)
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
+        defer { coordinator.teardown() }
+        let state: [String: Any] = [
+            "action": "stateReady", "enabled": true, "packageURL": "ebook://undo-slide",
+            "sectionIndex": 1, "pageIndex": 3, "totalPages": 10, "presentationSignature": "light",
+            "trackingSignature": "sig-1", "currentPageIsRead": true, "currentPageCanUnmark": true,
+            "pageUndoSequence": 9,
+        ]
+        coordinator.handleMessage(state, webView: host.webView)
+        let context = EBookSlideSnapshotContext(packageURL: "ebook://undo-slide", sectionIndex: 1,
+            totalPages: 10, presentationSignature: "light", viewportSize: host.webView.bounds.size)
+        for page in [3, 4] {
+            coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(context: context,
+                pageIndex: page, capturedNavHidden: page > 3, trackingSignature: "sig-1"), anchorPage: 3)
+        }
+        tracker.beginSyntheticTouchForTesting(x: 250, y: 300, timeMs: 0, startUptime: 8, startEpochMs: 1_000)
+        tracker.moveSyntheticTouchForTesting(x: 175, y: 300, timeMs: 16, nowUptime: 8.016)
+        coordinator.handleMessage([
+            "action": "begin", "seq": 77, "direction": 1, "reading": "ltr", "kind": "sameSection",
+            "sectionIndex": 1, "page": 3, "targetPage": 4, "totalPages": 10, "isTouch": true, "progress": 0.2,
+        ], webView: host.webView)
+        XCTAssertEqual(overlay.overSheetView.markReadFace?.diameter, 43)
+        func retire(_ sequence: Int) {
+            coordinator.handleMessage(["action": "pageUndoRetired", "packageURL": "ebook://undo-slide",
+                                       "pageUndoSequence": sequence], webView: host.webView)
+        }
+        retire(8)
+        XCTAssertEqual(overlay.overSheetView.markReadFace?.diameter, 43)
+        retire(9)
+        XCTAssertEqual(overlay.overSheetView.markReadFace?.diameter, 23)
+        XCTAssertEqual(coordinator.activeSessionSeqForTesting, 77)
+    }
+
+    @MainActor
     func testSlideChromeLabelsResolvePerSheetMarkReadButtonIndependently() {
         let chrome = EBookSlideChromeLabels(
             bookTitleLabel: "Test Book",
@@ -5779,6 +5873,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             showsMarkReadButton: true,
             hidesMarkReadWhenNavHidden: false,
             currentPageIsRead: true,
+            currentPageCanUnmark: true,
             markReadBottomPadding: 27,
             isDarkMode: false
         )
@@ -5804,7 +5899,8 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             kind: .sameSection,
             isCurrentSheet: false,
             direction: 1,
-            pageIsReadOverride: false
+            pageIsReadOverride: false,
+            pageCanUnmarkOverride: true
         )
         let incomingUnknown = chrome.resolvedLabels(
             forPage: 4,
@@ -5833,10 +5929,12 @@ final class WebViewSlideSnapshotTests: XCTestCase {
 
         XCTAssertTrue(outgoing.showsMarkReadButton)
         XCTAssertTrue(outgoing.markReadIsRead)
+        XCTAssertTrue(outgoing.markReadCanUnmark)
         XCTAssertFalse(outgoing.markReadNavHidden)
 
         XCTAssertTrue(incomingUnread.showsMarkReadButton)
         XCTAssertFalse(incomingUnread.markReadIsRead)
+        XCTAssertFalse(incomingUnread.markReadCanUnmark)
         XCTAssertTrue(incomingUnread.markReadNavHidden)
 
         XCTAssertFalse(incomingUnknown.showsMarkReadButton)
@@ -5859,7 +5957,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         overlay.layoutIfNeeded()
         XCTAssertFalse(overlay.overSheetView.markReadContainerView.isHidden)
         XCTAssertFalse(overlay.underSheetView.markReadContainerView.isHidden)
-        XCTAssertEqual(overlay.overSheetView.markReadFace?.diameter, 33)
+        XCTAssertEqual(overlay.overSheetView.markReadFace?.diameter, 43)
         XCTAssertEqual(overlay.underSheetView.markReadFace?.diameter, 37)
 
         let sheet = overlay.underSheetView
@@ -5883,7 +5981,38 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         )
         overlay.updateNeighborChromeLabels(incomingRead, direction: 1)
         overlay.layoutIfNeeded()
-        XCTAssertEqual(overlay.underSheetView.markReadFace?.diameter, 33)
+        XCTAssertFalse(incomingRead.markReadCanUnmark, "Undo eligibility must not transfer between read pages")
+        XCTAssertEqual(overlay.underSheetView.markReadFace?.diameter, 23)
+        XCTAssertEqual(EBookMarkReadFace(isRead: true, navigationHidden: false).diameter, 23)
+
+        let incomingUndo = chrome.resolvedLabels(
+            forPage: 4,
+            sourcePage: 3,
+            sectionIndex: 0,
+            totalSectionPages: 10,
+            hasNextSection: true,
+            navHidden: true,
+            kind: .sameSection,
+            isCurrentSheet: false,
+            direction: 1,
+            pageIsReadOverride: true,
+            pageCanUnmarkOverride: true
+        )
+        overlay.updateNeighborChromeLabels(incomingUndo, direction: 1)
+        overlay.layoutIfNeeded()
+        XCTAssertTrue(incomingUndo.markReadCanUnmark)
+        XCTAssertEqual(overlay.underSheetView.markReadFace?.diameter, 43)
+
+        // Both the original read face and the newly marked neighbor stay
+        // centered in the same 43pt control as the live SwiftUI overlay.
+        for card in [overlay.overSheetView, overlay.underSheetView] {
+            guard let host = card.markReadHost else { return XCTFail("Missing card button") }
+            XCTAssertEqual(host.view.frame, card.markReadContainerView.bounds)
+            XCTAssertEqual(card.bounds.maxY - card.markReadContainerView.frame.midY, 27 + 43.0 / 2)
+            if #available(iOS 16.4, *) {
+                XCTAssertTrue(host.safeAreaRegions.isEmpty)
+            }
+        }
         overlay.hideSlideLayers()
     }
 
