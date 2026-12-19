@@ -3826,9 +3826,11 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         coordinator.storeSnapshotForTesting(img2, for: .init(context: ctx, pageIndex: 2, capturedNavHidden: false, trackingSignature: "sig-1"), anchorPage: 2)
 
         // 1. Ended fast flick arriving before handleBegin must keep ownsLiveUnderneathJump = true.
-        let now = CACurrentMediaTime()
+        // Model distinct contacts on the same spot with consistent UIKit and
+        // DOM clocks. Back-to-back wall-clock samples would overlap the touches.
+        let now = CACurrentMediaTime() - 0.100
         let nowMs = now * 1000.0
-        tracker.beginSyntheticTouchForTesting(x: 320, y: 200, timeMs: nowMs - 32, startUptime: now - 0.032)
+        tracker.beginSyntheticTouchForTesting(x: 320, y: 200, timeMs: nowMs - 32, startUptime: now - 0.032, startEpochMs: 1000)
         tracker.moveSyntheticTouchForTesting(x: 240, y: 200, timeMs: nowMs - 16, nowUptime: now - 0.016)
         tracker.endSyntheticTouchForTesting(x: 180, y: 200, timeMs: nowMs - 5, nowUptime: now - 0.005)
         coordinator.handleMessage([
@@ -3855,9 +3857,10 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         let img3 = makeTestImage(color: .systemGreen)
         coordinator.storeSnapshotForTesting(img3, for: .init(context: ctx, pageIndex: 3, capturedNavHidden: true, trackingSignature: "sig-1"), anchorPage: 3)
 
-        let now2 = CACurrentMediaTime()
+        let now2 = now + 0.100
         let now2Ms = now2 * 1000.0
-        beginEligibleSlideTouch(tracker, coordinator, host.webView, x: 320, y: 200, timeMs: now2Ms - 16, startUptime: now2 - 0.016)
+        tracker.beginSyntheticTouchForTesting(x: 320, y: 200, timeMs: now2Ms - 16, startUptime: now2 - 0.016, startEpochMs: 1116)
+        sendSlideTouchTarget(coordinator, host.webView, x: 320, y: 200, startEpochMs: 1116)
         tracker.endSyntheticTouchForTesting(x: 260, y: 200, timeMs: now2Ms, nowUptime: now2)
         XCTAssertTrue(coordinator.activeSessionIsNativeChainedForTesting)
         XCTAssertTrue(
@@ -4953,6 +4956,93 @@ final class WebViewSlideSnapshotTests: XCTestCase {
     }
 
     @MainActor
+    func testDelayedFlickDuringProgrammaticTurnDoesNotBorrowTheNextTouch() throws {
+        let host = MockSlideHost()
+        let web = host.webView
+        let overlay = SlideTransitionOverlayView(frame: web.bounds)
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
+        defer { coordinator.teardown() }
+        let context = makeContext(packageURL: "ebook://rapid", sectionIndex: 0,
+                                  totalPages: 10, presentationSignature: "light", viewportSize: web.bounds.size)
+        coordinator.handleMessage([
+            "action": "stateReady", "enabled": true, "sectionIndex": 0, "pageIndex": 3, "totalPages": 10,
+            "packageURL": context.packageURL, "presentationSignature": "light", "trackingSignature": "stable",
+            "liveNavHidden": false, "themeBackground": "#ffffff", "reading": "ltr",
+        ], webView: web)
+        for page in 3...6 {
+            coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(
+                context: context, pageIndex: page, capturedNavHidden: page > 3, trackingSignature: "stable"
+            ), anchorPage: 3)
+        }
+        coordinator.handleMessage([
+            "action": "begin", "seq": 1, "sectionIndex": 0, "page": 3, "targetPage": 4,
+            "totalPages": 10, "direction": 1, "reading": "ltr", "kind": "sameSection", "isTouch": false,
+        ], webView: web)
+        coordinator.handleMessage(["action": "finish", "seq": 1, "commit": true], webView: web)
+        let time = CACurrentMediaTime()
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 0, startUptime: time, startEpochMs: 1000)
+        tracker.endSyntheticTouchForTesting(x: 90, y: 200, timeMs: 30, nowUptime: time + 0.030)
+        tracker.reset()
+        tracker.beginSyntheticTouchForTesting(x: 280, y: 200, timeMs: 60, startUptime: time + 0.060, startEpochMs: 1060)
+        XCTAssertNil(tracker.recentEndedTouch())
+        // Both starts are inside the clock tolerance but the coordinates disambiguate them.
+        sendSlideTouchTarget(coordinator, web, x: 300, y: 200, startEpochMs: 1001)
+        let chained = try XCTUnwrap(coordinator.activeSessionSeqForTesting)
+        XCTAssertLessThan(chained, 0)
+        sendSlideTouchTarget(coordinator, web, x: 300, y: 200, startEpochMs: 1001)
+        sendSlideTouchTarget(coordinator, web, x: 300, y: 200, startEpochMs: 1001, allowLeft: false, allowRight: false)
+        tracker.moveSyntheticTouchForTesting(x: 210, y: 200, timeMs: 75, nowUptime: time + 0.075)
+        XCTAssertEqual(coordinator.activeSessionSeqForTesting, chained)
+        sendSlideTouchTarget(coordinator, web, x: 280, y: 200, startEpochMs: 1061)
+        XCTAssertNotEqual(try XCTUnwrap(coordinator.activeSessionSeqForTesting), chained)
+        tracker.endSyntheticTouchForTesting(x: 110, y: 200, timeMs: 90, nowUptime: time + 0.090)
+    }
+
+    @MainActor
+    func testTapResetCannotTransferPermissionOrRevocationToSwipeAtSamePosition() {
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        tracker.beginSyntheticTouchForTesting(x: 260, y: 200, timeMs: 0, startEpochMs: 1000)
+        tracker.endSyntheticTouchForTesting(x: 260, y: 200, timeMs: 20)
+        tracker.reset()
+        XCTAssertNil(tracker.lastEndedTouch)
+        tracker.beginSyntheticTouchForTesting(x: 260, y: 200, timeMs: 60, startEpochMs: 1060)
+        for allowed in [true, false] {
+            XCTAssertFalse(tracker.updateTouchTarget(startEpochMs: 1065, x: 260, y: 200,
+                                                     allowLeft: allowed, allowRight: allowed))
+        }
+        XCTAssertTrue(tracker.updateTouchTarget(startEpochMs: 1090, x: 260, y: 200, allowLeft: true, allowRight: true))
+    }
+
+    @MainActor
+    func testDelayedTargetCannotClaimNewerEndedFlickOrCrossInvalidation() {
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let time = CACurrentMediaTime()
+        func begin(_ ms: Double) {
+            tracker.beginSyntheticTouchForTesting(x: 260, y: 200, timeMs: ms,
+                startUptime: time + ms / 1000, startEpochMs: 1000 + ms)
+        }
+        func match(_ ms: Double) -> Bool {
+            tracker.matchEndedTouchTarget(startEpochMs: 1000 + ms, x: 260, y: 200,
+                allowLeft: true, allowRight: true) != nil
+        }
+        begin(0)
+        tracker.endSyntheticTouchForTesting(x: 120, y: 200, timeMs: 24, nowUptime: time + 0.024)
+        begin(50)
+        tracker.endSyntheticTouchForTesting(x: 130, y: 200, timeMs: 74, nowUptime: time + 0.074)
+        XCTAssertFalse(match(0))
+        XCTAssertFalse(match(65), "The first flick's target can be delayed by 65 ms")
+        XCTAssertTrue(match(85), "Only the second flick is within the 80 ms tolerance")
+        XCTAssertFalse(match(85))
+        begin(100)
+        tracker.endSyntheticTouchForTesting(x: 140, y: 200, timeMs: 124, nowUptime: time + 0.124)
+        begin(150)
+        tracker.invalidateTouchTarget()
+        XCTAssertFalse(match(100))
+        XCTAssertFalse(tracker.updateTouchTarget(startEpochMs: 1150, x: 260, y: 200, allowLeft: true, allowRight: true))
+    }
+
+    @MainActor
     func testAsymmetricContinuousCornerShadowPathMatchesRoundedCornersWithoutInwardRecession() {
         let rect = CGRect(x: 0, y: 0, width: 390, height: 844)
         let radii = EBookSlideCornerRadii(topLeft: 55, topRight: 0, bottomLeft: 47, bottomRight: 0)
@@ -5137,7 +5227,8 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         let animationKey = "reader.card.transform.translation.x"
         coordinator.handleMessage(begin, webView: web)
         coordinator.handleMessage(["action": "finish", "seq": 1, "commit": true], webView: web)
-        XCTAssertNotNil(overlay.overSheetView.layer.animation(forKey: animationKey))
+        let animation = try XCTUnwrap(overlay.overSheetView.layer.animation(forKey: animationKey))
+        XCTAssertEqual(animation.preferredFrameRateRange.preferred, Float(scene.screen.maximumFramesPerSecond))
         coordinator.advanceCompositorSettleForTesting(remainingMs: 150)
         XCTAssertFalse(coordinator.hasCommitPipelineWorkForTesting)
         coordinator.advanceCompositorSettleForTesting(remainingMs: 100)

@@ -2616,7 +2616,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
     ) -> Bool {
         let source = direction > 0 ? overSheetView : underSheetView
         let destination = direction > 0 ? underSheetView : overSheetView
-        guard window != nil, bounds.width > 0, slideLayersActive,
+        guard let window, bounds.width > 0, slideLayersActive,
               !isUnderSheetTransparentForLiveWebView, source.hasStaticSnapshot,
               durationMs > 0, start < 1 else { return false }
         switch kind {
@@ -2644,9 +2644,12 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         defer { CATransaction.commit() }
         // Make both sheets and the edge visible even for a turn starting at zero.
         updatePose(progress: max(start, 0.001), direction: direction, reading: reading, kind: kind)
+        let fps = Float(window.screen.maximumFramesPerSecond)
+        let frameRate = CAFrameRateRange(minimum: fps, maximum: fps, preferred: fps)
         func animate(_ layer: CALayer, _ key: String, _ values: [Double]) {
             let animation = CAKeyframeAnimation(keyPath: key)
             animation.values = values
+            animation.preferredFrameRateRange = frameRate
             animation.duration = durationMs / 1000
             animation.beginTime = layer.convertTime(beginTime, from: nil)
             animation.fillMode = .both
@@ -2671,7 +2674,9 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         ).opacity) }
         edgeShadowView.setOpacityFactor(1)
         let peak = Double(edgeShadowView.layer.shadowOpacity)
-        animate(edgeShadowView.layer, "shadowOpacity", fades.map { $0 * peak })
+        if peak > 0 {
+            animate(edgeShadowView.layer, "shadowOpacity", fades.map { $0 * peak })
+        }
         animate(edgeShadowView.hairlineLayer, "opacity", fades)
         return true
     }
@@ -2962,12 +2967,44 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         }
     }
 
+    // UIKit can reset (and discard a tap or consumed flick) before WebKit
+    // delivers its target. Keep start identities separate from replayable data.
+    private struct ContactStart {
+        let epochMs: Double
+        let x: CGFloat
+        let y: CGFloat
+        var reportedEpochMs: Double?
+
+        @MainActor
+        func matches(_ epoch: Double, x: Double, y: Double) -> Bool {
+            guard epochMs > 0, abs(x - Double(self.x)) <= 8, abs(y - Double(self.y)) <= 8 else { return false }
+            // Revocations and duplicates carry exactly the original DOM timestamp.
+            if let reportedEpochMs { return epoch == reportedEpochMs }
+            return abs(epoch - epochMs) <= PassiveSlideTouchTrackerGestureRecognizer.touchTargetEpochToleranceMs
+        }
+    }
+    private var previousStart: ContactStart?
+    private var latestStart: ContactStart?
+
+    private enum TargetContact { case active, ended }
+
+    private func targetContact(startEpochMs: Double, x: Double, y: Double) -> TargetContact? {
+        let prior = previousStart?.matches(startEpochMs, x: x, y: y) == true
+        let latest = latestStart?.matches(startEpochMs, x: x, y: y) == true
+        // Clock skew can exceed the gap between contacts. Never guess when
+        // both are plausible, even if one timestamp is closer.
+        guard prior != latest else { return nil }
+        if latest { return hasActiveTouch ? .active : .ended }
+        guard hasActiveTouch, touchTarget == nil, !touchTargetInvalidated else { return nil }
+        return .ended
+    }
+
     // WebKit and UIKit report the same touch through independent event queues.
     // Match the physical start rather than the time the script message arrived.
     func updateTouchTarget(startEpochMs: Double, x: Double, y: Double, allowLeft: Bool, allowRight: Bool) -> Bool {
-        guard hasActiveTouch, !touchTargetInvalidated, touchStartEpochMs > 0,
-              abs(startEpochMs - touchStartEpochMs) <= Self.touchTargetEpochToleranceMs,
-              abs(x - Double(startX)) <= 8, abs(y - Double(startY)) <= 8 else { return false }
+        guard !touchTargetInvalidated,
+              targetContact(startEpochMs: startEpochMs, x: x, y: y) == .active else { return false }
+        latestStart?.reportedEpochMs = startEpochMs
         guard allowLeft || allowRight else {
             if touchTarget == nil || touchTarget?.startEpochMs == startEpochMs { invalidateTouchTarget() }
             return false
@@ -2989,18 +3026,19 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         allowRight: Bool,
         nowUptime: CFTimeInterval = CACurrentMediaTime()
     ) -> EndedTouchSnapshot? {
-        guard !hasActiveTouch,
+        guard targetContact(startEpochMs: startEpochMs, x: x, y: y) == .ended,
               let snapshot = lastEndedTouch,
               !snapshot.cancelled,
               !snapshot.rejectedAsVerticalOrDelayed,
               !snapshot.consumedForBegin,
               !snapshot.hadTouchTargetResolution,
               !snapshot.touchTargetInvalidated,
-              snapshot.startEpochMs > 0,
-              abs(startEpochMs - snapshot.startEpochMs) <= Self.touchTargetEpochToleranceMs,
-              abs(x - Double(snapshot.startX)) <= 8,
-              abs(y - Double(snapshot.startY)) <= 8,
               nowUptime - snapshot.recordedAtUptime <= Self.lateTouchTargetWindowSeconds else { return nil }
+        if hasActiveTouch {
+            previousStart?.reportedEpochMs = startEpochMs
+        } else {
+            latestStart?.reportedEpochMs = startEpochMs
+        }
         guard allowLeft || allowRight else {
             lastEndedTouch?.touchTargetInvalidated = true
             return nil
@@ -3074,7 +3112,9 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         horizontalClaimDirection = nil
         touchTarget = nil
         touchTargetInvalidated = false
-        lastEndedTouch = nil
+        // Keep only the immediately preceding contact until this one ends.
+        previousStart = latestStart
+        latestStart = ContactStart(epochMs: startEpochMs, x: x, y: y)
         samples = [RawSample(x: x, timeMs: timeMs)]
         onTouchesBegan?()
     }
@@ -3339,7 +3379,7 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         minimumHorizontalTravel: CGFloat = 4.0,
         includeConsumed: Bool = false
     ) -> EndedTouchSnapshot? {
-        guard let snapshot = lastEndedTouch,
+        guard !hasActiveTouch, let snapshot = lastEndedTouch,
               !snapshot.cancelled,
               !snapshot.rejectedAsVerticalOrDelayed,
               !snapshot.touchTargetInvalidated,
@@ -3355,6 +3395,8 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
     }
 
     func clearEndedTouch() {
+        previousStart = nil
+        latestStart = nil
         lastEndedTouch = nil
     }
 }
@@ -6686,7 +6728,6 @@ final class EBookNativeSlideCoordinator {
     private func handleTouchesBegan() {
         currentTouchOwnedByNativeChain = false
         currentTouchBeganWhileSlideDisabled = (knownState?.enabled != true)
-        lastEndedTouchBeganWhileSlideDisabled = false
         if let pending = pendingClearJSDeferredSwipe, pending.suppressActivePointer {
             // Downgrade any unsent clear for a previous touch so it still clears JS's stale
             // deferred flick (bounded by maxTouchStartEpochMs) without suppressing this new touch.
@@ -6727,15 +6768,18 @@ final class EBookNativeSlideCoordinator {
               let y = (body["y"] as? NSNumber)?.doubleValue,
               let allowLeft = body["allowLeft"] as? Bool,
               let allowRight = body["allowRight"] as? Bool else { return }
-        if tracker.hasActiveTouch {
-            guard tracker.updateTouchTarget(startEpochMs: startEpochMs, x: x, y: y, allowLeft: allowLeft, allowRight: allowRight),
-                  tracker.eligibleTouchStartEpochMs(for: tracker.latestX - tracker.startX) != nil,
+        if tracker.hasActiveTouch,
+           tracker.updateTouchTarget(startEpochMs: startEpochMs, x: x, y: y, allowLeft: allowLeft, allowRight: allowRight) {
+            guard tracker.eligibleTouchStartEpochMs(for: tracker.latestX - tracker.startX) != nil,
                   abs(tracker.latestX - tracker.startX) >= EBookSlideGeometry.horizontalDragClaimThreshold else { return }
             // UIKit may have delivered the first movement before the DOM target report.
             handleTouchMoved(x: tracker.latestX)
             return
         }
+        // Only a settling turn can accept a preceding flick while the next
+        // finger is down. Never replay one into an idle or unrelated page.
         guard !lastEndedTouchBeganWhileSlideDisabled,
+              !tracker.hasActiveTouch || canStartNativeChainedSlideNow(),
               let ended = tracker.matchEndedTouchTarget(
                   startEpochMs: startEpochMs,
                   x: x,
@@ -6902,7 +6946,8 @@ final class EBookNativeSlideCoordinator {
         // cannot trigger a duplicate turn after native already owns it.
         fireClearJSDeferredSwipe(
             in: webView,
-            maxTouchStartEpochMs: touchStartEpochMs
+            maxTouchStartEpochMs: touchStartEpochMs,
+            suppressActivePointer: !tracker.hasActiveTouch || endedTouch == nil
         )
         if outgoingSession.jsCommitCompleted,
            inFlightJSCommitTask == nil,
