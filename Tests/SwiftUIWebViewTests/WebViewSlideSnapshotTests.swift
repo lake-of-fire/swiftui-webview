@@ -5858,6 +5858,21 @@ final class WebViewSlideSnapshotTests: XCTestCase {
 
     @MainActor
     func testImmediateReverseUsesUndoOfferedDuringForwardSlide() {
+        checkReverseUndo(changedTracking: false)
+    }
+
+    @MainActor
+    func testReverseRetainsUndoAcrossTrackingChange() {
+        checkReverseUndo(changedTracking: true)
+    }
+
+    @MainActor
+    func testReverseCannotRestoreRetiredUndoAtCommit() {
+        checkReverseUndo(changedTracking: true, retireBeforeCommit: true)
+    }
+
+    @MainActor
+    private func checkReverseUndo(changedTracking: Bool, retireBeforeCommit: Bool = false) {
         let host = MockSlideHost()
         host.slideChromeLabels = EBookSlideChromeLabels(bookTitleLabel: "Book", pagesLeftLabel: "",
             showsTopLabels: false, showsPagesLeft: false, allowsTopLabelsWhenNavVisible: true,
@@ -5879,7 +5894,8 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         coordinator.handleMessage(state, webView: host.webView)
         for page in [3, 4] {
             coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(context: context,
-                pageIndex: page, capturedNavHidden: page == 4, trackingSignature: "sig-1"), anchorPage: 3)
+                pageIndex: page, capturedNavHidden: page == 4, trackingSignature: "sig-1",
+                readProofToken: page), anchorPage: 3)
         }
 
         func begin(_ sequence: Int, from source: Int, to target: Int) {
@@ -5893,19 +5909,29 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertEqual(overlay.overSheetView.markReadFace?.diameter, 23)
         state["currentPageCanUnmark"] = true
         state["pageUndoSequence"] = 10
+        let signature = changedTracking ? "sig-2" : "sig-1"
+        if changedTracking {
+            state["trackingSignature"] = signature
+            state["trackingReuse"] = ["from": "sig-1", "tokens": [3, 4]]
+        }
         coordinator.handleMessage(state, webView: host.webView)
+        if retireBeforeCommit {
+            coordinator.handleMessage(["action": "pageUndoRetired", "packageURL": context.packageURL,
+                                       "pageUndoSequence": 10], webView: host.webView)
+        }
         XCTAssertTrue(coordinator.ringBufferHasPageForTesting(3))
 
         coordinator.applyJSCommitResultForTesting(
             ["ok": true, "moved": true, "sectionIndex": 1, "pageIndex": 4, "totalPages": 10,
-             "liveNavHidden": true, "trackingSignature": "sig-1"],
+             "liveNavHidden": true, "trackingSignature": signature],
             committed: true, kind: .sameSection, direction: 1, expectedTargetPage: 4,
             commitContext: context, shouldUpdateRingBuffer: true
         )
         coordinator.handleMessage(["action": "coverSettled", "seq": 77], webView: host.webView)
         begin(78, from: 4, to: 3)
         XCTAssertEqual(coordinator.activeSessionSeqForTesting, 78)
-        XCTAssertEqual(overlay.overSheetView.markReadFace?.diameter, 43)
+        XCTAssertEqual(overlay.overSheetView.markReadFace?.diameter, retireBeforeCommit ? 23 : 43)
+        if retireBeforeCommit { return }
 
         coordinator.handleMessage(["action": "pageUndoRetired", "packageURL": context.packageURL,
                                    "pageUndoSequence": 9], webView: host.webView)
@@ -6895,6 +6921,53 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertEqual(fullScrollRestorePeekCalls, 0, "Mid-settle JS committing live jump must not snap backward via scroll-restoring peek end")
         XCTAssertEqual(cancelTurnCalls, 1)
         XCTAssertEqual(cancelledTurnSeqs, [52])
+    }
+
+    @MainActor
+    func testOldHarvestPreflightCannotReplaceNewerPublishedPage() async throws {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive }) else {
+            throw XCTSkip("Requires a foreground window scene")
+        }
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        let host = MockSlideHost(frame: window.bounds)
+        window.rootViewController?.view.addSubview(host.webView)
+        window.makeKeyAndVisible()
+        let overlay = SlideTransitionOverlayView(frame: window.bounds)
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
+        defer {
+            coordinator.callAsyncJSOverrideForTesting = nil
+            coordinator.teardown()
+            window.isHidden = true
+        }
+        let context = EBookSlideSnapshotContext(packageURL: "ebook://stale-harvest", sectionIndex: 0,
+            totalPages: 30, presentationSignature: "light", viewportSize: host.webView.bounds.size)
+        let old: [String: Any] = [
+            "action": "stateReady", "ok": true, "packageURL": context.packageURL, "sectionIndex": 0,
+            "pageIndex": 2, "totalPages": 30, "presentationSignature": "light", "trackingSignature": "old",
+        ]
+        coordinator.handleMessage(old, webView: host.webView)
+        var published = false
+        let image = makeTestImage()
+        coordinator.callAsyncJSOverrideForTesting = { body, _ in
+            guard body.contains("canRunSilentSnapshotHarvest") else { return nil }
+            // Publish during the JS call before it delivers its stale result.
+            var newer = old
+            newer["pageIndex"] = 22
+            newer["trackingSignature"] = "new"
+            coordinator.handleMessage(newer, webView: host.webView)
+            coordinator.storeSnapshotForTesting(image, for: .init(context: context, pageIndex: 22,
+                capturedNavHidden: false, trackingSignature: "new"), anchorPage: 22)
+            published = true
+            return old
+        }
+        await coordinator.runIdleHarvestForTesting()
+        XCTAssertTrue(published)
+        XCTAssertEqual(coordinator.knownStatePageIndexForTesting, 22)
+        XCTAssertEqual(coordinator.knownStateTrackingSignatureForTesting, "new")
+        XCTAssertTrue(coordinator.ringBufferHasPageForTesting(22))
     }
 
     @MainActor

@@ -4292,9 +4292,14 @@ final class EBookNativeSlideCoordinator {
         let from: String
         let tokens: Set<Int>
     }
-    private var pendingDeferredTrackingSignature: (
-        context: EBookSlideSnapshotContext, signature: String, reuse: TrackingSnapshotReuse?
-    )?
+    private struct DeferredTrackingUpdate {
+        let context: EBookSlideSnapshotContext
+        let signature: String
+        let reuse: TrackingSnapshotReuse?
+        var samples: [Int: PageReadSample] = [:]
+    }
+    private var pendingTrackingUpdate: DeferredTrackingUpdate?
+    private var stateReadyRevision: UInt64 = 0
     private var pendingForceStateSyncHarvest = false
     private var pendingRescheduleAfterActiveSession = false
     private var lastCoverLockedAt: CFTimeInterval = 0
@@ -4379,6 +4384,20 @@ final class EBookNativeSlideCoordinator {
         }
     }
 
+    // Capture the eligibility sequence with its page. A later retirement
+    // must win even if the pixels survive a tracking signature change.
+    private struct PageReadSample {
+        let state: PageReadState
+        let undoSequence: UInt64
+
+        init?(_ payload: [String: Any]) {
+            guard let isRead = payload["currentPageIsRead"] as? Bool else { return nil }
+            undoSequence = (payload["pageUndoSequence"] as? NSNumber)?.uint64Value ?? 0
+            state = PageReadState(isRead: isRead,
+                canUnmark: undoSequence != 0 && payload["currentPageCanUnmark"] as? Bool == true)
+        }
+    }
+
     private var pageUndoSequence: UInt64 = 0
     private var pageReadStatesByPage: [Int: PageReadState] = [:]
     private var pageReadStatesContext: EBookSlideSnapshotContext?
@@ -4415,26 +4434,30 @@ final class EBookNativeSlideCoordinator {
     }
 
     private func recordCurrentPageReadState(
-        from payload: [String: Any],
+        _ sample: PageReadSample?,
         pageIndex: Int,
         context: EBookSlideSnapshotContext,
         trackingSignature: String
     ) {
-        guard let isRead = payload["currentPageIsRead"] as? Bool else { return }
-        let sequence = (payload["pageUndoSequence"] as? NSNumber)?.uint64Value ?? 0
-        // A harvest reply can arrive after a newer publication or retirement.
-        guard sequence == pageUndoSequence else { return }
+        guard let sample, sample.undoSequence == pageUndoSequence else { return }
         if let previous = cachedPageReadState(forPage: pageIndex, context: context, trackingSignature: trackingSignature),
-           previous.isRead != isRead,
+           previous.isRead != sample.state.isRead,
            let removed = ringBuffer.removeEntry(forPage: pageIndex) {
             cancelDisplayPreparationTasks(for: [removed])
         }
         recordPageReadState(
-            PageReadState(isRead: isRead, canUnmark: sequence != 0 && payload["currentPageCanUnmark"] as? Bool == true),
+            sample.state,
             forPage: pageIndex,
             context: context,
             trackingSignature: trackingSignature
         )
+    }
+
+    private func applyTrackingUpdate(_ update: DeferredTrackingUpdate) {
+        retainTrackingSnapshots(update.reuse, context: update.context, trackingSignature: update.signature)
+        for (page, sample) in update.samples {
+            recordCurrentPageReadState(sample, pageIndex: page, context: update.context, trackingSignature: update.signature)
+        }
     }
 
     private func retainTrackingSnapshots(
@@ -5014,7 +5037,7 @@ final class EBookNativeSlideCoordinator {
         pendingCurrentInvalidationPageIndex = nil
         pendingCurrentInvalidationLiveNavHidden = nil
         pendingStateSyncAfterActiveSession = false
-        pendingDeferredTrackingSignature = nil
+        pendingTrackingUpdate = nil
         pendingForceStateSyncHarvest = false
         pendingRescheduleAfterActiveSession = false
         pendingBeginAfterProtectedCommit = nil
@@ -5145,7 +5168,7 @@ final class EBookNativeSlideCoordinator {
         pendingCurrentInvalidationPageIndex = nil
         pendingCurrentInvalidationLiveNavHidden = nil
         pendingStateSyncAfterActiveSession = false
-        pendingDeferredTrackingSignature = nil
+        pendingTrackingUpdate = nil
         pendingForceStateSyncHarvest = false
         pendingRescheduleAfterActiveSession = false
         var skipPeekScrollRestore = false
@@ -5289,6 +5312,7 @@ final class EBookNativeSlideCoordinator {
 
     private func handleStateReady(_ body: [String: Any], webView: EnhancedWKWebView) {
         guard host?.webView === webView else { return }
+        stateReadyRevision &+= 1
         let enabled = (body["enabled"] as? Bool) ?? true
         guard enabled else {
             knownState = nil
@@ -5302,6 +5326,7 @@ final class EBookNativeSlideCoordinator {
         let liveNavHidden = (body["liveNavHidden"] as? Bool) ?? false
         let presentationSignature = (body["presentationSignature"] as? String) ?? ""
         let trackingSignature = (body["trackingSignature"] as? String) ?? ""
+        let sample = PageReadSample(body)
         updatePageUndoSequence((body["pageUndoSequence"] as? NSNumber)?.uint64Value ?? 0)
         let trackingReuse: TrackingSnapshotReuse? = {
             guard let payload = body["trackingReuse"] as? [String: Any],
@@ -5339,7 +5364,7 @@ final class EBookNativeSlideCoordinator {
         if isIdle {
             Self.trace("stateReady idle p=\(pageIndex)/\(totalPages) s=\(sectionIndex) navH=\(liveNavHidden) trackSig=\(trackingSignature) cached=[\(ringBuffer.cachedPagesSummaryForTrace)]")
             pendingStateSyncAfterActiveSession = false
-            pendingDeferredTrackingSignature = nil
+            pendingTrackingUpdate = nil
             pendingForceStateSyncHarvest = false
             retainTrackingSnapshots(trackingReuse, context: context, trackingSignature: trackingSignature)
             if let previous = knownState {
@@ -5386,7 +5411,7 @@ final class EBookNativeSlideCoordinator {
                 hasPrevSection: hasPrevSection,
                 hasNextSection: hasNextSection
             )
-            recordCurrentPageReadState(from: body, pageIndex: pageIndex, context: context, trackingSignature: trackingSignature)
+            recordCurrentPageReadState(sample, pageIndex: pageIndex, context: context, trackingSignature: trackingSignature)
             scheduleHarvestForKnownPage(
                 maxNeighbors: maxNeighbors,
                 immediateDelayNanoseconds: Self.idleHarvestDelayNanoseconds
@@ -5397,7 +5422,7 @@ final class EBookNativeSlideCoordinator {
             let ringBufferContextDiffers = ringBuffer.cachedContext.map { $0 != context } ?? false
             if knownState?.context == context, !ringBufferContextDiffers,
                knownState?.trackingSignature == trackingSignature {
-                recordCurrentPageReadState(from: body, pageIndex: pageIndex, context: context, trackingSignature: trackingSignature)
+                recordCurrentPageReadState(sample, pageIndex: pageIndex, context: context, trackingSignature: trackingSignature)
             }
             if knownContextDiffers || ringBufferContextDiffers {
                 markDeferredPurgeForActiveSession()
@@ -5410,9 +5435,10 @@ final class EBookNativeSlideCoordinator {
                 || knownState?.liveNavHidden != liveNavHidden {
                 pendingStateSyncAfterActiveSession = true
                 if knownState?.trackingSignature != trackingSignature || trackingReuse != nil {
-                    if pendingDeferredTrackingSignature?.signature != trackingSignature {
+                    if pendingTrackingUpdate?.signature != trackingSignature
+                        || pendingTrackingUpdate?.context != context {
                         var reuse = trackingReuse
-                        if let deferred = pendingDeferredTrackingSignature, deferred.context == context {
+                        if let deferred = pendingTrackingUpdate, deferred.context == context {
                             reuse = nil
                             if let earlier = deferred.reuse,
                                let latest = trackingReuse, deferred.signature == latest.from {
@@ -5421,13 +5447,18 @@ final class EBookNativeSlideCoordinator {
                                 )
                             }
                         }
-                        pendingDeferredTrackingSignature = (context: context, signature: trackingSignature, reuse: reuse)
+                        pendingTrackingUpdate = DeferredTrackingUpdate(
+                            context: context, signature: trackingSignature, reuse: reuse
+                        )
                     }
-                } else if pendingDeferredTrackingSignature?.context == context {
-                    pendingDeferredTrackingSignature = nil
+                    if let sample {
+                        pendingTrackingUpdate?.samples[pageIndex] = sample
+                    }
+                } else if pendingTrackingUpdate?.context == context {
+                    pendingTrackingUpdate = nil
                 }
-            } else if pendingDeferredTrackingSignature?.context == context {
-                pendingDeferredTrackingSignature = nil
+            } else if pendingTrackingUpdate?.context == context {
+                pendingTrackingUpdate = nil
             }
         }
     }
@@ -7633,7 +7664,7 @@ final class EBookNativeSlideCoordinator {
         guard let state = knownState, state.context == session.commitContext,
               pendingPeekRestoreTask == nil, !harvestGate.isPeekActive,
               !pendingPurgeAfterActiveSession, !pendingCurrentInvalidationAfterActiveSession,
-              pendingDeferredTrackingSignature == nil, !pendingStateSyncAfterActiveSession,
+              pendingTrackingUpdate == nil, !pendingStateSyncAfterActiveSession,
               session.isNativeChained || (inFlightJSCommitTask == nil && pendingChainedCommit == nil)
         else { return }
 
@@ -8102,12 +8133,12 @@ final class EBookNativeSlideCoordinator {
             pendingHighlightTransition = token
         }
         if let reportedTrackingSignature {
-            if let deferred = pendingDeferredTrackingSignature,
+            if let deferred = pendingTrackingUpdate,
                kind == .sameSection, !pendingPurgeAfterActiveSession,
                deferred.context == commitContext, deferred.signature == reportedTrackingSignature {
-                retainTrackingSnapshots(deferred.reuse, context: deferred.context, trackingSignature: deferred.signature)
+                applyTrackingUpdate(deferred)
             }
-            pendingDeferredTrackingSignature = nil
+            pendingTrackingUpdate = nil
         }
 
         let sectionMatchesContext = commitContext.map { ctx in
@@ -8393,7 +8424,7 @@ final class EBookNativeSlideCoordinator {
             pendingCurrentInvalidationPageIndex = nil
             pendingCurrentInvalidationLiveNavHidden = nil
             pendingStateSyncAfterActiveSession = false
-            pendingDeferredTrackingSignature = nil
+            pendingTrackingUpdate = nil
             pendingForceStateSyncHarvest = false
             pendingRescheduleAfterActiveSession = false
             if shouldClearKnownState {
@@ -8427,10 +8458,10 @@ final class EBookNativeSlideCoordinator {
         }
         if pendingStateSyncAfterActiveSession {
             pendingStateSyncAfterActiveSession = false
-            if let deferred = pendingDeferredTrackingSignature {
-                pendingDeferredTrackingSignature = nil
+            if let deferred = pendingTrackingUpdate {
+                pendingTrackingUpdate = nil
                 if let existing = knownState, existing.context == deferred.context {
-                    retainTrackingSnapshots(deferred.reuse, context: deferred.context, trackingSignature: deferred.signature)
+                    applyTrackingUpdate(deferred)
                     knownState = existing.updating(trackingSignature: deferred.signature)
                 }
             }
@@ -8817,6 +8848,9 @@ final class EBookNativeSlideCoordinator {
         }
         guard harvestGate.isCurrent(token), canBeginHarvest(in: webView) else { return }
 
+        // An idle stateReady can publish a new page without cancelling
+        // this harvest. Never let the older JS response prune that window.
+        let preflightRevision = stateReadyRevision
         let rawPreflight = await callAsyncJS(
             """
             if (typeof window.reader?.canRunSilentSnapshotHarvest !== 'function') {
@@ -8827,7 +8861,7 @@ final class EBookNativeSlideCoordinator {
             arguments: ["includeExpandDiag": Self.isSlideTraceEnabled],
             in: webView
         ) as? [String: Any]
-        guard harvestGate.isCurrent(token), !Task.isCancelled else { return }
+        guard harvestGate.isCurrent(token), !Task.isCancelled, preflightRevision == stateReadyRevision else { return }
         guard let preflight = rawPreflight, (preflight["ok"] as? Bool) == true else {
             let reason = (rawPreflight?["reason"] as? String) ?? "nilResult"
             Self.trace("harvestBlocked reason=\(reason) retry=\(harvestPreflightRetryCount)")
@@ -8900,7 +8934,7 @@ final class EBookNativeSlideCoordinator {
         )
         knownState = state
         pendingForceStateSyncHarvest = false
-        recordCurrentPageReadState(from: preflight, pageIndex: currentPage, context: context, trackingSignature: trackingSignature)
+        recordCurrentPageReadState(PageReadSample(preflight), pageIndex: currentPage, context: context, trackingSignature: trackingSignature)
 
         // Step A: Capture stationary `current` if missing or stale for liveNavHidden/trackingSignature.
         var currentImage = ringBuffer.matchingEntry(
@@ -9131,6 +9165,12 @@ final class EBookNativeSlideCoordinator {
     internal var activeSessionIsNativeChainedForTesting: Bool { activeSession?.isNativeChained ?? false }
     internal var activeSessionHasPrevSectionForTesting: Bool? { activeSession?.hasPrevSection }
     internal var activeSessionHasNextSectionForTesting: Bool? { activeSession?.hasNextSection }
+    internal func runIdleHarvestForTesting() async {
+        cancelIdleHarvest()
+        startIdleHarvest()
+        await activeHarvestTask?.value
+    }
+
     internal var knownStatePageIndexForTesting: Int? { knownState?.pageIndex }
     internal var knownStateLiveNavHiddenForTesting: Bool? { knownState?.liveNavHidden }
     internal var knownStateTrackingSignatureForTesting: String? { knownState?.trackingSignature }
