@@ -5857,6 +5857,65 @@ final class WebViewSlideSnapshotTests: XCTestCase {
     }
 
     @MainActor
+    func testImmediateReverseUsesUndoOfferedDuringForwardSlide() {
+        let host = MockSlideHost()
+        host.slideChromeLabels = EBookSlideChromeLabels(bookTitleLabel: "Book", pagesLeftLabel: "",
+            showsTopLabels: false, showsPagesLeft: false, allowsTopLabelsWhenNavVisible: true,
+            usesPhoneTopLayout: true, bottomPercentText: "20%", currentPageNumber: 3,
+            totalBookPages: 10, topInset: 59, bottomPadding: 73, showsMarkReadButton: true,
+            currentPageIsRead: true)
+        let overlay = SlideTransitionOverlayView(frame: host.webView.bounds)
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
+        defer { coordinator.teardown() }
+
+        let context = EBookSlideSnapshotContext(packageURL: "ebook://undo-reverse", sectionIndex: 1,
+            totalPages: 10, presentationSignature: "light", viewportSize: host.webView.bounds.size)
+        var state: [String: Any] = [
+            "action": "stateReady", "packageURL": context.packageURL, "sectionIndex": 1, "pageIndex": 3,
+            "totalPages": 10, "presentationSignature": "light", "trackingSignature": "sig-1",
+            "currentPageIsRead": true, "currentPageCanUnmark": false, "pageUndoSequence": 0,
+        ]
+        coordinator.handleMessage(state, webView: host.webView)
+        for page in [3, 4] {
+            coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(context: context,
+                pageIndex: page, capturedNavHidden: page == 4, trackingSignature: "sig-1"), anchorPage: 3)
+        }
+
+        func begin(_ sequence: Int, from source: Int, to target: Int) {
+            coordinator.handleMessage([
+                "action": "begin", "seq": sequence, "direction": target - source, "reading": "ltr",
+                "kind": "sameSection", "sectionIndex": 1, "page": source, "targetPage": target,
+                "totalPages": 10, "isTouch": false, "progress": 0.2,
+            ], webView: host.webView)
+        }
+        begin(77, from: 3, to: 4)
+        XCTAssertEqual(overlay.overSheetView.markReadFace?.diameter, 23)
+        state["currentPageCanUnmark"] = true
+        state["pageUndoSequence"] = 10
+        coordinator.handleMessage(state, webView: host.webView)
+        XCTAssertTrue(coordinator.ringBufferHasPageForTesting(3))
+
+        coordinator.applyJSCommitResultForTesting(
+            ["ok": true, "moved": true, "sectionIndex": 1, "pageIndex": 4, "totalPages": 10,
+             "liveNavHidden": true, "trackingSignature": "sig-1"],
+            committed: true, kind: .sameSection, direction: 1, expectedTargetPage: 4,
+            commitContext: context, shouldUpdateRingBuffer: true
+        )
+        coordinator.handleMessage(["action": "coverSettled", "seq": 77], webView: host.webView)
+        begin(78, from: 4, to: 3)
+        XCTAssertEqual(coordinator.activeSessionSeqForTesting, 78)
+        XCTAssertEqual(overlay.overSheetView.markReadFace?.diameter, 43)
+
+        coordinator.handleMessage(["action": "pageUndoRetired", "packageURL": context.packageURL,
+                                   "pageUndoSequence": 9], webView: host.webView)
+        XCTAssertEqual(overlay.overSheetView.markReadFace?.diameter, 43)
+        coordinator.handleMessage(["action": "pageUndoRetired", "packageURL": context.packageURL,
+                                   "pageUndoSequence": 10], webView: host.webView)
+        XCTAssertEqual(overlay.overSheetView.markReadFace?.diameter, 23)
+    }
+
+    @MainActor
     func testSlideChromeLabelsResolvePerSheetMarkReadButtonIndependently() {
         let chrome = EBookSlideChromeLabels(
             bookTitleLabel: "Test Book",

@@ -4414,6 +4414,29 @@ final class EBookNativeSlideCoordinator {
         return pageReadStatesByPage[pageIndex]
     }
 
+    private func recordCurrentPageReadState(
+        from payload: [String: Any],
+        pageIndex: Int,
+        context: EBookSlideSnapshotContext,
+        trackingSignature: String
+    ) {
+        guard let isRead = payload["currentPageIsRead"] as? Bool else { return }
+        let sequence = (payload["pageUndoSequence"] as? NSNumber)?.uint64Value ?? 0
+        // A harvest reply can arrive after a newer publication or retirement.
+        guard sequence == pageUndoSequence else { return }
+        if let previous = cachedPageReadState(forPage: pageIndex, context: context, trackingSignature: trackingSignature),
+           previous.isRead != isRead,
+           let removed = ringBuffer.removeEntry(forPage: pageIndex) {
+            cancelDisplayPreparationTasks(for: [removed])
+        }
+        recordPageReadState(
+            PageReadState(isRead: isRead, canUnmark: sequence != 0 && payload["currentPageCanUnmark"] as? Bool == true),
+            forPage: pageIndex,
+            context: context,
+            trackingSignature: trackingSignature
+        )
+    }
+
     private func retainTrackingSnapshots(
         _ reuse: TrackingSnapshotReuse?,
         context: EBookSlideSnapshotContext,
@@ -5008,6 +5031,7 @@ final class EBookNativeSlideCoordinator {
         activeSession = nil
         knownState = nil
         chromeLabelsAnchor = nil
+        pageUndoSequence = 0
         purgeRingBuffer()
         overlayView.resetAndHide()
         setSlideTransitionActivePublished(false)
@@ -5264,6 +5288,7 @@ final class EBookNativeSlideCoordinator {
     }
 
     private func handleStateReady(_ body: [String: Any], webView: EnhancedWKWebView) {
+        guard host?.webView === webView else { return }
         let enabled = (body["enabled"] as? Bool) ?? true
         guard enabled else {
             knownState = nil
@@ -5361,22 +5386,7 @@ final class EBookNativeSlideCoordinator {
                 hasPrevSection: hasPrevSection,
                 hasNextSection: hasNextSection
             )
-            if let currentPageIsRead = body["currentPageIsRead"] as? Bool {
-                if let capturedRead = cachedPageReadState(
-                    forPage: pageIndex,
-                    context: context,
-                    trackingSignature: trackingSignature
-                ), capturedRead.isRead != currentPageIsRead,
-                   let removed = ringBuffer.removeEntry(forPage: pageIndex) {
-                    cancelDisplayPreparationTasks(for: [removed])
-                }
-                recordPageReadState(
-                    PageReadState(isRead: currentPageIsRead, canUnmark: body["currentPageCanUnmark"] as? Bool == true),
-                    forPage: pageIndex,
-                    context: context,
-                    trackingSignature: trackingSignature
-                )
-            }
+            recordCurrentPageReadState(from: body, pageIndex: pageIndex, context: context, trackingSignature: trackingSignature)
             scheduleHarvestForKnownPage(
                 maxNeighbors: maxNeighbors,
                 immediateDelayNanoseconds: Self.idleHarvestDelayNanoseconds
@@ -5385,6 +5395,10 @@ final class EBookNativeSlideCoordinator {
             Self.trace("stateReady busy p=\(pageIndex)/\(totalPages) s=\(sectionIndex) navH=\(liveNavHidden) trackSig=\(trackingSignature) cached=[\(ringBuffer.cachedPagesSummaryForTrace)]")
             let knownContextDiffers = knownState.map { $0.context != context } ?? false
             let ringBufferContextDiffers = ringBuffer.cachedContext.map { $0 != context } ?? false
+            if knownState?.context == context, !ringBufferContextDiffers,
+               knownState?.trackingSignature == trackingSignature {
+                recordCurrentPageReadState(from: body, pageIndex: pageIndex, context: context, trackingSignature: trackingSignature)
+            }
             if knownContextDiffers || ringBufferContextDiffers {
                 markDeferredPurgeForActiveSession()
                 if knownContextDiffers {
@@ -8886,6 +8900,7 @@ final class EBookNativeSlideCoordinator {
         )
         knownState = state
         pendingForceStateSyncHarvest = false
+        recordCurrentPageReadState(from: preflight, pageIndex: currentPage, context: context, trackingSignature: trackingSignature)
 
         // Step A: Capture stationary `current` if missing or stale for liveNavHidden/trackingSignature.
         var currentImage = ringBuffer.matchingEntry(
