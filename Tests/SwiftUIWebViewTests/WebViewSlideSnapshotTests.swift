@@ -3422,35 +3422,35 @@ final class WebViewSlideSnapshotTests: XCTestCase {
 
         // Exact forward hit (H + v1).
         let exactFwd = coordinator.resolveNeighborSnapshot(
-            forPage: 6, direction: 1, kind: .sameSection, context: ctx, requiredTrackingSignature: "v1"
+            forPage: 6, sourceNavHidden: true, kind: .sameSection, context: ctx, requiredTrackingSignature: "v1"
         )
         XCTAssertNotNil(exactFwd.image)
         XCTAssertTrue(exactFwd.isExactMatch)
 
         // Forward navHidden mismatch (Page 4 is V, forward needs H) -> returns non-blank fallback with isExactMatch = false so live-underneath jump refreshes without blank flash.
         let navMismatchFwd = coordinator.resolveNeighborSnapshot(
-            forPage: 4, direction: 1, kind: .sameSection, context: ctx, requiredTrackingSignature: "v1"
+            forPage: 4, sourceNavHidden: true, kind: .sameSection, context: ctx, requiredTrackingSignature: "v1"
         )
         XCTAssertNotNil(navMismatchFwd.image)
         XCTAssertFalse(navMismatchFwd.isExactMatch)
 
         // Forward trackingSignature mismatch (Page 6 is v1, live is v2) -> returns non-blank fallback with isExactMatch = false so live-underneath jump refreshes without blank flash.
         let trackingMismatchFwd = coordinator.resolveNeighborSnapshot(
-            forPage: 6, direction: 1, kind: .sameSection, context: ctx, requiredTrackingSignature: "v2"
+            forPage: 6, sourceNavHidden: true, kind: .sameSection, context: ctx, requiredTrackingSignature: "v2"
         )
         XCTAssertNotNil(trackingMismatchFwd.image)
         XCTAssertFalse(trackingMismatchFwd.isExactMatch)
 
         // Backward navHidden mismatch (Page 6 is H, backward needs V) -> returns non-blank fallback with isExactMatch = false so live capture refreshes it.
         let navMismatchBwd = coordinator.resolveNeighborSnapshot(
-            forPage: 6, direction: -1, kind: .sameSection, context: ctx, requiredTrackingSignature: "v1"
+            forPage: 6, sourceNavHidden: false, kind: .sameSection, context: ctx, requiredTrackingSignature: "v1"
         )
         XCTAssertNotNil(navMismatchBwd.image)
         XCTAssertFalse(navMismatchBwd.isExactMatch)
 
         // Exact backward hit (Page 4 is V + v1).
         let exactBwd = coordinator.resolveNeighborSnapshot(
-            forPage: 4, direction: -1, kind: .sameSection, context: ctx, requiredTrackingSignature: "v1"
+            forPage: 4, sourceNavHidden: false, kind: .sameSection, context: ctx, requiredTrackingSignature: "v1"
         )
         XCTAssertNotNil(exactBwd.image)
         XCTAssertTrue(exactBwd.isExactMatch)
@@ -4298,7 +4298,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         for p in 2...4 {
             coordinator.storeSnapshotForTesting(
                 makeTestImage(color: .systemBlue),
-                for: .init(context: ctx, pageIndex: p, capturedNavHidden: p > 2, trackingSignature: "sig-2"),
+                for: .init(context: ctx, pageIndex: p, capturedNavHidden: p > 3, trackingSignature: "sig-2"),
                 anchorPage: 2
             )
         }
@@ -4434,7 +4434,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             viewportSize: host.webView.bounds.size
         )
         let img = makeTestImage()
-        coordinator.storeSnapshotForTesting(img, for: .init(context: ctx, pageIndex: 3, capturedNavHidden: true, trackingSignature: "sig-1"), anchorPage: 2)
+        coordinator.storeSnapshotForTesting(img, for: .init(context: ctx, pageIndex: 3, capturedNavHidden: false, trackingSignature: "sig-1"), anchorPage: 2)
 
         // Start Turn 1 (2 -> 3) and enter covering while its JS commit is still in flight.
         coordinator.handleMessage([
@@ -4615,7 +4615,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         for cancel in [true, false] {
             // Display preparation can replace the cached image between drags.
             let destination = try XCTUnwrap(coordinator.resolveNeighborSnapshot(
-                forPage: 4, direction: 1, kind: .sameSection, context: ctx, requiredTrackingSignature: "a"
+                forPage: 4, sourceNavHidden: true, kind: .sameSection, context: ctx, requiredTrackingSignature: "a"
             ).image)
             beginEligibleSlideTouch(tracker, coordinator, host.webView, x: 18, y: 54, timeMs: 0, startUptime: 10)
             tracker.moveSyntheticTouchForTesting(x: 24, y: 54, timeMs: 10, nowUptime: 10.01)
@@ -4963,6 +4963,18 @@ final class WebViewSlideSnapshotTests: XCTestCase {
     }
 
     @MainActor
+    func testImmediateCardsUseSourceHighlightPaintAndLookaheadPredictsNextSource() {
+        let context = EBookSlideSnapshotContext(packageURL: "ebook://paint", sectionIndex: 2,
+            totalPages: 12, presentationSignature: "light", viewportSize: CGSize(width: 390, height: 844))
+        for hidden in [true, false] {
+            let targets = EBookSlideSnapshotRingBuffer<String>().missingWindowTargets(
+                currentPage: 5, context: context, liveNavHidden: hidden)
+            XCTAssertEqual(targets.filter(\.isImmediateNeighbor).map(\.simulatedNavHidden), [hidden, hidden])
+            XCTAssertEqual(targets.first { $0.pageIndex == 7 }?.simulatedNavHidden, true)
+        }
+    }
+
+    @MainActor
     func testSnapshotPassCapturesBothNeighborsBeforeSpeculativePages() {
         typealias Target = EBookSlideSnapshotRingBuffer<UIImage>.WindowHarvestTarget
         let targets = [10, 11, 12, 13, 14, 8, 7].map {
@@ -5015,7 +5027,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         ], webView: web)
         for page in 3...5 {
             coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(
-                context: context, pageIndex: page, capturedNavHidden: page > 3, trackingSignature: "stable"
+                context: context, pageIndex: page, capturedNavHidden: page > 4, trackingSignature: "stable"
             ), anchorPage: 3)
         }
         var commitments: [Int] = []
@@ -5062,6 +5074,11 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertNil(coordinator.activeSessionSeqForTesting)
         XCTAssertTrue(overlay.isHidden)
 
+        // The live page has now finished dimming. Seed the refreshed current
+        // snapshot so the next turn exercises the exact cached-pair path.
+        coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(
+            context: context, pageIndex: 4, capturedNavHidden: true, trackingSignature: "stable"
+        ), anchorPage: 4)
         let touchStart = CACurrentMediaTime()
         beginEligibleSlideTouch(tracker, coordinator, web, x: 250, y: 200, timeMs: 0, startUptime: touchStart)
         tracker.moveSyntheticTouchForTesting(x: 210, y: 200, timeMs: 20, nowUptime: touchStart + 0.02)
@@ -5100,7 +5117,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         coordinator.handleMessage(ready, webView: web)
         for page in 3...4 {
             coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(
-                context: context, pageIndex: page, capturedNavHidden: page == 4, trackingSignature: "stable"
+                context: context, pageIndex: page, capturedNavHidden: false, trackingSignature: "stable"
             ), anchorPage: 3)
         }
         coordinator.handleMessage(begin.merging(["seq": 3]) { _, new in new }, webView: web)
@@ -5259,7 +5276,10 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         let context = makeContext(packageURL: "ebook://profile", sectionIndex: 0, totalPages: 26,
                                   presentationSignature: "light", viewportSize: web.bounds.size)
         let pageNine = try XCTUnwrap(coordinator.resolveNeighborSnapshot(
-            forPage: 9, direction: -1, kind: .sameSection, context: context, requiredTrackingSignature: "stable"
+            forPage: 9, sourceNavHidden: false, kind: .sameSection, context: context, requiredTrackingSignature: "stable"
+        ).image)
+        let pageTen = try XCTUnwrap(coordinator.resolveNeighborSnapshot(
+            forPage: 10, sourceNavHidden: true, kind: .sameSection, context: context, requiredTrackingSignature: "stable"
         ).image)
         state["liveNavHidden"] = false
         coordinator.handleMessage(state, webView: web)
@@ -5280,6 +5300,13 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         for seq in 1...7 {
             let page = try XCTUnwrap(coordinator.knownStatePageIndexForTesting)
             destination = seq.isMultiple(of: 2) ? 9 : 10
+            // Model the completed post-transition refresh. The fixture has no
+            // status highlights so the actual page pixels are unchanged.
+            for (index, image) in [(9, pageNine), (10, pageTen)] {
+                coordinator.storeSnapshotForTesting(image, for: .init(
+                    context: context, pageIndex: index, capturedNavHidden: page == 10, trackingSignature: "stable"
+                ), anchorPage: page)
+            }
             let began = CACurrentMediaTime()
             probe.ticks.removeAll(keepingCapacity: true)
             let nativeTurn = seq.isMultiple(of: 2)
@@ -5393,7 +5420,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         )
         let img = makeTestImage()
         for p in 2...5 {
-            coordinator.storeSnapshotForTesting(img, for: .init(context: ctx, pageIndex: p, capturedNavHidden: p > 3, trackingSignature: "sig-1"), anchorPage: 3)
+            coordinator.storeSnapshotForTesting(img, for: .init(context: ctx, pageIndex: p, capturedNavHidden: p > 4, trackingSignature: "sig-1"), anchorPage: 3)
         }
 
         // Programmatic forward turn (keyboard ArrowRight / edge tap): isTouch = false, begin + finish.
@@ -5431,13 +5458,12 @@ final class WebViewSlideSnapshotTests: XCTestCase {
 
         // While page 3 -> 4 is settling (before SwiftUI updates slideChromeLabels),
         // chain a swipe forward (4 -> 5) and verify outgoing shows page 4 (21%) and incoming shows page 5 (22%)!
-        // Also verify pre-slide visible top labels remain visible on BOTH sheets during forward slides
-        // and chained swipes even if SwiftUI updates slideChromeLabels to hidden mid-slide.
+        // Page 3 owns the visible header. Pages 4 and 5 have hidden navigation,
+        // including when page 4 becomes the next outgoing card.
         XCTAssertFalse(overlay.overSheetView.topPrimaryLabel.isHidden)
         XCTAssertEqual(overlay.overSheetView.topPrimaryLabel.text, "Test Book")
-        XCTAssertFalse(overlay.underSheetView.topPrimaryLabel.isHidden)
-        XCTAssertEqual(overlay.underSheetView.topPrimaryLabel.text, "Test Book")
-        XCTAssertEqual(overlay.underSheetView.topSecondaryLabel.text, "4 pages left in chapter")
+        XCTAssertTrue(overlay.underSheetView.topPrimaryLabel.isHidden)
+        XCTAssertTrue(overlay.underSheetView.topSecondaryLabel.isHidden)
 
         host.slideChromeLabels = EBookSlideChromeLabels(
             bookTitleLabel: "Test Book",
@@ -5454,17 +5480,15 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         )
         beginEligibleSlideTouch(tracker, coordinator, host.webView, x: 200, y: 300, timeMs: 100, startUptime: 20.0)
         tracker.moveSyntheticTouchForTesting(x: 190, y: 300, timeMs: 108, nowUptime: 20.008)
-        XCTAssertFalse(overlay.overSheetView.topPrimaryLabel.isHidden)
-        XCTAssertEqual(overlay.overSheetView.topPrimaryLabel.text, "Test Book")
-        XCTAssertEqual(overlay.overSheetView.topSecondaryLabel.text, "4 pages left in chapter")
+        XCTAssertTrue(overlay.overSheetView.topPrimaryLabel.isHidden)
+        XCTAssertTrue(overlay.overSheetView.topSecondaryLabel.isHidden)
         XCTAssertEqual(overlay.overSheetView.bottomPercentLabel.text, "21%")
-        XCTAssertFalse(overlay.underSheetView.topPrimaryLabel.isHidden)
-        XCTAssertEqual(overlay.underSheetView.topPrimaryLabel.text, "Test Book")
-        XCTAssertEqual(overlay.underSheetView.topSecondaryLabel.text, "3 pages left in chapter")
+        XCTAssertTrue(overlay.underSheetView.topPrimaryLabel.isHidden)
+        XCTAssertTrue(overlay.underSheetView.topSecondaryLabel.isHidden)
         XCTAssertEqual(overlay.underSheetView.bottomPercentLabel.text, "22%")
     }
 
-    func testChromeLabelsMaintainPreSlideVisibilityAcrossDirectionsAndCrossChapter() {
+    func testChromeLabelsFollowEachSheetAcrossDirectionsAndCrossChapter() {
         let visibleChrome = EBookSlideChromeLabels(
             bookTitleLabel: "Test Book",
             pagesLeftLabel: "5 pages left in chapter",
@@ -5489,8 +5513,8 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             isCurrentSheet: false,
             direction: 1
         )
-        XCTAssertEqual(forwardNeighbor.topPrimaryText, "Test Book")
-        XCTAssertEqual(forwardNeighbor.topSecondaryText, "4 pages left in chapter")
+        XCTAssertEqual(forwardNeighbor.topPrimaryText, "")
+        XCTAssertEqual(forwardNeighbor.topSecondaryText, "")
         XCTAssertEqual(forwardNeighbor.bottomPercentText, "21%")
 
         let crossChapterForward = visibleChrome.resolvedLabels(
@@ -5504,7 +5528,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             isCurrentSheet: false,
             direction: 1
         )
-        XCTAssertEqual(crossChapterForward.topPrimaryText, "Test Book")
+        XCTAssertEqual(crossChapterForward.topPrimaryText, "")
         XCTAssertEqual(crossChapterForward.topSecondaryText, "")
         XCTAssertEqual(crossChapterForward.bottomPercentText, "21%")
 
@@ -5514,7 +5538,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             sectionIndex: 1,
             totalSectionPages: 10,
             hasNextSection: true,
-            navHidden: true,
+            navHidden: false,
             kind: .crossChapter,
             isCurrentSheet: false,
             direction: -1
@@ -5547,8 +5571,8 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             isCurrentSheet: false,
             direction: -1
         )
-        XCTAssertEqual(backwardNeighborWhenHidden.topPrimaryText, "")
-        XCTAssertEqual(backwardNeighborWhenHidden.topSecondaryText, "")
+        XCTAssertEqual(backwardNeighborWhenHidden.topPrimaryText, "Test Book")
+        XCTAssertEqual(backwardNeighborWhenHidden.topSecondaryText, "6 pages left in chapter")
         XCTAssertEqual(backwardNeighborWhenHidden.bottomPercentText, "19%")
     }
 
@@ -5614,6 +5638,41 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         // Hidden again once the slide ends.
         overlay.hideSlideLayers()
         XCTAssertTrue(overlay.edgeShadowView.isHidden)
+    }
+
+    @MainActor
+    func testEndcapMovesOnlyTheLastPageButtonAndRejectsLateMotion() {
+        let host = MockSlideHost()
+        let container = UIView(frame: host.webView.frame)
+        container.addSubview(host.webView)
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(host: host,
+            overlayView: SlideTransitionOverlayView(frame: container.bounds), touchTracker: tracker)
+        defer { coordinator.teardown() }
+        host.slideChromeLabels = EBookSlideChromeLabels(bookTitleLabel: "Book", pagesLeftLabel: "",
+            showsTopLabels: true, showsPagesLeft: false, allowsTopLabelsWhenNavVisible: true,
+            usesPhoneTopLayout: true, bottomPercentText: "100%", currentPageNumber: 10,
+            totalBookPages: 10, topInset: 59, bottomPadding: 73, showsMarkReadButton: true)
+        var motion: [String: Any] = ["action": "endcapSlide", "documentStartedAtMs": 10,
+            "seq": 5, "direction": 1, "packageURL": "book", "phase": "moving",
+            "chapterOffsetX": -260, "endcapOffsetX": 30]
+        coordinator.handleMessage(motion, webView: host.webView)
+        XCTAssertEqual(coordinator.endcapChrome?.chapter.frame.minX, -260)
+        XCTAssertEqual(coordinator.endcapChrome?.chapter.appliedLabels?.showsMarkReadButton, true)
+        XCTAssertEqual(coordinator.endcapChrome?.endcap.appliedLabels?.showsMarkReadButton, false)
+        XCTAssertEqual(coordinator.endcapChrome?.endcap.bottomPercentLabel.text, "100%")
+        motion["phase"] = "settled"
+        motion["endcapVisible"] = true
+        coordinator.handleMessage(motion, webView: host.webView)
+        motion["phase"] = "moving"
+        coordinator.handleMessage(motion, webView: host.webView)
+        XCTAssertNil(coordinator.endcapChrome)
+        motion["seq"] = 6
+        motion["direction"] = -1
+        coordinator.handleMessage(motion, webView: host.webView)
+        XCTAssertEqual(coordinator.endcapChrome?.chapter.appliedLabels?.showsMarkReadButton, true)
+        coordinator.resetForWebViewChange(reason: "test")
+        XCTAssertEqual(host.slideTransitionActiveEvents, [true, false, true, false])
     }
 
     @MainActor
@@ -5713,12 +5772,13 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         overlay.layoutIfNeeded()
         XCTAssertFalse(overlay.overSheetView.markReadContainerView.isHidden)
         XCTAssertFalse(overlay.underSheetView.markReadContainerView.isHidden)
-        XCTAssertEqual(overlay.overSheetView.markReadCircleView.frame.width, 23, accuracy: 0.5)
-        XCTAssertEqual(overlay.underSheetView.markReadCircleView.frame.width, 31, accuracy: 0.5)
+        XCTAssertEqual(overlay.overSheetView.markReadFace?.diameter, 33)
+        XCTAssertEqual(overlay.underSheetView.markReadFace?.diameter, 37)
 
         let sheet = overlay.underSheetView
-        let icon = sheet.markReadGlassView == nil ? sheet.markReadIconView : sheet.markReadGlassIconView
-        XCTAssertEqual(icon.tintColor, sheet.bottomPercentLabel.textColor)
+        XCTAssertEqual(sheet.markReadFace?.navigationHidden, true)
+        XCTAssertEqual(EBookMarkReadFace(isRead: false, navigationHidden: false).diameter, 43)
+        XCTAssertEqual(sheet.markReadContainerView.frame.width, 43)
         XCTAssertEqual(sheet.markReadContainerView.alpha, 1)
 
         // Updating neighbor labels dynamically reflects newly-discovered read state.
@@ -5736,7 +5796,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         )
         overlay.updateNeighborChromeLabels(incomingRead, direction: 1)
         overlay.layoutIfNeeded()
-        XCTAssertEqual(overlay.underSheetView.markReadCircleView.frame.width, 23, accuracy: 0.5)
+        XCTAssertEqual(overlay.underSheetView.markReadFace?.diameter, 33)
         overlay.hideSlideLayers()
     }
 
@@ -6381,7 +6441,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         ], webView: web)
         for page in 3...4 {
             coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(
-                context: context, pageIndex: page, capturedNavHidden: page == 4, trackingSignature: "stable"
+                context: context, pageIndex: page, capturedNavHidden: false, trackingSignature: "stable"
             ), anchorPage: 3)
         }
         var sawCommit = false

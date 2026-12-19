@@ -78,6 +78,33 @@ public struct EBookSlideCornerRadii: Equatable, Hashable, Sendable {
     }
 }
 
+public struct EBookMarkReadFaceAppearance: Equatable {
+    public static let percentLabelColor = Color.secondary
+
+    public let usesNativeGlassVisibleStyle: Bool
+    public let showsCustomDropShadow: Bool
+    public let unreadCheckmarkColor: Color
+
+    public static func resolve(
+        supportsLiquidGlass: Bool,
+        isRead: Bool,
+        isPressed: Bool,
+        isNavigationHidden: Bool
+    ) -> Self {
+        let usesMarkedReadAppearance = isRead || isPressed
+        let usesNativeGlassVisibleStyle = supportsLiquidGlass
+            && !isRead
+            && !isNavigationHidden
+        let showsCustomDropShadow = !usesMarkedReadAppearance
+            && !supportsLiquidGlass
+        return Self(
+            usesNativeGlassVisibleStyle: usesNativeGlassVisibleStyle,
+            showsCustomDropShadow: showsCustomDropShadow,
+            unreadCheckmarkColor: isNavigationHidden ? percentLabelColor : .primary
+        )
+    }
+}
+
 public struct EBookSlideSheetLabels: Equatable, Sendable {
     public let topPrimaryText: String
     public let topSecondaryText: String
@@ -254,9 +281,10 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
             }
             return bottomPercentText
         }()
-        // Preserve whatever top/bottom label visibility was active just before the slide
-        // started across both outgoing and incoming sheets.
-        let showTop = showsTopLabels
+        // The anchor owns the live visibility. Chained outgoing sheets and
+        // destinations use their own navigation state, even on a reversal.
+        let isLiveAnchor = isCurrentSheet && pageDelta == 0
+        let showTop = isLiveAnchor ? showsTopLabels : allowsTopLabelsWhenNavVisible && !navHidden
         if kind == .crossChapter && !isCurrentSheet {
             let showCrossChapterTitle = showTop && usesPhoneTopLayout && !bookTitleLabel.isEmpty
             return EBookSlideSheetLabels(
@@ -292,9 +320,7 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
                 if isSheetRead {
                     return ""
                 }
-                let allowsPagesLeftOnUnreadSheet = showsPagesLeft
-                    || (pageIsReadOverride == false && currentPageIsRead && !pagesLeftLabel.isEmpty)
-                if !allowsPagesLeftOnUnreadSheet {
+                if isLiveAnchor && !showsPagesLeft {
                     return ""
                 }
             }
@@ -1294,6 +1320,7 @@ public struct EBookSlideSnapshotRingBuffer<Image> {
     public func missingWindowTargets(
         currentPage: Int,
         context: EBookSlideSnapshotContext,
+        liveNavHidden: Bool? = nil,
         preferredDirection: Int = 1,
         directionStreak: Int = 2,
         maxNeighbors: Int = defaultMaxNeighborSnapshots,
@@ -1350,15 +1377,18 @@ public struct EBookSlideSnapshotRingBuffer<Image> {
         for item in offsets {
             let pageIndex = currentPage + item.offset
             guard Self.isValidReadablePage(pageIndex, totalPages: context.totalPages) else { continue }
+            // A card carries the source page's highlight paint until it lands.
+            // Farther pages anticipate the source of a continued swipe streak.
+            let paintHidden = item.immediate ? (liveNavHidden ?? item.navHidden) : item.navHidden
             if matchingEntry(
                 forPage: pageIndex,
                 context: context,
-                requiredNavHidden: item.navHidden,
+                requiredNavHidden: paintHidden,
                 requiredTrackingSignature: requiredTrackingSignature
             ) == nil {
                 let target = WindowHarvestTarget(
                     pageIndex: pageIndex,
-                    simulatedNavHidden: item.navHidden,
+                    simulatedNavHidden: paintHidden,
                     isImmediateNeighbor: item.immediate
                 )
                 if matchingEntry(
@@ -1609,6 +1639,55 @@ internal extension UIColor {
 }
 
 @MainActor
+public struct EBookMarkReadFace: View {
+    public nonisolated static let controlSize: CGFloat = 43
+    public let isRead: Bool
+    public let navigationHidden: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    public init(isRead: Bool, navigationHidden: Bool) {
+        self.isRead = isRead
+        self.navigationHidden = navigationHidden
+    }
+
+    public var diameter: CGFloat {
+        Self.controlSize - (isRead ? 10 : navigationHidden ? 6 : 0)
+    }
+
+    public var body: some View {
+        let appearance = EBookMarkReadFaceAppearance.resolve(
+            supportsLiquidGlass: {
+                if #available(iOS 26, *) { return true }
+                return false
+            }(),
+            isRead: isRead, isPressed: false, isNavigationHidden: navigationHidden
+        )
+        let icon = Image(systemName: "checkmark")
+            .font(.system(size: 21, weight: isRead ? .semibold : .medium))
+            .foregroundStyle(isRead ? Color.white : appearance.unreadCheckmarkColor)
+            .frame(width: Self.controlSize, height: Self.controlSize)
+        Group {
+            if #available(iOS 26, *), !isRead {
+                icon.glassEffect(.regular.interactive(), in: Circle())
+            } else {
+                icon.background {
+                    Circle()
+                        .fill(isRead ? Color(red: 0.188, green: 0.553, blue: 0.376) : Color.clear)
+                        .overlay {
+                            Circle().stroke(Color.white.opacity(!isRead && colorScheme == .dark
+                                ? (navigationHidden ? 0.15 : 0.075) : 0), lineWidth: 1)
+                        }
+                }
+                .shadow(color: .black.opacity(appearance.showsCustomDropShadow ? (navigationHidden ? 0.109 : 0.141) : 0),
+                        radius: navigationHidden ? 4.6 : 8.8, y: navigationHidden ? 2.55 : 3.3)
+            }
+        }
+        .scaleEffect(diameter / Self.controlSize)
+        .frame(width: Self.controlSize, height: Self.controlSize)
+    }
+}
+
+@MainActor
 internal final class SlideSheetLayerView: UIView {
     let paperView = UIView()
     let imageView = UIImageView()
@@ -1616,10 +1695,10 @@ internal final class SlideSheetLayerView: UIView {
     let topSecondaryLabel = UILabel()
     let bottomPercentLabel = UILabel()
     let markReadContainerView = UIView()
-    let markReadCircleView = UIView()
-    let markReadIconView = UIImageView()
-    let markReadGlassView: UIVisualEffectView?
-    let markReadGlassIconView = UIImageView()
+    // Use the live SwiftUI face here too. Approximating a large glass
+    // button with a UIKit lens changed both scale and tint at handoff.
+    private var markReadHost: UIHostingController<EBookMarkReadFace>?
+    var markReadFace: EBookMarkReadFace? { markReadHost?.rootView }
     let liftView = UIView()
     let shadeView = UIView()
     private var fallbackSnapshotView: UIView?
@@ -1628,18 +1707,6 @@ internal final class SlideSheetLayerView: UIView {
     private(set) var appliedLabels: EBookSlideSheetLabels?
 
     override init(frame: CGRect) {
-        if #available(iOS 26.0, *) {
-            let glassEffect = UIGlassEffect(style: .regular)
-            glassEffect.isInteractive = false
-            let glassView = UIVisualEffectView(effect: glassEffect)
-            glassView.isUserInteractionEnabled = false
-            glassView.isHidden = true
-            glassView.cornerConfiguration = .capsule()
-            glassView.layer.allowsGroupOpacity = false
-            markReadGlassView = glassView
-        } else {
-            markReadGlassView = nil
-        }
         super.init(frame: frame)
         isUserInteractionEnabled = false
         isOpaque = true
@@ -1673,18 +1740,7 @@ internal final class SlideSheetLayerView: UIView {
         markReadContainerView.isUserInteractionEnabled = false
         markReadContainerView.isHidden = true
         markReadContainerView.layer.allowsGroupOpacity = false
-        markReadCircleView.isUserInteractionEnabled = false
-        markReadCircleView.layer.masksToBounds = true
-        markReadIconView.isUserInteractionEnabled = false
-        markReadIconView.contentMode = .scaleAspectFit
-        markReadCircleView.addSubview(markReadIconView)
-        markReadContainerView.addSubview(markReadCircleView)
-        if let markReadGlassView {
-            markReadGlassIconView.isUserInteractionEnabled = false
-            markReadGlassIconView.contentMode = .scaleAspectFit
-            markReadGlassView.contentView.addSubview(markReadGlassIconView)
-            markReadContainerView.addSubview(markReadGlassView)
-        }
+        markReadContainerView.accessibilityElementsHidden = true
 
         liftView.isUserInteractionEnabled = false
         liftView.backgroundColor = .white
@@ -1699,9 +1755,10 @@ internal final class SlideSheetLayerView: UIView {
         addSubview(topPrimaryLabel)
         addSubview(topSecondaryLabel)
         addSubview(bottomPercentLabel)
-        addSubview(markReadContainerView)
         addSubview(liftView)
         addSubview(shadeView)
+        // Paper lighting must never change the read indicator's green.
+        addSubview(markReadContainerView)
     }
 
     required init?(coder: NSCoder) {
@@ -1739,38 +1796,12 @@ internal final class SlideSheetLayerView: UIView {
             bottomPercentLabel.frame = CGRect(x: percentX, y: percentY, width: percentWidth, height: percentHeight)
         }
         if labels.showsMarkReadButton {
-            let controlSize: CGFloat = 43
-            let containerX = (bounds.width - controlSize) * 0.5
-            let containerY = bounds.height - labels.markReadBottomPadding - controlSize
-            markReadContainerView.frame = CGRect(x: containerX, y: containerY, width: controlSize, height: controlSize)
-            let circleSize: CGFloat = labels.markReadIsRead
-                ? 23
-                : (labels.markReadNavHidden ? 31 : 43)
-            let circleOffset = (controlSize - circleSize) * 0.5
-            markReadCircleView.frame = CGRect(x: circleOffset, y: circleOffset, width: circleSize, height: circleSize)
-            markReadCircleView.layer.cornerRadius = circleSize * 0.5
-            let iconSize: CGFloat = max(8, 17 * (circleSize / controlSize))
-            let iconOffset = (circleSize - iconSize) * 0.5
-            markReadIconView.frame = CGRect(x: iconOffset, y: iconOffset, width: iconSize, height: iconSize)
-            if let markReadGlassView {
-                // Match SwiftUI `.buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large).scaleEffect(unreadScale)`:
-                // lay out the Liquid Glass lens at native large control size (44pt) and scale around center.
-                let glassControlSize: CGFloat = 44
-                let unreadControlSize: CGFloat = labels.markReadNavHidden ? 31 : controlSize
-                let unreadScale = unreadControlSize / controlSize
-                markReadGlassView.transform = .identity
-                markReadGlassView.bounds = CGRect(x: 0, y: 0, width: glassControlSize, height: glassControlSize)
-                markReadGlassView.center = CGPoint(x: controlSize * 0.5, y: controlSize * 0.5)
-                let glassIconSize: CGFloat = 17
-                let glassIconOffset = (glassControlSize - glassIconSize) * 0.5
-                markReadGlassIconView.frame = CGRect(
-                    x: glassIconOffset,
-                    y: glassIconOffset,
-                    width: glassIconSize,
-                    height: glassIconSize
-                )
-                markReadGlassView.transform = CGAffineTransform(scaleX: unreadScale, y: unreadScale)
-            }
+            let size = EBookMarkReadFace.controlSize
+            markReadContainerView.frame = CGRect(
+                x: bounds.midX - size / 2, y: bounds.height - labels.markReadBottomPadding - size,
+                width: size, height: size
+            )
+            markReadHost?.view.frame = markReadContainerView.bounds
         }
     }
 
@@ -1786,46 +1817,17 @@ internal final class SlideSheetLayerView: UIView {
             bottomPercentLabel.isHidden = normalized.bottomPercentText.isEmpty
             markReadContainerView.isHidden = !normalized.showsMarkReadButton
             if normalized.showsMarkReadButton {
-                let symbolWeight: UIImage.SymbolWeight = normalized.markReadIsRead ? .semibold : .medium
-                let config = UIImage.SymbolConfiguration(pointSize: 15, weight: symbolWeight)
-                markReadIconView.image = UIImage(systemName: "checkmark", withConfiguration: config)
-                if normalized.markReadIsRead {
-                    markReadGlassView?.isHidden = true
-                    markReadCircleView.isHidden = false
-                    markReadCircleView.backgroundColor = UIColor(red: 0.188, green: 0.553, blue: 0.376, alpha: 1.0)
-                    markReadCircleView.layer.borderWidth = 0
-                    markReadCircleView.layer.borderColor = nil
-                    markReadIconView.tintColor = .white
-                    markReadContainerView.alpha = 1.0
+                let face = EBookMarkReadFace(isRead: normalized.markReadIsRead, navigationHidden: normalized.markReadNavHidden)
+                if let markReadHost {
+                    markReadHost.rootView = face
                 } else {
-                    let isDark = normalized.isDarkMode
-                    let isHidden = normalized.markReadNavHidden
-                    if let markReadGlassView {
-                        markReadCircleView.isHidden = true
-                        markReadGlassView.isHidden = false
-                        markReadGlassView.overrideUserInterfaceStyle = isDark ? .dark : .light
-                        let glassConfig = UIImage.SymbolConfiguration(textStyle: .body)
-                            .applying(UIImage.SymbolConfiguration(weight: .medium))
-                        markReadGlassIconView.image = UIImage(systemName: "checkmark", withConfiguration: glassConfig)
-                        markReadGlassIconView.tintColor = isHidden
-                            ? bottomPercentLabel.textColor
-                            : .label
-                    } else {
-                        markReadCircleView.isHidden = false
-                        markReadCircleView.backgroundColor = .clear
-                        markReadCircleView.layer.borderWidth = 1.0
-                        markReadCircleView.layer.borderColor = UIColor(
-                            white: 0.65,
-                            alpha: isHidden ? 0.35 : 0.65
-                        ).cgColor
-                        markReadIconView.tintColor = isHidden
-                            ? bottomPercentLabel.textColor
-                            : (isDark ? UIColor(white: 1.0, alpha: 0.92) : UIColor(white: 0.0, alpha: 0.85))
-                    }
-                    markReadContainerView.alpha = 1.0
+                    let host = UIHostingController(rootView: face)
+                    host.view.backgroundColor = .clear
+                    host.view.isUserInteractionEnabled = false
+                    markReadContainerView.addSubview(host.view)
+                    markReadHost = host
                 }
-            } else {
-                markReadGlassView?.isHidden = true
+                markReadHost?.overrideUserInterfaceStyle = normalized.isDarkMode ? .dark : .light
             }
             layoutChromeLabels()
         } else {
@@ -1836,7 +1838,6 @@ internal final class SlideSheetLayerView: UIView {
             bottomPercentLabel.text = nil
             bottomPercentLabel.isHidden = true
             markReadContainerView.isHidden = true
-            markReadGlassView?.isHidden = true
         }
     }
 
@@ -1925,6 +1926,45 @@ internal final class SlideSheetLayerView: UIView {
             imageView.image = nil
             imageView.isHidden = true
         }
+    }
+}
+
+// The endcap is a live HTML surface outside the publication. Only move
+// its native chrome here. The paginator still owns the gesture and commit.
+@MainActor
+final class EBookEndcapChromeView: UIView {
+    let chapter = SlideSheetLayerView()
+    let endcap = SlideSheetLayerView()
+    private let exposed = UIView()
+
+    init(frame: CGRect, labels: EBookSlideSheetLabels) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        accessibilityElementsHidden = true
+        clipsToBounds = true
+        exposed.clipsToBounds = true
+        addSubview(exposed)
+        exposed.addSubview(endcap)
+        addSubview(chapter)
+        for sheet in [chapter, endcap] {
+            sheet.isOpaque = false
+            sheet.setTransparentForLiveWebView(true)
+            sheet.frame = bounds
+        }
+        chapter.applyLabels(labels)
+        endcap.applyLabels(.init(bottomPercentText: labels.bottomPercentText, bottomPadding: labels.bottomPadding))
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func move(chapterX: CGFloat, endcapX: CGFloat, shade: CGFloat) {
+        chapter.frame.origin.x = chapterX
+        // Both views are transparent. Clip the lower percentage to the
+        // uncovered part of the page so it never bleeds through the book.
+        exposed.frame = CGRect(x: chapterX > 0 ? 0 : bounds.width + chapterX, y: 0,
+                               width: abs(chapterX), height: bounds.height)
+        endcap.frame.origin.x = endcapX - exposed.frame.minX
+        endcap.alpha = 1 - min(1, max(0, shade))
     }
 }
 
@@ -4195,6 +4235,69 @@ final class EBookNativeSlideCoordinator {
     private var pendingForceStateSyncHarvest = false
     private var pendingRescheduleAfterActiveSession = false
     private var lastCoverLockedAt: CFTimeInterval = 0
+#if os(iOS)
+    private var endcapDocument: Double = 0
+    private var endcapSequence = -1
+    private var endcapChapterLabels: EBookSlideSheetLabels?
+    private(set) var endcapChrome: EBookEndcapChromeView?
+
+    private func clearEndcapChrome(reset: Bool) {
+        let wasMoving = endcapChrome != nil
+        endcapChrome?.removeFromSuperview()
+        endcapChrome = nil
+        if reset {
+            endcapSequence = -1
+            endcapDocument = 0
+            endcapChapterLabels = nil
+        }
+        if wasMoving && activeSession == nil { setSlideTransitionActivePublished(false) }
+    }
+
+    private func handleEndcapSlide(_ body: [String: Any], in webView: EnhancedWKWebView) {
+        guard webView === host?.webView, activeSession == nil,
+              let document = (body["documentStartedAtMs"] as? NSNumber)?.doubleValue,
+              document.isFinite, document >= endcapDocument,
+              let sequence = (body["seq"] as? NSNumber)?.intValue,
+              let package = body["packageURL"] as? String,
+              knownState == nil || knownState?.context.packageURL == package else { return }
+        if document > endcapDocument {
+            clearEndcapChrome(reset: true)
+            endcapDocument = document
+        }
+        if body["phase"] as? String == "settled" {
+            guard sequence == endcapSequence else { return }
+            clearEndcapChrome(reset: false)
+            if body["endcapVisible"] as? Bool != true { endcapChapterLabels = nil }
+            return
+        }
+        guard body["phase"] as? String == "moving",
+              sequence > endcapSequence || (sequence == endcapSequence && endcapChrome != nil),
+              let chapterX = (body["chapterOffsetX"] as? NSNumber)?.doubleValue, chapterX.isFinite,
+              let endcapX = (body["endcapOffsetX"] as? NSNumber)?.doubleValue, endcapX.isFinite,
+              let container = webView.superview else { return }
+        if sequence > endcapSequence {
+            guard let chrome = host?.slideChromeLabels else { return }
+            let page = knownState?.pageIndex ?? 1
+            if body["direction"] as? Int == 1 || endcapChapterLabels == nil {
+                endcapChapterLabels = chrome.resolvedLabels(
+                    forPage: page, sourcePage: page, sectionIndex: knownState?.context.sectionIndex ?? 0,
+                    totalSectionPages: knownState?.context.totalPages ?? 3, hasNextSection: false,
+                    navHidden: knownState?.liveNavHidden ?? !chrome.showsTopLabels,
+                    kind: .sameSection, isCurrentSheet: true
+                )
+            }
+            guard let labels = endcapChapterLabels else { return }
+            endcapSequence = sequence
+            endcapChrome?.removeFromSuperview()
+            let overlay = EBookEndcapChromeView(frame: webView.frame, labels: labels)
+            container.insertSubview(overlay, aboveSubview: webView)
+            endcapChrome = overlay
+            setSlideTransitionActivePublished(true)
+        }
+        endcapChrome?.move(chapterX: CGFloat(chapterX), endcapX: CGFloat(endcapX),
+                           shade: CGFloat((body["endcapShade"] as? NSNumber)?.doubleValue ?? 0))
+    }
+#endif
     private var isSlideTransitionActivePublished = false
     private var chromeLabelsAnchor: (chrome: EBookSlideChromeLabels, sectionIndex: Int, pageIndex: Int)?
     private var pageReadStatesByPage: [Int: Bool] = [:]
@@ -4270,7 +4373,16 @@ final class EBookNativeSlideCoordinator {
         overlayView.updateNeighborChromeLabels(neighborLabels, direction: session.direction)
     }
 
+    private var pendingHighlightTransition: Int?
+
     private func setSlideTransitionActivePublished(_ active: Bool) {
+#if os(iOS)
+        if !active && endcapChrome != nil { return }
+#endif
+        if !active, let token = pendingHighlightTransition {
+            pendingHighlightTransition = nil
+            host?.webView.evaluateJavaScript("window.reader?.revealNativeSlideHighlights?.(\(token))", completionHandler: nil)
+        }
         guard isSlideTransitionActivePublished != active else { return }
         isSlideTransitionActivePublished = active
         host?.notifySlideTransitionActiveChanged(active)
@@ -4763,6 +4875,10 @@ final class EBookNativeSlideCoordinator {
     }
 
     func resetForWebViewChange(reason: String) {
+        pendingHighlightTransition = nil
+#if os(iOS)
+        clearEndcapChrome(reset: true)
+#endif
         cancelChapterPreparation()
         stopDisplayLink()
         cancelIdleHarvest()
@@ -4839,10 +4955,16 @@ final class EBookNativeSlideCoordinator {
         updatedLiveNavHidden: Bool? = nil
     ) {
         Self.trace("invalidate reason=\(reason) resched=\(rescheduleHarvest) active=\(activeSession != nil) inFlight=\(inFlightJSCommitTask != nil) cached=[\(ringBuffer.cachedPagesSummaryForTrace)]")
+#if os(iOS)
+        if reason == "close" || reason == "destroy" || reason == "pageTurnStyleInstant" {
+            clearEndcapChrome(reset: true)
+        } else if reason == "viewportResize" || reason == "viewDidDisappear" {
+            clearEndcapChrome(reset: false)
+        }
+#endif
         if reason == "navHiddenChanged" {
-            // Toggling the navigation bar only changes stationary `current`'s liveNavHidden;
-            // cached forward (+1…+N, navHidden = true) and backward (-1…-M, navHidden = false)
-            // neighbors remain valid and must not be purged.
+            // Invalidate the current image immediately. Neighbor images
+            // remain usable as fallbacks until the new paint is captured.
             guard activeSession == nil, inFlightJSCommitTask == nil, pendingChainedCommit == nil else {
                 pendingCurrentInvalidationAfterActiveSession = true
                 pendingCurrentInvalidationPageIndex = knownState?.pageIndex
@@ -4964,6 +5086,8 @@ final class EBookNativeSlideCoordinator {
         guard let action = body["action"] as? String else { return }
         switch action {
 #if os(iOS)
+        case "endcapSlide":
+            handleEndcapSlide(body, in: webView)
         case "touchTarget":
             handleTouchTarget(body, webView: webView)
 #endif
@@ -5412,9 +5536,10 @@ final class EBookNativeSlideCoordinator {
         let currentImage = currentResolution.image
         let currentFallbackView = currentResolution.fallbackView
 
+        let sourceNavHidden = matchingKnownState?.liveNavHidden ?? knownState?.liveNavHidden ?? false
         let neighborResolution = resolveNeighborSnapshot(
             forPage: targetPage,
-            direction: direction,
+            sourceNavHidden: sourceNavHidden,
             kind: kind,
             context: lookupContext,
             requiredTrackingSignature: matchingKnownState?.trackingSignature
@@ -5476,7 +5601,7 @@ final class EBookNativeSlideCoordinator {
             cachedSettleTrackingSignature: currentMatchesExactTracking && neighborResolution.isExactMatch
                 ? matchingKnownState?.trackingSignature : nil,
             commitContext: lookupContext,
-            sourceNavHidden: matchingKnownState?.liveNavHidden ?? knownState?.liveNavHidden ?? false,
+            sourceNavHidden: sourceNavHidden,
             sourceImage: currentImage,
             destinationImage: neighborImage
         )
@@ -5491,7 +5616,7 @@ final class EBookNativeSlideCoordinator {
         let needsOnDemandNeighbor: Bool = !touchOwned
             && initialProgress <= 0.01
             && kind == .sameSection
-            && neighborImage == nil
+            && !neighborResolution.isExactMatch
             && EBookSlideSnapshotRingBuffer<WebViewSnapshotPlatformImage>.isValidReadablePage(targetPage, totalPages: totalPages)
 
         if (needsOnDemandCurrent || needsOnDemandNeighbor),
@@ -5529,7 +5654,6 @@ final class EBookNativeSlideCoordinator {
                 var resolvedNeighbor = neighborImage
                 var startedOnDemandPeek = false
                 if needsOnDemandNeighbor,
-                   resolvedNeighbor == nil,
                    let curtain = resolvedCurrent,
                    self.pendingPeekRestoreTask == nil {
                     if self.harvestGate.isHarvesting && !self.harvestGate.isPeekActive {
@@ -5556,7 +5680,7 @@ final class EBookNativeSlideCoordinator {
                                 """,
                                 arguments: [
                                     "page": targetPage,
-                                    "simulatedNavHidden": direction > 0,
+                                    "simulatedNavHidden": sourceNavHidden,
                                 ],
                                 in: webView
                             ) as? [String: Any]
@@ -5586,7 +5710,7 @@ final class EBookNativeSlideCoordinator {
                                         let key = EBookSlideSnapshotCacheKey(
                                             context: ctx,
                                             pageIndex: targetPage,
-                                            capturedNavHidden: direction > 0,
+                                            capturedNavHidden: sourceNavHidden,
                                             trackingSignature: self.knownState?.trackingSignature ?? ""
                                         )
                                         _ = self.storeInRingBuffer(snapped, for: key, in: slot)
@@ -5966,7 +6090,7 @@ final class EBookNativeSlideCoordinator {
 
     internal func resolveNeighborSnapshot(
         forPage targetPage: Int,
-        direction: Int,
+        sourceNavHidden: Bool,
         kind: EBookSlideKind,
         context: EBookSlideSnapshotContext?,
         requiredTrackingSignature: String?
@@ -5974,11 +6098,10 @@ final class EBookNativeSlideCoordinator {
         guard kind == .sameSection, let ctx = context else {
             return (nil, false)
         }
-        let expectedNavHidden = direction > 0
         if let exact = ringBuffer.matchingEntry(
             forPage: targetPage,
             context: ctx,
-            requiredNavHidden: expectedNavHidden,
+            requiredNavHidden: sourceNavHidden,
             requiredTrackingSignature: requiredTrackingSignature
         )?.image {
             return (exact, true)
@@ -5986,7 +6109,7 @@ final class EBookNativeSlideCoordinator {
         let fallback = ringBuffer.matchingEntry(
             forPage: targetPage,
             context: ctx,
-            requiredNavHidden: expectedNavHidden
+            requiredNavHidden: sourceNavHidden
         )?.image ?? ringBuffer.matchingEntry(forPage: targetPage, context: ctx)?.image
         return (fallback, false)
     }
@@ -6015,6 +6138,8 @@ final class EBookNativeSlideCoordinator {
         curtainFallback: WebViewSnapshotPlatformImage?,
         webView: EnhancedWKWebView
     ) {
+        guard let session = activeSession, session.seq == seq else { return }
+        let sourceNavHidden = session.sourceNavHidden
         cancelPendingPeekRestore(hideCurtain: true)
         if harvestGate.isHarvesting || harvestGate.isPeekActive {
             _ = harvestGate.cancelForInvalidation()
@@ -6089,12 +6214,13 @@ final class EBookNativeSlideCoordinator {
                     return await window.reader.beginLiveSlideMissJump({
                         seq: seq,
                         page: page,
-                        simulatedNavHidden: true
+                        simulatedNavHidden: simulatedNavHidden
                     });
                     """,
                     arguments: [
                         "seq": seq,
                         "page": targetPage,
+                        "simulatedNavHidden": sourceNavHidden,
                     ],
                     in: webView
                 ) as? [String: Any]
@@ -6125,7 +6251,7 @@ final class EBookNativeSlideCoordinator {
                    let fallback = self.ringBuffer.matchingEntry(
                        forPage: targetPage,
                        context: ctx,
-                       requiredNavHidden: true
+                       requiredNavHidden: sourceNavHidden
                    )?.image ?? self.ringBuffer.matchingEntry(forPage: targetPage, context: ctx)?.image {
                     if var currentSession = self.activeSession, currentSession.seq == seq {
                         currentSession.destinationImage = fallback
@@ -6165,6 +6291,8 @@ final class EBookNativeSlideCoordinator {
         curtainFallback: WebViewSnapshotPlatformImage?,
         webView: EnhancedWKWebView
     ) {
+        guard let session = activeSession, session.seq == seq else { return }
+        let sourceNavHidden = session.sourceNavHidden
         let restoreToAwait = pendingPeekRestoreTask
         let immediatePeekToken: UInt64?
         let preemptedActivePeekImmediately: Bool
@@ -6267,7 +6395,7 @@ final class EBookNativeSlideCoordinator {
                 """,
                 arguments: [
                     "page": targetPage,
-                    "simulatedNavHidden": direction > 0,
+                    "simulatedNavHidden": sourceNavHidden,
                 ],
                 in: webView
             ) as? [String: Any]
@@ -6308,7 +6436,7 @@ final class EBookNativeSlideCoordinator {
                     let key = EBookSlideSnapshotCacheKey(
                         context: ctx,
                         pageIndex: targetPage,
-                        capturedNavHidden: direction > 0,
+                        capturedNavHidden: sourceNavHidden,
                         trackingSignature: self.knownState?.trackingSignature ?? ""
                     )
                     if let entryID = self.storeInRingBuffer(snapped, for: key, anchorPage: self.activeSession?.page) {
@@ -6711,7 +6839,7 @@ final class EBookNativeSlideCoordinator {
         let paper = resolvePaperStyle(themeBackground: themeBackground, webView: webView)
         let neighborResolution = resolveNeighborSnapshot(
             forPage: targetPage,
-            direction: direction,
+            sourceNavHidden: sourceNavHidden,
             kind: kind,
             context: context,
             requiredTrackingSignature: trackingSignature
@@ -6924,7 +7052,7 @@ final class EBookNativeSlideCoordinator {
         if restoringInterruptedHarvest {
             guard currentMatchesExactTracking, kind == .sameSection,
                   ringBuffer.matchingEntry(
-                    forPage: targetPage, context: context, requiredNavHidden: direction > 0,
+                    forPage: targetPage, context: context, requiredNavHidden: state.liveNavHidden,
                     requiredTrackingSignature: state.trackingSignature
                   ) != nil else { return false }
         }
@@ -7805,6 +7933,9 @@ final class EBookNativeSlideCoordinator {
             return
         }
 
+        if let token = (result?["highlightTransition"] as? NSNumber)?.intValue {
+            pendingHighlightTransition = token
+        }
         if let reportedTrackingSignature {
             if let deferred = pendingDeferredTrackingSignature,
                kind == .sameSection, !pendingPurgeAfterActiveSession,
@@ -7930,6 +8061,7 @@ final class EBookNativeSlideCoordinator {
         let missing = ringBuffer.missingWindowTargets(
             currentPage: state.pageIndex,
             context: state.context,
+            liveNavHidden: state.liveNavHidden,
             preferredDirection: preferredHarvestDirection,
             directionStreak: preferredHarvestDirectionStreak,
             maxNeighbors: maxNeighbors,
@@ -8245,6 +8377,7 @@ final class EBookNativeSlideCoordinator {
         return !ringBuffer.missingWindowTargets(
             currentPage: state.pageIndex,
             context: state.context,
+            liveNavHidden: state.liveNavHidden,
             preferredDirection: preferredHarvestDirection,
             directionStreak: preferredHarvestDirectionStreak,
             maxNeighbors: activeMaxNeighborSnapshots(),
@@ -8662,6 +8795,7 @@ final class EBookNativeSlideCoordinator {
         let missing = ringBuffer.missingWindowTargets(
             currentPage: currentPage,
             context: context,
+            liveNavHidden: liveNavHidden,
             preferredDirection: preferredHarvestDirection,
             directionStreak: preferredHarvestDirectionStreak,
             maxNeighbors: maxNeighbors,
@@ -8789,6 +8923,7 @@ final class EBookNativeSlideCoordinator {
             let remaining = ringBuffer.missingWindowTargets(
                 currentPage: currentPage,
                 context: context,
+                liveNavHidden: liveNavHidden,
                 preferredDirection: preferredHarvestDirection,
                 directionStreak: preferredHarvestDirectionStreak,
                 maxNeighbors: maxNeighbors,
