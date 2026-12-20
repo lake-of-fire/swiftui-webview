@@ -4146,10 +4146,14 @@ final class EBookNativeSlideCoordinator {
             return false
         }
 
-        /// True once the turn has entered an irreversible commit or covering phase
-        /// and must not be cancelled or superseded by a later gesture/message.
+        // A released turn can still be waiting for its incoming image before
+        // it enters settling. The capture now belongs to that turn, not idle work.
+        var awaitingCommittedPaint: Bool {
+            waitingForNeighborPaint && pendingFinish?.commit == true
+        }
+
         var isProtectedFromCancellation: Bool {
-            covering || jsCommitDispatched || isCommitting
+            covering || jsCommitDispatched || isCommitting || awaitingCommittedPaint
         }
 
         mutating func markAwaitingCurrentSnapshot() {
@@ -6816,8 +6820,7 @@ final class EBookNativeSlideCoordinator {
            !session.jsCommitDispatched {
             cancelOrRestoreSessionForInterruption(session)
         }
-        let activeSessionOwnsLiveJump = activeSession?.ownsLiveUnderneathJump == true
-        if !activeSessionOwnsLiveJump {
+        if activeSession?.ownsLiveUnderneathJump != true && activeSession?.awaitingCommittedPaint != true {
             interruptHarvestForSlide()
         }
     }

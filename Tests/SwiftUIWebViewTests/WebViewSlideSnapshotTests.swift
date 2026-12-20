@@ -4158,7 +4158,14 @@ final class WebViewSlideSnapshotTests: XCTestCase {
     }
 
     @MainActor
-    private func checkQuickReverseRelease(neighborNavHidden: Bool, neighborTracking: String) async {
+    func testTapDuringReversePaintDoesNotCancelTheReleasedTurn() async {
+        await checkQuickReverseRelease(neighborNavHidden: true, neighborTracking: "old", tapWhileWaiting: true)
+    }
+
+    @MainActor
+    private func checkQuickReverseRelease(
+        neighborNavHidden: Bool, neighborTracking: String, tapWhileWaiting: Bool = false
+    ) async {
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
         let host = MockSlideHost()
         window.addSubview(host.webView)
@@ -4180,11 +4187,15 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         }
         var requestedPaint: Bool?
         var allowResponse = false
+        var committedTurns = 0
         coordinator.callAsyncJSOverrideForTesting = { body, args in
             if body.contains("beginSilentSnapshotPeek") {
                 requestedPaint = args["simulatedNavHidden"] as? Bool
                 while !allowResponse && !Task.isCancelled { await Task.yield() }
                 return ["ok": false, "reason": "unavailable"]
+            }
+            if body.contains("manabiCompleteNativeSlideTurn"), args["committed"] as? Bool == true {
+                committedTurns += 1
             }
             return ["ok": true, "moved": true, "page": 2]
         }
@@ -4199,11 +4210,18 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertEqual(coordinator.activeSessionSeqForTesting, 34)
         XCTAssertEqual(abs(overlay.overSheetView.transform.tx), window.bounds.width, accuracy: 1)
         XCTAssertNotNil(overlay.overSheetView.imageView.image)
+        if tapWhileWaiting {
+            tracker.reset()
+            tracker.beginSyntheticTouchForTesting(x: 190, y: 300, timeMs: 75)
+            tracker.endSyntheticTouchForTesting(x: 190, y: 300, timeMs: 90)
+            XCTAssertEqual(coordinator.activeSessionSeqForTesting, 34)
+        }
         allowResponse = true
         for _ in 0..<80 where coordinator.activeSessionSeqForTesting != nil {
             try? await Task.sleep(nanoseconds: 5_000_000)
         }
         XCTAssertNil(coordinator.activeSessionSeqForTesting)
+        XCTAssertEqual(committedTurns, 1)
     }
 
     @MainActor
