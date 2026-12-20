@@ -3894,11 +3894,12 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         let commitStarted = expectation(description: "Page 4 commit started")
         let commitHold = AsyncStream<Void>.makeStream()
         defer { commitHold.continuation.finish() }
-        coordinator.callAsyncJSOverrideForTesting = { body, _ in
+        coordinator.callAsyncJSOverrideForTesting = { body, args in
             if body.contains("beginLiveSlideMissJump") {
                 return ["ok": true, "page": 4, "totalPages": 10]
             }
             if body.contains("manabiCompleteNativeSlideTurn(seq, committed") {
+                XCTAssertEqual(args["maxTouchStartEpochMs"] as? Double, 0)
                 commitStarted.fulfill()
                 for await _ in commitHold.stream { break }
                 return ["ok": true, "committed": true, "moved": true, "sectionIndex": 0, "pageIndex": 4,
@@ -7817,6 +7818,23 @@ final class WebViewSlideSnapshotTests: XCTestCase {
 
     @MainActor
     func testDeferredFlickFromNewContactIsAcceptedImmediatelyAfterNativeTurn() async throws {
+        try await exerciseDeferredFlick(beforeReply: false, landedPage: 3)
+    }
+
+    @MainActor
+    func testDeferredFlickArrivingBeforeNativeCommitReplyRequiresActualDestination() async throws {
+        try await exerciseDeferredFlick(beforeReply: true, landedPage: 3)
+        try await exerciseDeferredFlick(beforeReply: true, landedPage: 2)
+    }
+
+    @MainActor
+    func testBackgroundingDiscardsDeferredFlickBeforeNativeCommitReply() async throws {
+        try await exerciseDeferredFlick(beforeReply: true, landedPage: 3, background: true)
+    }
+
+    @MainActor
+    private func exerciseDeferredFlick(beforeReply: Bool, landedPage: Int, background: Bool = false) async throws {
+        let expectsReplay = landedPage == 3 && !background
         let host = MockSlideHost()
         host.enablesImmediateNativeIdleTouchSlide = true
         let tracker = PassiveSlideTouchTrackerGestureRecognizer()
@@ -7834,23 +7852,6 @@ final class WebViewSlideSnapshotTests: XCTestCase {
                 context: ctx, pageIndex: page, capturedNavHidden: false, trackingSignature: "s"
             ), anchorPage: 2)
         }
-        coordinator.callAsyncJSOverrideForTesting = { body, _ in
-            if body.contains("manabiCommitNativeChainedTurn") {
-                return ["ok": true, "committed": true, "moved": true, "sectionIndex": 0,
-                        "pageIndex": 3, "totalPages": 10, "liveNavHidden": true, "trackingSignature": "s"]
-            }
-            return ["ok": true]
-        }
-        let start = CACurrentMediaTime()
-        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 0, startUptime: start, startEpochMs: 1000)
-        sendSlideTouchTarget(coordinator, host.webView, x: 300, y: 200, startEpochMs: 1010)
-        tracker.moveSyntheticTouchForTesting(x: 190, y: 200, timeMs: 16, nowUptime: start + 0.016)
-        tracker.endSyntheticTouchForTesting(x: 60, y: 200, timeMs: 32, nowUptime: start + 0.032)
-        for _ in 0..<50 where coordinator.activeSessionSeqForTesting != nil {
-            try await Task.sleep(nanoseconds: 2_000_000)
-        }
-        XCTAssertEqual(coordinator.knownStatePageIndexForTesting, 3)
-        XCTAssertNil(coordinator.activeSessionSeqForTesting)
         func deferred(_ seq: Int, epoch: Double?) {
             var body: [String: Any] = [
                 "action": "begin", "seq": seq, "sectionIndex": 0, "page": 3, "targetPage": 4, "totalPages": 10,
@@ -7859,6 +7860,47 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             body["touchStartEpochMs"] = epoch
             coordinator.handleMessage(body, webView: host.webView)
         }
+        var cancelledFollowUp = false
+        var receivedCommit = false
+        defer { coordinator.callAsyncJSOverrideForTesting = nil }
+        coordinator.callAsyncJSOverrideForTesting = { body, args in
+            if body.contains("manabiCommitNativeChainedTurn") {
+                receivedCommit = true
+                XCTAssertEqual(args["maxTouchStartEpochMs"] as? Double, 1010)
+                if beforeReply {
+                    deferred(82, epoch: 1070)
+                    XCTAssertNotEqual(coordinator.activeSessionSeqForTesting, 82)
+                    if background {
+                        coordinator.invalidateAndPurge(reason: "background", rescheduleHarvest: false)
+                    }
+                }
+                return ["ok": true, "committed": landedPage == 3, "moved": landedPage == 3, "sectionIndex": 0,
+                        "pageIndex": landedPage, "totalPages": 10, "liveNavHidden": true, "trackingSignature": "s"]
+            }
+            if body.contains("manabiCompleteNativeSlideTurn(seq, false)"), args["seq"] as? Int == 82 {
+                cancelledFollowUp = true
+            }
+            return ["ok": true]
+        }
+        let start = CACurrentMediaTime()
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 0, startUptime: start, startEpochMs: 1000)
+        sendSlideTouchTarget(coordinator, host.webView, x: 300, y: 200, startEpochMs: 1010)
+        tracker.moveSyntheticTouchForTesting(x: 190, y: 200, timeMs: 16, nowUptime: start + 0.016)
+        tracker.endSyntheticTouchForTesting(x: 60, y: 200, timeMs: 32, nowUptime: start + 0.032)
+        for _ in 0..<100 {
+            if receivedCommit && !coordinator.hasCommitPipelineWorkForTesting
+                && (expectsReplay || cancelledFollowUp) { break }
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        XCTAssertTrue(receivedCommit)
+        XCTAssertFalse(coordinator.hasCommitPipelineWorkForTesting)
+        XCTAssertEqual(coordinator.knownStatePageIndexForTesting, landedPage)
+        if beforeReply {
+            XCTAssertEqual(coordinator.activeSessionSeqForTesting, expectsReplay ? 82 : nil)
+            XCTAssertEqual(cancelledFollowUp, !expectsReplay)
+            return
+        }
+        XCTAssertNil(coordinator.activeSessionSeqForTesting)
         deferred(80, epoch: nil)
         XCTAssertNil(coordinator.activeSessionSeqForTesting)
         deferred(81, epoch: 1010)
@@ -7927,6 +7969,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         // Start and release a native-chained cross-chapter flick (sets lastNativeChainedTouchEndUptime).
         let touchStart = CACurrentMediaTime()
         beginEligibleSlideTouch(tracker, coordinator, web, x: 300, y: 200, timeMs: 0, startUptime: touchStart)
+        let consumedEpoch = tracker.touchStartEpochMs
         tracker.moveSyntheticTouchForTesting(x: 220, y: 200, timeMs: 16, nowUptime: touchStart + 0.016)
         tracker.endSyntheticTouchForTesting(x: 100, y: 200, timeMs: 32, nowUptime: touchStart + 0.032)
         XCTAssertEqual(coordinator.activeSessionKindForTesting, .crossChapter)
@@ -7950,6 +7993,14 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             try await Task.sleep(nanoseconds: 5_000_000)
         }
         XCTAssertTrue(cancelledSeqs.contains(81), "Stale deferred flick on old chapter must still be rejected")
+
+        // A known duplicate cannot borrow the legacy chapter cooldown exemption.
+        coordinator.handleMessage([
+            "action": "begin", "seq": 83, "sectionIndex": 1, "page": 1, "targetPage": 2, "totalPages": 8,
+            "direction": 1, "reading": "ltr", "kind": "sameSection", "isTouch": false,
+            "deferredTouchFlick": true, "touchStartEpochMs": consumedEpoch,
+        ], webView: web)
+        XCTAssertEqual(coordinator.activeSessionKindForTesting, .crossChapter)
 
         // A legitimate follow-up deferred flick on the NEW destination chapter (sectionIndex 1)
         // within 400ms must be exempted from withinChainedTouchFlickCooldown and accepted.

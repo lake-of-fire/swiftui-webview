@@ -4325,7 +4325,8 @@ final class EBookNativeSlideCoordinator {
         let seq: Int
         let body: [String: Any]
         weak var webView: EnhancedWKWebView?
-        var requiresChapterDestination = false
+        enum Destination { case chapter, sameSection }
+        var requiredDestination: Destination? = nil
         var latestProgress: Double? = nil
         var pendingFinish: PendingFinishRequest? = nil
         var preemptRequested: Bool = false
@@ -5985,19 +5986,32 @@ final class EBookNativeSlideCoordinator {
         let nativeOwnsSlide = activeSession?.isNativeChained == true && !followsOverlappedChapter
         let cooldownMatchesSection = lastNativeChainedTouchEndSectionIndex.map { $0 == sectionIndex } ?? true
         // Compare the WebKit timestamp we claimed, not the time the delayed begin arrived.
+        let flickEpoch = (body["touchStartEpochMs"] as? NSNumber).flatMap {
+            $0.doubleValue.isFinite && $0.doubleValue > 0 ? $0.doubleValue : nil
+        }
         let alreadyConsumedFlick: Bool
-        if let epoch = (body["touchStartEpochMs"] as? NSNumber)?.doubleValue, epoch.isFinite, epoch > 0 {
+        if let epoch = flickEpoch {
             alreadyConsumedFlick = epoch <= lastConsumedNativeTouchStartEpochMs
         } else {
-            alreadyConsumedFlick = cooldownMatchesSection && lastNativeChainedTouchEndUptime > 0
+            alreadyConsumedFlick = !followsOverlappedChapterDestination
+                && cooldownMatchesSection && lastNativeChainedTouchEndUptime > 0
                 && (CACurrentMediaTime() - lastNativeChainedTouchEndUptime) <= Self.deferredTouchFlickCooldownSeconds
         }
+        // The renderer may resume a queued flick just before its commit
+        // reply arrives. Accept it only from the expected landing page, and
+        // verify the actual landing again when the cover is released.
+        let followsNativeDestination = nativeOwnsSlide && isDeferredTouchFlick && !isTouchHint
+            && flickEpoch != nil && !alreadyConsumedFlick
+            && activeSession?.kind == .sameSection && activeSession?.jsCommitDispatched == true
+            && activeSession?.jsCommitRejected == false && !pendingPurgeAfterActiveSession
+            && activeSession?.sectionIndex == sectionIndex && activeSession?.targetPage == page
+            && activeSession?.totalPages == totalPages
         if (isTouchHint && (currentTouchOwnedByNativeChain || nativeOwnsSlide))
             || (isDeferredTouchFlick && (
                 currentTouchOwnedByNativeChain
-                || nativeOwnsSlide
+                || (nativeOwnsSlide && !followsNativeDestination)
                 || pendingChainedCommit != nil
-                || (!followsOverlappedChapterDestination && alreadyConsumedFlick)
+                || alreadyConsumedFlick
             )) {
             dispatchJSCancelOnly(seq: seq)
             return
@@ -6037,7 +6051,7 @@ final class EBookNativeSlideCoordinator {
                 dispatchJSCancelOnly(seq: pending.seq)
             }
             pendingBeginAfterProtectedCommit = PendingBeginRequest(
-                seq: seq, body: body, webView: webView, requiresChapterDestination: true
+                seq: seq, body: body, webView: webView, requiredDestination: .chapter
             )
             preemptForPendingChapterBegin()
             return
@@ -6054,8 +6068,8 @@ final class EBookNativeSlideCoordinator {
 
         if activeSession == nil && (inFlightJSCommitTask != nil || pendingChainedCommit != nil) {
             if kind == .sameSection {
-                if let superseded = pendingBeginAfterProtectedCommit,
-                   superseded.seq != seq {
+                if let superseded = pendingBeginAfterProtectedCommit {
+                    if superseded.seq == seq { return }
                     dispatchJSCancelOnly(seq: superseded.seq)
                 }
                 pendingBeginAfterProtectedCommit = PendingBeginRequest(
@@ -6074,15 +6088,16 @@ final class EBookNativeSlideCoordinator {
            (previousSession.isProtectedFromCancellation
             || inFlightJSCommitTask != nil
             || pendingChainedCommit != nil) {
-            if previousSession.kind == .sameSection && kind == .sameSection {
-                if let superseded = pendingBeginAfterProtectedCommit,
-                   superseded.seq != seq {
+            if previousSession.kind == .sameSection && (kind == .sameSection || followsNativeDestination) {
+                if let superseded = pendingBeginAfterProtectedCommit {
+                    if superseded.seq == seq { return }
                     dispatchJSCancelOnly(seq: superseded.seq)
                 }
                 pendingBeginAfterProtectedCommit = PendingBeginRequest(
                     seq: seq,
                     body: body,
-                    webView: webView
+                    webView: webView,
+                    requiredDestination: followsNativeDestination ? .sameSection : nil
                 )
                 return
             }
@@ -8491,7 +8506,7 @@ final class EBookNativeSlideCoordinator {
                         return { ok: false, moved: false };
                     }
                     return await window.manabiCompleteNativeSlideTurn(seq, committed, {
-                        clearDeferredSwipe, kind, direction, sourceNavHidden
+                        clearDeferredSwipe, maxTouchStartEpochMs, kind, direction, sourceNavHidden
                     });
                     """,
                     arguments: [
@@ -8500,6 +8515,7 @@ final class EBookNativeSlideCoordinator {
                         "kind": kind.rawValue,
                         "direction": direction,
                         "sourceNavHidden": snapshot.destinationDisplayedNavHidden,
+                        "maxTouchStartEpochMs": self.lastConsumedNativeTouchStartEpochMs,
                         "clearDeferredSwipe": self.pendingChainedCommit != nil || self.activeSession?.isNativeChained == true,
                     ],
                     in: webView
@@ -8572,7 +8588,8 @@ final class EBookNativeSlideCoordinator {
                         direction: direction,
                         kind: kind,
                         seq: seq,
-                        sourceNavHidden: sourceNavHidden
+                        sourceNavHidden: sourceNavHidden,
+                        maxTouchStartEpochMs: maxTouchStartEpochMs
                     });
                     """,
                     arguments: [
@@ -8582,6 +8599,7 @@ final class EBookNativeSlideCoordinator {
                         "kind": nextCommit.kind.rawValue,
                         "seq": nextCommit.sessionSeq,
                         "sourceNavHidden": nextCommit.sourceNavHidden ?? NSNull(),
+                        "maxTouchStartEpochMs": self.lastConsumedNativeTouchStartEpochMs,
                     ],
                     in: webView
                 ) as? [String: Any]
@@ -8970,7 +8988,7 @@ final class EBookNativeSlideCoordinator {
         endActiveSession(hideOverlay: true)
     }
 
-    private func matchesChapterDestination(_ pending: PendingBeginRequest) -> Bool {
+    private func matchesCommitDestination(_ pending: PendingBeginRequest) -> Bool {
         guard let state = knownState, let webView = pending.webView, host?.webView === webView else { return false }
         return pending.body["sectionIndex"] as? Int == state.context.sectionIndex
             && pending.body["page"] as? Int == state.pageIndex
@@ -8979,8 +8997,8 @@ final class EBookNativeSlideCoordinator {
 
     private func preemptForPendingChapterBegin() {
         guard let session = activeSession, session.kind == .crossChapter, session.jsCommitCompleted,
-              let pending = pendingBeginAfterProtectedCommit, pending.requiresChapterDestination else { return }
-        guard matchesChapterDestination(pending) else {
+              let pending = pendingBeginAfterProtectedCommit, pending.requiredDestination == .chapter else { return }
+        guard matchesCommitDestination(pending) else {
             pendingBeginAfterProtectedCommit = nil
             dispatchJSCancelOnly(seq: pending.seq)
             return
@@ -9000,18 +9018,18 @@ final class EBookNativeSlideCoordinator {
             dispatchJSCancelOnly(seq: pending.seq)
             return false
         }
-        if pending.requiresChapterDestination {
-            guard matchesChapterDestination(pending) else {
-                dispatchJSCancelOnly(seq: pending.seq)
-                return false
-            }
+        if pending.requiredDestination != nil && !matchesCommitDestination(pending) {
+            dispatchJSCancelOnly(seq: pending.seq)
+            return false
+        }
+        if pending.requiredDestination == .chapter {
             lastNativeChainedTouchEndUptime = 0
             lastNativeChainedTouchEndSectionIndex = nil
         }
         handleBegin(
             pending.body,
             webView: webView,
-            isChainedContinuation: !pending.requiresChapterDestination,
+            isChainedContinuation: pending.requiredDestination != .chapter,
             hasPendingFinish: pending.pendingFinish != nil
         )
         guard activeSession?.seq == pending.seq else {
@@ -9057,12 +9075,13 @@ final class EBookNativeSlideCoordinator {
             pendingStateSyncAfterActiveSession = false
             pendingTrackingUpdate = nil
             pendingRescheduleAfterActiveSession = false
-            if shouldClearKnownState {
-                knownState = nil
-                if let pending = pendingBeginAfterProtectedCommit {
-                    pendingBeginAfterProtectedCommit = nil
-                    dispatchJSCancelOnly(seq: pending.seq)
-                }
+            if shouldClearKnownState { knownState = nil }
+            // A deferred invalidation can preserve page identity even though
+            // the interaction (for example, before backgrounding) has ended.
+            if let pending = pendingBeginAfterProtectedCommit,
+               shouldClearKnownState || pending.requiredDestination == .sameSection {
+                pendingBeginAfterProtectedCommit = nil
+                dispatchJSCancelOnly(seq: pending.seq)
             }
             purgeRingBuffer()
             if shouldReschedule && knownState == nil {
