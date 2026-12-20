@@ -4360,6 +4360,7 @@ final class EBookNativeSlideCoordinator {
         var isCommitting: Bool = false
         var displayLinkCompleted: Bool = false
         var jsCommitCompleted: Bool = false
+        var jsCommitRejected: Bool = false
         var jsCommitDispatched: Bool = false
         var travelDirectionRecorded: Bool = false
         var settleStartMediaTime: CFTimeInterval = 0
@@ -5173,6 +5174,7 @@ final class EBookNativeSlideCoordinator {
         inFlightJSCommitID = nil
         inFlightSameSectionCommitTarget = nil
         pendingChainedCommit = nil
+        pendingHighlightTransition = nil
         currentTouchOwnedByNativeChain = false
         currentTouchBeganWhileSlideDisabled = false
         lastEndedTouchBeganWhileSlideDisabled = false
@@ -7222,6 +7224,7 @@ final class EBookNativeSlideCoordinator {
     internal func canStartNativeChainedSlideNow() -> Bool {
         guard !pendingPurgeAfterActiveSession,
               let session = activeSession,
+              !session.jsCommitRejected,
               session.kind == .sameSection,
               (session.isSettling && session.shouldCommit) || session.covering || session.awaitingCommittedPaint,
               touchTracker?.touchRejectedAsVerticalOrDelayed != true else { return false }
@@ -7257,6 +7260,7 @@ final class EBookNativeSlideCoordinator {
             return false
         }
         guard let outgoingSession = activeSession,
+              !outgoingSession.jsCommitRejected,
               outgoingSession.kind == .sameSection,
               ((outgoingSession.isSettling && outgoingSession.shouldCommit)
                 || outgoingSession.covering
@@ -8477,7 +8481,7 @@ final class EBookNativeSlideCoordinator {
                 Self.trace("commitDone(init) seq=\(seq) p->\(expectedTargetPage) ms=\(commitMs) scrollMs=\(result?["traceScrollMs"] ?? "-") relocMs=\(result?["traceRelocateWaitMs"] ?? "-") paintVer=\(result?["tracePaintVer"] ?? "-") mutVer=\(result?["traceMutVer"] ?? "-") moved=\(result?["moved"] ?? false) nbrWasNil=\(snapshot.destinationImage == nil) sigChanged=\(!newTrackSig.isEmpty && newTrackSig != prevTrackSig)")
                 let hasMoreChainedWork = self.pendingChainedCommit != nil
                     || (self.activeSession != nil && self.activeSession?.seq != seq && self.activeSession?.covering != true)
-                self.applyJSCommitResult(
+                let commitWasRejected = self.applyJSCommitResult(
                     result,
                     committed: committed,
                     kind: kind,
@@ -8488,6 +8492,9 @@ final class EBookNativeSlideCoordinator {
                 )
                 if var current = self.activeSession, current.seq == seq {
                     current.jsCommitCompleted = true
+                    if commitWasRejected {
+                        current.jsCommitRejected = true
+                    }
                     self.activeSession = current
                 }
             }
@@ -8560,7 +8567,7 @@ final class EBookNativeSlideCoordinator {
                 Self.trace("commitDone(chain) seq=\(nextCommit.sessionSeq) p->\(nextCommit.targetPage) ms=\(chainedCommitMs) scrollMs=\(result?["traceScrollMs"] ?? "-") relocMs=\(result?["traceRelocateWaitMs"] ?? "-") paintVer=\(result?["tracePaintVer"] ?? "-") mutVer=\(result?["traceMutVer"] ?? "-") moved=\(result?["moved"] ?? false) sigChanged=\(!newTrackSig.isEmpty && newTrackSig != prevTrackSig)")
                 let hasMoreChainedWork = self.pendingChainedCommit != nil
                     || (self.activeSession != nil && self.activeSession?.seq != nextCommit.sessionSeq && self.activeSession?.covering != true)
-                self.applyJSCommitResult(
+                let commitWasRejected = self.applyJSCommitResult(
                     result,
                     committed: true,
                     kind: nextCommit.kind,
@@ -8571,6 +8578,9 @@ final class EBookNativeSlideCoordinator {
                 )
                 if var current = self.activeSession, current.seq == nextCommit.sessionSeq {
                     current.jsCommitCompleted = true
+                    if commitWasRejected {
+                        current.jsCommitRejected = true
+                    }
                     self.activeSession = current
                 }
             }
@@ -8641,6 +8651,8 @@ final class EBookNativeSlideCoordinator {
         scheduleSafetyTimeout(seq: coveringSession.seq, nanoseconds: Self.commitSafetyTimeoutNanoseconds)
     }
 
+    /// Returns `true` when JS rejected a same-section turn (`ok: true, committed: false, moved: false`).
+    @discardableResult
     private func applyJSCommitResult(
         _ result: [String: Any]?,
         committed: Bool,
@@ -8649,7 +8661,7 @@ final class EBookNativeSlideCoordinator {
         expectedTargetPage: Int,
         commitContext: EBookSlideSnapshotContext?,
         shouldUpdateRingBuffer: Bool
-    ) {
+    ) -> Bool {
         let ok = (result?["ok"] as? Bool) ?? false
         let moved = (result?["moved"] as? Bool) ?? false
         let reading = (result?["reading"] as? String).flatMap(EBookSlideReadingDirection.init(rawValue:))
@@ -8666,16 +8678,19 @@ final class EBookNativeSlideCoordinator {
         let hasPrevSection = sectionEdges.hasPrevSection
         let hasNextSection = sectionEdges.hasNextSection
 
-        guard committed else { return }
+        guard committed else { return false }
         if (result?["supersededByChainedJump"] as? Bool) == true {
-            return
+            pendingHighlightTransition = nil
+            return false
         }
 
         if kind == .sameSection, ok, !moved, (result?["committed"] as? Bool) == false {
-            // A rejected turn no longer owns the page. Reconcile through the
-            // live state path after the active chain finishes.
+            // A rejected turn no longer owns the page. Clear any prior chained
+            // highlight transition so cover lift cannot replay a stale reveal,
+            // and reconcile through the live state path after the chain ends.
+            pendingHighlightTransition = nil
             pendingStateSyncAfterActiveSession = true
-            return
+            return true
         }
 
         if let token = (result?["highlightTransition"] as? NSNumber)?.intValue {
@@ -8744,7 +8759,7 @@ final class EBookNativeSlideCoordinator {
                     hasNextSection: hasNextSection
                 )
             }
-            return
+            return false
         }
 
         if kind == .sameSection {
@@ -8803,6 +8818,7 @@ final class EBookNativeSlideCoordinator {
                 }
             }
         }
+        return false
     }
 
     private func schedulePostTurnHarvest() {

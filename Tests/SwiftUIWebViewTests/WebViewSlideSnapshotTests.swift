@@ -8960,5 +8960,301 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertTrue(host.slideHighlightTransitionEvents.isEmpty,
                       "Subsequent chained commit without a highlight transition must clear stale pendingHighlightTransition, got \(host.slideHighlightTransitionEvents)")
     }
+
+    @MainActor
+    func testRejectedChainedTurnClearsPriorPendingHighlightTransitionBeforeCoverLift() async {
+        for reason in ["paintSuperseded", "sectionChanged"] {
+            let host = MockSlideHost()
+            host.returnRealDisplayLink = false
+            let web = host.webView
+            web.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+            let window = UIWindow(frame: web.frame)
+            window.addSubview(web)
+            window.makeKeyAndVisible()
+            defer {
+                web.removeFromSuperview()
+                window.isHidden = true
+            }
+
+            let overlay = RecordingSlideOverlay()
+            let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+            let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
+            defer { coordinator.teardown() }
+
+            let ctx = EBookSlideSnapshotContext(
+                packageURL: "ebook://rejected-highlight-\(reason)",
+                sectionIndex: 0,
+                totalPages: 10,
+                presentationSignature: "light",
+                viewportSize: web.bounds.size
+            )
+            coordinator.handleMessage([
+                "action": "stateReady",
+                "enabled": true,
+                "packageURL": ctx.packageURL,
+                "sectionIndex": 0,
+                "pageIndex": 1,
+                "totalPages": 10,
+                "liveNavHidden": false,
+                "presentationSignature": "light",
+                "trackingSignature": "sig-1",
+                "themeBackground": "#ffffff",
+                "reading": "ltr",
+                "hasPrevSection": false,
+                "hasNextSection": true,
+            ], webView: web)
+            for page in 1...3 {
+                coordinator.storeSnapshotForTesting(
+                    makeTestImage(),
+                    for: .init(context: ctx, pageIndex: page, capturedNavHidden: page > 1, trackingSignature: "sig-1"),
+                    anchorPage: 1
+                )
+            }
+
+            let firstCommitGate = AsyncStream<Void>.makeStream()
+            defer { firstCommitGate.continuation.finish() }
+            var firstCommitStarted = false
+            var commitPayloads: [[String: Any]] = []
+            coordinator.callAsyncJSOverrideForTesting = { body, args in
+                if body.contains("manabiCommitNativeChainedTurn") {
+                    commitPayloads.append(args)
+                    let page = (args["targetPage"] as? NSNumber)?.intValue ?? (args["targetPage"] as? Int) ?? 2
+                    if page == 2 {
+                        firstCommitStarted = true
+                        for await _ in firstCommitGate.stream { break }
+                        return [
+                            "ok": true, "committed": true, "moved": true,
+                            "sectionIndex": 0, "pageIndex": 2, "totalPages": 10,
+                            "liveNavHidden": true, "trackingSignature": "sig-1",
+                            "hasPrevSection": false, "hasNextSection": true,
+                            "highlightTransition": 31,
+                            "highlightTransitionFromHidden": false,
+                            "highlightTransitionToHidden": true,
+                        ]
+                    }
+                    return [
+                        "ok": true, "committed": false, "moved": false, "reason": reason,
+                        "sectionIndex": reason == "sectionChanged" ? 1 : 0,
+                        "pageIndex": 1, "totalPages": 10,
+                        "liveNavHidden": false, "trackingSignature": "stale",
+                    ]
+                }
+                return ["ok": true]
+            }
+
+            let t0 = CACurrentMediaTime()
+            let epoch0 = Date().timeIntervalSince1970 * 1000.0
+            tracker.beginSyntheticTouchForTesting(x: 300, y: 300, timeMs: 0, startUptime: t0, startEpochMs: epoch0)
+            sendSlideTouchTarget(coordinator, web, x: 300, y: 300, startEpochMs: epoch0 + 2)
+            tracker.moveSyntheticTouchForTesting(x: 190, y: 300, timeMs: 14, nowUptime: t0 + 0.014)
+            tracker.endSyntheticTouchForTesting(x: 90, y: 300, timeMs: 28, nowUptime: t0 + 0.028)
+            for _ in 0..<40 where !firstCommitStarted {
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+            XCTAssertTrue(firstCommitStarted, "Expected initial chained commit to start for \(reason)")
+
+            // Chain p2 -> p3 while p1 -> p2 commit is still in flight.
+            tracker.beginSyntheticTouchForTesting(x: 300, y: 300, timeMs: 65, startUptime: t0 + 0.065, startEpochMs: epoch0 + 65)
+            sendSlideTouchTarget(coordinator, web, x: 300, y: 300, startEpochMs: epoch0 + 67)
+            tracker.endSyntheticTouchForTesting(x: 90, y: 300, timeMs: 90, nowUptime: t0 + 0.090)
+            XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 3)
+
+            firstCommitGate.continuation.finish()
+            for _ in 0..<120 where coordinator.activeSessionSeqForTesting != nil || commitPayloads.count < 2 {
+                await Task.yield()
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            XCTAssertEqual(commitPayloads.count, 2, "Expected both commits to run for \(reason)")
+            XCTAssertTrue(
+                host.slideHighlightTransitionEvents.isEmpty,
+                "Rejected (\(reason)) chained turn must clear prior pendingHighlightTransition before cover lift, got \(host.slideHighlightTransitionEvents)"
+            )
+            XCTAssertTrue(coordinator.isPendingForceStateSyncHarvestForTesting)
+        }
+    }
+
+    @MainActor
+    func testPipelineAbortClearsStalePendingHighlightTransitionOnSafetyTimeoutAndForcedCancel() async {
+        for abortMode in ["safetyTimeout", "forcedCancel"] {
+            let host = MockSlideHost()
+            host.returnRealDisplayLink = false
+            let web = host.webView
+            web.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+            let window = UIWindow(frame: web.frame)
+            window.addSubview(web)
+            window.makeKeyAndVisible()
+            defer {
+                web.removeFromSuperview()
+                window.isHidden = true
+            }
+
+            let coordinator = EBookNativeSlideCoordinator(
+                host: host,
+                overlayView: RecordingSlideOverlay(),
+                touchTracker: PassiveSlideTouchTrackerGestureRecognizer()
+            )
+            defer { coordinator.teardown() }
+
+            let ctx = EBookSlideSnapshotContext(
+                packageURL: "ebook://abort-\(abortMode)",
+                sectionIndex: 0,
+                totalPages: 10,
+                presentationSignature: "light",
+                viewportSize: web.bounds.size
+            )
+            coordinator.handleMessage([
+                "action": "stateReady",
+                "enabled": true,
+                "packageURL": ctx.packageURL,
+                "sectionIndex": 0,
+                "pageIndex": 1,
+                "totalPages": 10,
+                "liveNavHidden": false,
+                "presentationSignature": "light",
+                "trackingSignature": "sig-1",
+                "themeBackground": "#ffffff",
+                "reading": "ltr",
+                "hasPrevSection": false,
+                "hasNextSection": true,
+            ], webView: web)
+            coordinator.storeSnapshotForTesting(
+                makeTestImage(),
+                for: .init(context: ctx, pageIndex: 1, capturedNavHidden: false, trackingSignature: "sig-1"),
+                anchorPage: 1
+            )
+            coordinator.storeSnapshotForTesting(
+                makeTestImage(),
+                for: .init(context: ctx, pageIndex: 2, capturedNavHidden: true, trackingSignature: "sig-1"),
+                anchorPage: 1
+            )
+            coordinator.handleMessage([
+                "action": "begin",
+                "seq": 55,
+                "sectionIndex": 0,
+                "page": 1,
+                "targetPage": 2,
+                "totalPages": 10,
+                "direction": 1,
+                "reading": "ltr",
+                "kind": "sameSection",
+                "isTouch": false,
+            ], webView: web)
+            // Arm a pendingHighlightTransition from an earlier commit while cover is still up.
+            coordinator.applyJSCommitResultForTesting([
+                "ok": true, "committed": true, "moved": true,
+                "sectionIndex": 0, "pageIndex": 2, "totalPages": 10,
+                "liveNavHidden": true, "trackingSignature": "sig-1",
+                "highlightTransition": 77,
+                "highlightTransitionFromHidden": false,
+                "highlightTransitionToHidden": true,
+            ], committed: true, kind: .sameSection, direction: 1, expectedTargetPage: 2, commitContext: ctx, shouldUpdateRingBuffer: false)
+
+            if abortMode == "safetyTimeout" {
+                coordinator.fireSafetyTimeoutForTesting(seq: 55)
+            } else {
+                coordinator.handleMessage(["action": "cancel", "force": true], webView: web)
+            }
+            XCTAssertNil(coordinator.activeSessionSeqForTesting)
+            XCTAssertTrue(
+                host.slideHighlightTransitionEvents.isEmpty,
+                "\(abortMode) must clear stale pendingHighlightTransition before lifting the cover, got \(host.slideHighlightTransitionEvents)"
+            )
+        }
+    }
+
+    @MainActor
+    func testRejectedOverlappedCommitPreventsChainingOffSameTargetPage() async {
+        let host = MockSlideHost()
+        host.returnRealDisplayLink = true
+        let web = host.webView
+        web.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        let window = UIWindow(frame: web.frame)
+        window.addSubview(web)
+        window.makeKeyAndVisible()
+        defer {
+            web.removeFromSuperview()
+            window.isHidden = true
+        }
+
+        let overlay = RecordingSlideOverlay()
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
+        defer { coordinator.teardown() }
+
+        let ctx = EBookSlideSnapshotContext(
+            packageURL: "ebook://rejected-overlap-chain",
+            sectionIndex: 0,
+            totalPages: 10,
+            presentationSignature: "light",
+            viewportSize: web.bounds.size
+        )
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": true,
+            "packageURL": ctx.packageURL,
+            "sectionIndex": 0,
+            "pageIndex": 1,
+            "totalPages": 10,
+            "liveNavHidden": false,
+            "presentationSignature": "light",
+            "trackingSignature": "sig-1",
+            "themeBackground": "#ffffff",
+            "reading": "ltr",
+            "hasPrevSection": false,
+            "hasNextSection": true,
+        ], webView: web)
+        for page in 1...3 {
+            coordinator.storeSnapshotForTesting(
+                makeTestImage(),
+                for: .init(context: ctx, pageIndex: page, capturedNavHidden: page > 1, trackingSignature: "sig-1"),
+                anchorPage: 1
+            )
+        }
+
+        var commitCompleted = false
+        coordinator.callAsyncJSOverrideForTesting = { body, _ in
+            if body.contains("manabiCommitNativeChainedTurn") {
+                commitCompleted = true
+                return [
+                    "ok": true, "committed": false, "moved": false, "reason": "paintSuperseded",
+                ]
+            }
+            return ["ok": true]
+        }
+
+        // Turn 1: p1 -> p2 (stays settling on compositor, deferred commit).
+        let t0 = CACurrentMediaTime()
+        let epoch0 = Date().timeIntervalSince1970 * 1000.0
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 300, timeMs: 0, startUptime: t0, startEpochMs: epoch0)
+        sendSlideTouchTarget(coordinator, web, x: 300, y: 300, startEpochMs: epoch0 + 2)
+        tracker.moveSyntheticTouchForTesting(x: 190, y: 300, timeMs: 14, nowUptime: t0 + 0.014)
+        tracker.endSyntheticTouchForTesting(x: 90, y: 300, timeMs: 28, nowUptime: t0 + 0.028)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 2)
+
+        // Turn 2: chain p2 -> p1 (targetPage == knownState.pageIndex == 1).
+        tracker.beginSyntheticTouchForTesting(x: 90, y: 300, timeMs: 45, startUptime: t0 + 0.045, startEpochMs: epoch0 + 45)
+        sendSlideTouchTarget(coordinator, web, x: 90, y: 300, startEpochMs: epoch0 + 47)
+        tracker.endSyntheticTouchForTesting(x: 300, y: 300, timeMs: 70, nowUptime: t0 + 0.070)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 1)
+
+        // Advance compositor settle into the overlapped-commit lead window while still settling.
+        coordinator.advanceCompositorSettleForTesting(remainingMs: 30)
+        for _ in 0..<60 where !commitCompleted {
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        // Let the commit task finish recording jsCommitCompleted + jsCommitRejected.
+        for _ in 0..<20 where coordinator.hasCommitPipelineWorkForTesting {
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(commitCompleted)
+        XCTAssertEqual(coordinator.knownStatePageIndexForTesting, 1)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 1)
+        XCTAssertFalse(
+            coordinator.canStartNativeChainedSlideNow(),
+            "Must not allow chaining off a session whose JS commit was rejected, even when knownState.pageIndex == session.targetPage"
+        )
+    }
 #endif
 }
