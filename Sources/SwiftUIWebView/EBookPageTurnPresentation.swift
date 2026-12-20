@@ -15,11 +15,38 @@ public enum EBookPageTurnStyle: String {
     }
 }
 
+/// UIKit delivers some taps after a slide has already settled. Compare
+/// the original touch timestamp so a fresh tap needs no cooldown.
+struct EBookPageTurnTouchGate {
+    private var active = false
+    private var settledAt: TimeInterval?
+
+    mutating func begin() { active = true }
+
+    mutating func end(at uptime: TimeInterval) {
+        guard active else { return }
+        active = false
+        settledAt = uptime
+    }
+
+    func allows(startedAt uptime: TimeInterval) -> Bool {
+        !active && uptime.isFinite && (settledAt.map { uptime > $0 } ?? true)
+    }
+}
+
 /// One outgoing sheet, scoped to the presenting WebView's committed document.
 /// The live destination stays in WebKit. This layer cannot navigate, intercept
 /// hits, capture other windows or publish preview progress and lookup targets.
 @MainActor
-final class EBookPageTurnPresentation {
+final class EBookPageTurnPresentation: NSObject {
+    private(set) var touchGate = EBookPageTurnTouchGate()
+
+    @objc private func applicationHidden(_ notification: Notification) {
+        // Foliate owns the navigation. Discard only the outgoing raster,
+        // including any capture that might complete after foregrounding.
+        retire()
+    }
+
     @MainActor
     private final class Turn {
         let id: String
@@ -49,6 +76,10 @@ final class EBookPageTurnPresentation {
     private var animation: Task<Void, Never>?
 
     func retire() {
+        if active != nil {
+            NotificationCenter.default.removeObserver(self)
+            touchGate.end(at: ProcessInfo.processInfo.systemUptime)
+        }
         deadline?.cancel()
         deadline = nil
         animation?.cancel()
@@ -69,13 +100,30 @@ final class EBookPageTurnPresentation {
             guard EBookPageTurnStyle.current() == .slide, view.window != nil,
                   view.bounds.width > 1, view.bounds.height > 1 else { return }
 #if os(iOS)
-            guard !UIAccessibility.isReduceMotionEnabled else { return }
+            guard !UIAccessibility.isReduceMotionEnabled,
+                  view.window?.windowScene?.activationState != .background else { return }
 #else
-            guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+            guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+                  !NSApplication.shared.isHidden, view.window?.isMiniaturized == false else { return }
 #endif
             let turn = Turn(id: id, size: view.bounds.size, y: fingerY)
             host = view
             active = turn
+            touchGate.begin()
+#if os(iOS)
+            if let scene = view.window?.windowScene {
+                NotificationCenter.default.addObserver(self, selector: #selector(applicationHidden(_:)),
+                    name: UIScene.didEnterBackgroundNotification, object: scene)
+            } else {
+                NotificationCenter.default.addObserver(self, selector: #selector(applicationHidden(_:)),
+                    name: UIApplication.didEnterBackgroundNotification, object: nil)
+            }
+#else
+            NotificationCenter.default.addObserver(self, selector: #selector(applicationHidden(_:)),
+                name: NSApplication.didHideNotification, object: nil)
+            NotificationCenter.default.addObserver(self, selector: #selector(applicationHidden(_:)),
+                name: NSWindow.didMiniaturizeNotification, object: view.window)
+#endif
             expire(turn)
             capture(turn, in: view)
             return

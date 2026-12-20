@@ -3106,7 +3106,7 @@ public class WebViewCoordinator: NSObject {
     private var navigationPolicyGeneration: UInt64 = 0
     private var documentCallbackContextIsActive = false
     private var navigationScrollDocument: WebViewNavigationScrollDocument?
-    private let ebookTurn = EBookPageTurnPresentation()
+    fileprivate let ebookTurn = EBookPageTurnPresentation()
     private let trustedUserActionAdmissions =
         WebViewTrustedUserActionAdmissionStore()
     // Existence of the displayed committed document is independent from its
@@ -6140,6 +6140,23 @@ public class WebViewNavigator: NSObject, ObservableObject {
     }
 
     @MainActor var navigationScrollGesture: NavigationScrollGesture?
+
+    /// Admit a bottom-edge touch only for its original viewer and document.
+    /// Recheck the slide at delivery, even if it began and ended mid-tap.
+    @MainActor
+    public func ebookBottomTapAdmission(startedAt uptime: TimeInterval) -> (@MainActor () -> Bool)? {
+        guard let view = webView as? EnhancedWKWebView,
+              let coordinator = view.persistedMessageHandlerOwner,
+              coordinator.navigator === self,
+              let document = coordinator.captureDocumentCallbackContext(for: view),
+              coordinator.ebookTurn.touchGate.allows(startedAt: uptime) else { return nil }
+        return { [weak self, weak view, weak coordinator] in
+            guard let self, let view, let coordinator else { return false }
+            return self.webView === view && view.persistedMessageHandlerOwner === coordinator
+                && coordinator.navigator === self && coordinator.ownsDocumentCallbackContext(document)
+                && coordinator.ebookTurn.touchGate.allows(startedAt: uptime)
+        }
+    }
 
     /// Keeps a host-requested collapse through settlement even when WebKit's
     /// departure message arrives during the transition out of tracking.

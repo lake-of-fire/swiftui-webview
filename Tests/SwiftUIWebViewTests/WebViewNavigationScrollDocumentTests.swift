@@ -4,6 +4,22 @@ import XCTest
 @testable import SwiftUIWebView
 
 final class WebViewNavigationScrollDocumentTests: XCTestCase {
+    func testBottomTapMustStartAfterLastSlideAndOutsideActiveSlide() {
+        var gate = EBookPageTurnTouchGate()
+        XCTAssertTrue(gate.allows(startedAt: 10))
+        gate.begin()
+        XCTAssertFalse(gate.allows(startedAt: 10))
+        gate.end(at: 10.1)
+        XCTAssertFalse(gate.allows(startedAt: 10.01))
+        XCTAssertFalse(gate.allows(startedAt: 10.1))
+        gate.end(at: 10.2)
+        XCTAssertTrue(gate.allows(startedAt: 10.101))
+        gate.begin()
+        gate.end(at: 10.4)
+        XCTAssertFalse(gate.allows(startedAt: 10.3))
+        XCTAssertTrue(gate.allows(startedAt: 10.401))
+    }
+
     func testPageTurnDefaultsRespectInstantAndRecoverUnsupportedValues() throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
