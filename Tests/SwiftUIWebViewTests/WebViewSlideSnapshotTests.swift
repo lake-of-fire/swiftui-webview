@@ -9774,7 +9774,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             "sectionIndex": 0,
             "pageIndex": 1,
             "totalPages": 10,
-            "liveNavHidden": false,
+            "liveNavHidden": true,
             "presentationSignature": "light",
             "trackingSignature": "sig-1",
             "themeBackground": "#ffffff",
@@ -9782,18 +9782,21 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             "hasPrevSection": false,
             "hasNextSection": true,
         ], webView: web)
+        // Both cards must match the source paint. A mismatch would start a
+        // live jump and dispatch page 2 instead of deferring that first turn.
         for page in 1...3 {
             coordinator.storeSnapshotForTesting(
                 makeTestImage(),
-                for: .init(context: ctx, pageIndex: page, capturedNavHidden: page > 1, trackingSignature: "sig-1"),
+                for: .init(context: ctx, pageIndex: page, capturedNavHidden: true, trackingSignature: "sig-1"),
                 anchorPage: 1
             )
         }
 
-        var commitCompleted = false
-        coordinator.callAsyncJSOverrideForTesting = { body, _ in
+        var rejectedSequences: [Int] = []
+        coordinator.callAsyncJSOverrideForTesting = { body, args in
             if body.contains("manabiCommitNativeChainedTurn") {
-                commitCompleted = true
+                XCTAssertEqual(args["targetPage"] as? Int, 1)
+                if let seq = args["seq"] as? Int { rejectedSequences.append(seq) }
                 return [
                     "ok": true, "committed": false, "moved": false, "reason": "paintSuperseded",
                 ]
@@ -9810,24 +9813,25 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         tracker.endSyntheticTouchForTesting(x: 90, y: 300, timeMs: 28, nowUptime: t0 + 0.028)
         XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 2)
 
+        XCTAssertFalse(coordinator.activeSessionOwnsLiveUnderneathJumpForTesting)
+
         // Turn 2: chain p2 -> p1 (targetPage == knownState.pageIndex == 1).
         tracker.beginSyntheticTouchForTesting(x: 90, y: 300, timeMs: 45, startUptime: t0 + 0.045, startEpochMs: epoch0 + 45)
         sendSlideTouchTarget(coordinator, web, x: 90, y: 300, startEpochMs: epoch0 + 47)
         tracker.endSyntheticTouchForTesting(x: 300, y: 300, timeMs: 70, nowUptime: t0 + 0.070)
         XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 1)
 
-        // Advance compositor settle into the overlapped-commit lead window while still settling.
+        let reversal = try XCTUnwrap(coordinator.activeSessionSeqForTesting)
+        XCTAssertFalse(coordinator.hasCommitPipelineWorkForTesting)
         coordinator.advanceCompositorSettleForTesting(remainingMs: 30)
-        for _ in 0..<60 where !commitCompleted {
+        XCTAssertTrue(coordinator.hasCommitPipelineWorkForTesting)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while coordinator.hasCommitPipelineWorkForTesting && ContinuousClock.now < deadline {
             await Task.yield()
-            try? await Task.sleep(nanoseconds: 5_000_000)
         }
-        // Let the commit task finish recording jsCommitCompleted + jsCommitRejected.
-        for _ in 0..<20 where coordinator.hasCommitPipelineWorkForTesting {
-            await Task.yield()
-            try? await Task.sleep(nanoseconds: 5_000_000)
-        }
-        XCTAssertTrue(commitCompleted)
+        XCTAssertFalse(coordinator.hasCommitPipelineWorkForTesting)
+        XCTAssertEqual(rejectedSequences, [reversal])
+        XCTAssertTrue(coordinator.isPendingStateSyncAfterActiveSessionForTesting)
         XCTAssertEqual(coordinator.knownStatePageIndexForTesting, 1)
         XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 1)
         XCTAssertFalse(
