@@ -3092,9 +3092,7 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
             return nil
         }
         let dx = snapshot.endX - snapshot.startX
-        let dy = snapshot.endY - snapshot.startY
         guard abs(dx) >= 12,
-              abs(dx) > abs(dy),
               snapshot.horizontalClaimDirection == (dx < 0 ? -1 : 1) else {
             lastEndedTouch?.hadTouchTargetResolution = true
             return nil
@@ -3346,7 +3344,7 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         touchTargetInvalidated = true
         if hadActiveTouch || lastEndedTouch?.horizontalClaimDirection == nil
             || lastEndedTouch?.touchTargetInvalidated == true
-            || lastEndedTouch?.consumedForBegin == true {
+            || (lastEndedTouch?.consumedForBegin == true && lastEndedTouch?.hadTouchTargetResolution == true) {
             lastEndedTouch = nil
         }
         samples.removeAll()
@@ -6748,15 +6746,25 @@ final class EBookNativeSlideCoordinator {
     private func fireClearJSDeferredSwipe(
         in webView: EnhancedWKWebView,
         maxTouchStartEpochMs: Double,
-        suppressActivePointer: Bool = true
+        suppressActivePointer: Bool = true,
+        mergeWithPending: Bool = true
     ) {
+        let effectiveEpoch: Double
+        let effectiveSuppress: Bool
+        if mergeWithPending, let pending = pendingClearJSDeferredSwipe {
+            effectiveEpoch = max(pending.maxTouchStartEpochMs, maxTouchStartEpochMs)
+            effectiveSuppress = pending.suppressActivePointer || suppressActivePointer
+        } else {
+            effectiveEpoch = maxTouchStartEpochMs
+            effectiveSuppress = suppressActivePointer
+        }
         clearJSDeferredSwipeTask?.cancel()
         clearJSDeferredSwipeTask = nil
         pendingClearJSDeferredSwipe = nil
         guard host?.isWebViewUnloaded == false else { return }
         let pending = PendingClearJSDeferredSwipe(
-            maxTouchStartEpochMs: maxTouchStartEpochMs,
-            suppressActivePointer: suppressActivePointer
+            maxTouchStartEpochMs: effectiveEpoch,
+            suppressActivePointer: effectiveSuppress
         )
         pendingClearJSDeferredSwipe = pending
         clearJSDeferredSwipeTask = Task { @MainActor [weak self, weak webView] in
@@ -6770,8 +6778,8 @@ final class EBookNativeSlideCoordinator {
                 return null;
                 """,
                 arguments: [
-                    "maxTouchStartEpochMs": maxTouchStartEpochMs,
-                    "suppressActivePointer": suppressActivePointer,
+                    "maxTouchStartEpochMs": effectiveEpoch,
+                    "suppressActivePointer": effectiveSuppress,
                 ],
                 in: webView
             )
@@ -6788,7 +6796,8 @@ final class EBookNativeSlideCoordinator {
                 fireClearJSDeferredSwipe(
                     in: webView,
                     maxTouchStartEpochMs: pending.maxTouchStartEpochMs,
-                    suppressActivePointer: false
+                    suppressActivePointer: false,
+                    mergeWithPending: false
                 )
             } else {
                 clearJSDeferredSwipeTask?.cancel()
