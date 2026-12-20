@@ -1724,7 +1724,11 @@ internal final class SlideSheetLayerView: UIView {
     let liftView = UIView()
     let shadeView = UIView()
     private var fallbackSnapshotView: UIView?
-    var hasStaticSnapshot: Bool { imageView.image != nil || fallbackSnapshotView != nil }
+    var attachedFallbackSnapshot: UIView? {
+        guard fallbackSnapshotView?.superview === self else { return nil }
+        return fallbackSnapshotView
+    }
+    var hasStaticSnapshot: Bool { imageView.image != nil || attachedFallbackSnapshot != nil }
     private var appliedCornerRadii: EBookSlideCornerRadii = .zero
     private(set) var appliedLabels: EBookSlideSheetLabels?
 
@@ -1791,7 +1795,7 @@ internal final class SlideSheetLayerView: UIView {
         super.layoutSubviews()
         paperView.frame = bounds
         imageView.frame = bounds
-        fallbackSnapshotView?.frame = bounds
+        attachedFallbackSnapshot?.frame = bounds
         layoutChromeLabels()
         liftView.frame = bounds
         shadeView.frame = bounds
@@ -1906,8 +1910,7 @@ internal final class SlideSheetLayerView: UIView {
         liftAlpha: CGFloat = 0,
         shadeAlpha: CGFloat = 0
     ) {
-        fallbackSnapshotView?.removeFromSuperview()
-        fallbackSnapshotView = nil
+        clearFallbackSnapshot()
         paperView.isHidden = false
         paperView.backgroundColor = paperColor
         if let image {
@@ -1947,9 +1950,14 @@ internal final class SlideSheetLayerView: UIView {
         }
     }
 
-    func updateImage(_ image: UIImage) {
-        fallbackSnapshotView?.removeFromSuperview()
+    private func clearFallbackSnapshot() {
+        // A retry can move the restored cover to the other sheet before this sheet is configured.
+        attachedFallbackSnapshot?.removeFromSuperview()
         fallbackSnapshotView = nil
+    }
+
+    func updateImage(_ image: UIImage) {
+        clearFallbackSnapshot()
         paperView.isHidden = false
         imageView.image = image
         imageView.isHidden = false
@@ -1958,8 +1966,7 @@ internal final class SlideSheetLayerView: UIView {
     func setTransparentForLiveWebView(_ transparent: Bool) {
         paperView.isHidden = transparent
         if transparent {
-            fallbackSnapshotView?.removeFromSuperview()
-            fallbackSnapshotView = nil
+            clearFallbackSnapshot()
             imageView.image = nil
             imageView.isHidden = true
         }
@@ -2796,6 +2803,12 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         CATransaction.commit()
     }
 
+    func fallbackSnapshotForLockedCover(direction: Int) -> UIView? {
+        let sheet = direction > 0 ? underSheetView : overSheetView
+        guard slideLayersActive, !isHidden, !sheet.isHidden else { return nil }
+        return sheet.attachedFallbackSnapshot
+    }
+
     func lockCommittedCover(direction: Int) {
         clearCachedSettle()
 #if DEBUG
@@ -2972,28 +2985,31 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
             return abs(epoch - epochMs) <= PassiveSlideTouchTrackerGestureRecognizer.touchTargetEpochToleranceMs
         }
     }
-    private var previousStart: ContactStart?
-    private var latestStart: ContactStart?
+    // Only the newest contact and the last ended flick are actionable.
+    // Older starts can still make a delayed target ambiguous.
+    private var contactStarts: [ContactStart] = []
 
-    private enum TargetContact { case active, ended }
+    private enum TargetContact { case active(Int), ended(Int) }
 
     private func targetContact(startEpochMs: Double, x: Double, y: Double) -> TargetContact? {
-        let prior = previousStart?.matches(startEpochMs, x: x, y: y) == true
-        let latest = latestStart?.matches(startEpochMs, x: x, y: y) == true
-        // Clock skew can exceed the gap between contacts. Never guess when
-        // both are plausible, even if one timestamp is closer.
-        guard prior != latest else { return nil }
-        if latest { return hasActiveTouch ? .active : .ended }
-        guard hasActiveTouch, touchTarget == nil, !touchTargetInvalidated else { return nil }
-        return .ended
+        var match: Int?
+        for index in contactStarts.indices where contactStarts[index].matches(startEpochMs, x: x, y: y) {
+            guard match == nil else { return nil }
+            match = index
+        }
+        guard let match else { return nil }
+        if match == contactStarts.count - 1 { return hasActiveTouch ? .active(match) : .ended(match) }
+        guard match == contactStarts.count - 2, hasActiveTouch,
+              touchTarget == nil, !touchTargetInvalidated else { return nil }
+        return .ended(match)
     }
 
     // WebKit and UIKit report the same touch through independent event queues.
     // Match the physical start rather than the time the script message arrived.
     func updateTouchTarget(startEpochMs: Double, x: Double, y: Double, allowLeft: Bool, allowRight: Bool) -> Bool {
         guard !touchTargetInvalidated,
-              targetContact(startEpochMs: startEpochMs, x: x, y: y) == .active else { return false }
-        latestStart?.reportedEpochMs = startEpochMs
+              case let .active(index)? = targetContact(startEpochMs: startEpochMs, x: x, y: y) else { return false }
+        contactStarts[index].reportedEpochMs = startEpochMs
         guard allowLeft || allowRight else {
             if touchTarget == nil || touchTarget?.startEpochMs == startEpochMs { invalidateTouchTarget() }
             return false
@@ -3015,7 +3031,7 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         allowRight: Bool,
         nowUptime: CFTimeInterval = CACurrentMediaTime()
     ) -> EndedTouchSnapshot? {
-        guard targetContact(startEpochMs: startEpochMs, x: x, y: y) == .ended,
+        guard case let .ended(index)? = targetContact(startEpochMs: startEpochMs, x: x, y: y),
               let snapshot = lastEndedTouch,
               !snapshot.cancelled,
               !snapshot.rejectedAsVerticalOrDelayed,
@@ -3023,11 +3039,7 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
               !snapshot.hadTouchTargetResolution,
               !snapshot.touchTargetInvalidated,
               nowUptime - snapshot.recordedAtUptime <= Self.lateTouchTargetWindowSeconds else { return nil }
-        if hasActiveTouch {
-            previousStart?.reportedEpochMs = startEpochMs
-        } else {
-            latestStart?.reportedEpochMs = startEpochMs
-        }
+        contactStarts[index].reportedEpochMs = startEpochMs
         guard allowLeft || allowRight else {
             lastEndedTouch?.touchTargetInvalidated = true
             return nil
@@ -3101,9 +3113,15 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         horizontalClaimDirection = nil
         touchTarget = nil
         touchTargetInvalidated = false
-        // Keep only the immediately preceding contact until this one ends.
-        previousStart = latestStart
-        latestStart = ContactStart(epochMs: startEpochMs, x: x, y: y)
+        // Two ±80 ms windows can overlap across several rapid contacts.
+        // Keep identities that could match either actionable contact.
+        if let previous = contactStarts.last {
+            let span = 2 * Self.touchTargetEpochToleranceMs
+            contactStarts.removeAll {
+                abs($0.epochMs - previous.epochMs) > span && abs($0.epochMs - startEpochMs) > span
+            }
+        }
+        contactStarts.append(ContactStart(epochMs: startEpochMs, x: x, y: y))
         samples = [RawSample(x: x, timeMs: timeMs)]
         onTouchesBegan?()
     }
@@ -3384,8 +3402,7 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
     }
 
     func clearEndedTouch() {
-        previousStart = nil
-        latestStart = nil
+        contactStarts.removeAll()
         lastEndedTouch = nil
     }
 }
@@ -6876,8 +6893,7 @@ final class EBookNativeSlideCoordinator {
             kind = .crossChapter
         }
 
-        // Require a real snapshot of the outgoing destination page—or an instant <1ms live
-        // snapshotView when chaining off a live-revealed miss page—so we never slide blank-on-blank.
+        // Require rendered content for the outgoing destination page before chaining.
         let outgoingNavHidden = outgoingSession.destinationNavHidden
         let cachedOutgoingImage = context.flatMap {
             ringBuffer.matchingEntry(
@@ -6888,8 +6904,18 @@ final class EBookNativeSlideCoordinator {
             )?.image
         }
         let outgoingFallbackView: AnyObject? = {
-            guard cachedOutgoingImage == nil,
-                  outgoingSession.isLiveUnderneathRevealed,
+            guard cachedOutgoingImage == nil else { return nil }
+            // Cancelling a chained drag can leave its frozen source as the locked cover.
+            // The WebView may still be committing underneath, so reuse the displayed snapshot.
+            if outgoingSession.isNativeChained, outgoingSession.covering,
+               outgoingSession.page == outgoingSession.targetPage,
+               let coverContext = outgoingSession.commitContext,
+               matchingKnownState?.context == coverContext,
+               let overlay = overlayView as? SlideTransitionOverlayView,
+               let snapshot = overlay.fallbackSnapshotForLockedCover(direction: outgoingSession.direction) {
+                return snapshot
+            }
+            guard outgoingSession.isLiveUnderneathRevealed,
                   webView.window != nil,
                   webView.bounds.width >= 2,
                   webView.bounds.height >= 2 else {
