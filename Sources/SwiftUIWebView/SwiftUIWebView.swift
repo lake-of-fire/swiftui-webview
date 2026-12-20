@@ -6423,6 +6423,7 @@ public class WebViewNavigator: NSObject, ObservableObject {
     public let nativeLookupHitTesting = WebViewNativeLookupHitTestStore()
     @MainActor public var ebookSlideChromeLabels: EBookSlideChromeLabels?
     @MainActor public var onEBookSlideTransitionActiveChanged: (@MainActor (Bool) -> Void)?
+    @MainActor public var onEBookSlideHighlightTransitionRevealed: (@MainActor (EBookSlideHighlightRevealTransition) -> Void)?
     @MainActor private var contentRulesBypassGate = WebViewContentRulesBypassGate()
     @MainActor private var pendingRequestLoadGeneration: Int = 0
     @MainActor private var pendingRequestLoadTask: Task<Void, Never>?
@@ -11474,6 +11475,11 @@ public class WebViewController: UIViewController {
     @MainActor
     func notifySlideTransitionActiveChanged(_ isActive: Bool) {
         slideNavigator?.onEBookSlideTransitionActiveChanged?(isActive)
+    }
+
+    @MainActor
+    func notifySlideHighlightTransitionRevealed(_ transition: EBookSlideHighlightRevealTransition) {
+        slideNavigator?.onEBookSlideHighlightTransitionRevealed?(transition)
     }
 
     @MainActor

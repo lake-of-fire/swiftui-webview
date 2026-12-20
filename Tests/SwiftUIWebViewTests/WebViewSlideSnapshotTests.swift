@@ -2,7 +2,7 @@ import CoreGraphics
 import WebKit
 import XCTest
 #if os(iOS)
-import class SwiftUI.UIHostingController
+import SwiftUI
 import UIKit
 #if DEBUG
 import Metal
@@ -1338,9 +1338,17 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         }
 
         var onSlideTransitionActiveChanged: ((Bool) -> Void)?
+        var slideHighlightTransitionEvents: [EBookSlideHighlightRevealTransition] = []
+        var orderedSlideCallbacks: [String] = []
         func notifySlideTransitionActiveChanged(_ isActive: Bool) {
             slideTransitionActiveEvents.append(isActive)
+            orderedSlideCallbacks.append("active:\(isActive)")
             onSlideTransitionActiveChanged?(isActive)
+        }
+
+        func notifySlideHighlightTransitionRevealed(_ transition: EBookSlideHighlightRevealTransition) {
+            slideHighlightTransitionEvents.append(transition)
+            orderedSlideCallbacks.append("highlight:\(transition.fromHidden)->\(transition.toHidden)")
         }
 
         var returnRealDisplayLink = false
@@ -7921,6 +7929,294 @@ final class WebViewSlideSnapshotTests: XCTestCase {
                                     "Delayed Touch 1 touchTarget must not downgrade Touch 2's pending maxTouchStartEpochMs")
         XCTAssertTrue(finalCall.suppress,
                       "Delayed Touch 1 touchTarget must preserve suppressActivePointer == true while Touch 2 is native-chained")
+    }
+
+    @MainActor
+    func testEBookMarkReadControlHitTestsAsUIControlOverWKWebViewAndAbsorbsWhenBusy() {
+        struct WebViewBackdrop: UIViewRepresentable {
+            let webView: WKWebView
+            func makeUIView(context: Context) -> WKWebView { webView }
+            func updateUIView(_ uiView: WKWebView, context: Context) {}
+        }
+
+        struct HostOverlay: View {
+            let webView: WKWebView
+            let isRead: Bool
+            let canUnmark: Bool
+            let navigationHidden: Bool
+            let isEnabled: Bool
+            let absorbsTouches: Bool
+            let onTap: () -> Void
+
+            var body: some View {
+                ZStack {
+                    WebViewBackdrop(webView: webView)
+                    VStack {
+                        Spacer(minLength: 0)
+                        EBookMarkReadControl(
+                            isRead: isRead,
+                            canUnmark: canUnmark,
+                            navigationHidden: navigationHidden,
+                            isEnabled: isEnabled,
+                            absorbsTouches: absorbsTouches,
+                            accessibilityLabel: isRead ? "Unmark Page as Read" : "Mark Read",
+                            accessibilityValue: isRead ? "read" : (navigationHidden ? "navigation-hidden" : "navigation-visible"),
+                            action: onTap
+                        )
+                        .frame(width: EBookMarkReadFace.controlSize, height: EBookMarkReadFace.controlSize)
+                        .padding(.bottom, 27)
+                    }
+                    .ignoresSafeArea(.container, edges: .bottom)
+                    .zIndex(2)
+                }
+            }
+        }
+
+        let scene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first(where: { $0.activationState == .foregroundActive })
+            ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first
+        let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        defer { window.isHidden = true }
+        let webView = WKWebView(frame: window.bounds)
+        var tapCount = 0
+        let hosting = UIHostingController(rootView: HostOverlay(
+            webView: webView,
+            isRead: false,
+            canUnmark: false,
+            navigationHidden: false,
+            isEnabled: true,
+            absorbsTouches: true,
+            onTap: { tapCount += 1 }
+        ))
+        window.rootViewController = hosting
+        window.makeKeyAndVisible()
+        hosting.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+
+        let controlCenter = CGPoint(x: window.bounds.midX, y: window.bounds.maxY - 27 - EBookMarkReadFace.controlSize / 2)
+
+        // 1. Unread + nav visible: must hit EBookMarkReadControlView (UIControl), never WKWebView.
+        let hitUnreadVisible = window.hitTest(controlCenter, with: nil)
+        guard let control = hitUnreadVisible as? EBookMarkReadControlView else {
+            return XCTFail("Expected EBookMarkReadControlView hit over WKWebView, got \(String(describing: hitUnreadVisible))")
+        }
+        XCTAssertTrue(control is UIControl)
+        XCTAssertEqual(control.renderedNavigationHiddenForTesting, false)
+        control.sendActions(for: .touchUpInside)
+        XCTAssertEqual(tapCount, 1)
+        XCTAssertTrue(control.accessibilityActivate())
+        XCTAssertEqual(tapCount, 2)
+
+        // 2. Unread + nav hidden: still hits UIControl even near lower edge (inside bottom safe area).
+        hosting.rootView = HostOverlay(
+            webView: webView,
+            isRead: false,
+            canUnmark: false,
+            navigationHidden: true,
+            isEnabled: true,
+            absorbsTouches: true,
+            onTap: { tapCount += 1 }
+        )
+        hosting.view.layoutIfNeeded()
+        let lowerEdge = CGPoint(x: window.bounds.midX, y: window.bounds.maxY - 27 - 5)
+        let hitUnreadHidden = window.hitTest(lowerEdge, with: nil)
+        XCTAssertTrue(hitUnreadHidden is EBookMarkReadControlView,
+                      "Expected lower edge of shrunk unread Mark Read button to hit UIControl, got \(String(describing: hitUnreadHidden))")
+        XCTAssertEqual((hitUnreadHidden as? EBookMarkReadControlView)?.renderedNavigationHiddenForTesting, true)
+
+        // 3. Read (green) state: rendered face ignores navigationHidden completely, while undo still taps.
+        hosting.rootView = HostOverlay(
+            webView: webView,
+            isRead: true,
+            canUnmark: true,
+            navigationHidden: true,
+            isEnabled: true,
+            absorbsTouches: true,
+            onTap: { tapCount += 1 }
+        )
+        hosting.view.layoutIfNeeded()
+        let hitRead = window.hitTest(controlCenter, with: nil) as? EBookMarkReadControlView
+        XCTAssertNotNil(hitRead)
+        XCTAssertEqual(hitRead?.renderedNavigationHiddenForTesting, false,
+                       "Marked-read green face must not vary with navigationHidden")
+        XCTAssertEqual(
+            EBookMarkReadFace(isRead: true, canUnmark: true, navigationHidden: false).diameter,
+            EBookMarkReadFace(isRead: true, canUnmark: true, navigationHidden: true).diameter
+        )
+        XCTAssertEqual(
+            EBookMarkReadFace(isRead: true, canUnmark: false, navigationHidden: false).diameter,
+            EBookMarkReadFace(isRead: true, canUnmark: false, navigationHidden: true).diameter
+        )
+        hitRead?.sendActions(for: .touchUpInside)
+        XCTAssertEqual(tapCount, 3)
+
+        // 4. Visible + disabled (e.g. busy): must still absorb taps (never leak to WKWebView) without firing action.
+        hosting.rootView = HostOverlay(
+            webView: webView,
+            isRead: false,
+            canUnmark: false,
+            navigationHidden: false,
+            isEnabled: false,
+            absorbsTouches: true,
+            onTap: { tapCount += 1 }
+        )
+        hosting.view.layoutIfNeeded()
+        let hitDisabledVisible = window.hitTest(controlCenter, with: nil) as? EBookMarkReadControlView
+        XCTAssertNotNil(hitDisabledVisible, "Visible disabled Mark Read button must absorb touches instead of leaking to WKWebView")
+        hitDisabledVisible?.sendActions(for: .touchUpInside)
+        XCTAssertFalse(hitDisabledVisible?.accessibilityActivate() ?? true)
+        XCTAssertEqual(tapCount, 3)
+
+        // 5. Hidden (absorbsTouches == false): must pass through to WKWebView underneath.
+        hosting.rootView = HostOverlay(
+            webView: webView,
+            isRead: false,
+            canUnmark: false,
+            navigationHidden: true,
+            isEnabled: false,
+            absorbsTouches: false,
+            onTap: { tapCount += 1 }
+        )
+        hosting.view.layoutIfNeeded()
+        let hitHidden = window.hitTest(controlCenter, with: nil)
+        XCTAssertFalse(hitHidden is EBookMarkReadControlView,
+                       "Hidden Mark Read button must pass touches through to WKWebView")
+    }
+
+    @MainActor
+    func testIncomingSlideCardHoldsSourceMarkReadNavHiddenAndNotifiesHighlightRevealBeforeCoverLift() async throws {
+        guard !UIAccessibility.isReduceMotionEnabled,
+              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive }) else {
+            throw XCTSkip("Requires an animated foreground window")
+        }
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        let host = MockSlideHost(frame: window.bounds)
+        host.returnRealDisplayLink = true
+        host.enablesImmediateNativeIdleTouchSlide = true
+        host.slideChromeLabels = EBookSlideChromeLabels(
+            bookTitleLabel: "Test Book",
+            pagesLeftLabel: "5 pages left in chapter",
+            showsTopLabels: true,
+            showsPagesLeft: true,
+            allowsTopLabelsWhenNavVisible: true,
+            usesPhoneTopLayout: true,
+            bottomPercentText: "20%",
+            currentPageNumber: 2,
+            totalBookPages: 10,
+            topInset: 59,
+            bottomPadding: 73,
+            showsMarkReadButton: true,
+            hidesMarkReadWhenNavHidden: false,
+            currentPageIsRead: false,
+            currentPageCanUnmark: false,
+            liveNavigationHidden: false,
+            markReadBottomPadding: 27,
+            isDarkMode: false
+        )
+        let web = host.webView
+        let overlay = SlideTransitionOverlayView(frame: window.bounds)
+        window.rootViewController?.view.addSubview(web)
+        window.rootViewController?.view.addSubview(overlay)
+        window.makeKeyAndVisible()
+        overlay.curlEnabled = false
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(
+            host: host,
+            overlayView: overlay,
+            touchTracker: tracker
+        )
+        defer {
+            coordinator.teardown()
+            window.isHidden = true
+        }
+
+        coordinator.callAsyncJSOverrideForTesting = { body, _ in
+            if body.contains("manabiFinishNativeSlide") || body.contains("manabiCommitNativeChainedTurn") {
+                return [
+                    "ok": true,
+                    "moved": true,
+                    "reading": "ltr",
+                    "liveNavHidden": true,
+                    "sectionIndex": 0,
+                    "pageIndex": 2,
+                    "totalPages": 10,
+                    "trackingSignature": "sig-1",
+                    "hasPrevSection": false,
+                    "hasNextSection": true,
+                    "hasHorizontalNestedScrollers": false,
+                    "highlightTransition": 7,
+                    "highlightTransitionFromHidden": false,
+                    "highlightTransitionToHidden": true
+                ]
+            }
+            return ["ok": true]
+        }
+
+        let context = makeContext(
+            packageURL: "ebook://mark-read-highlight-sync",
+            sectionIndex: 0,
+            totalPages: 10,
+            presentationSignature: "light",
+            viewportSize: web.bounds.size
+        )
+        coordinator.storeSnapshotForTesting(
+            makeTestImage(),
+            for: .init(context: context, pageIndex: 1, capturedNavHidden: false, trackingSignature: "sig-1"),
+            anchorPage: 1
+        )
+        coordinator.storeSnapshotForTesting(
+            makeTestImage(),
+            for: .init(context: context, pageIndex: 2, capturedNavHidden: false, trackingSignature: "sig-1"),
+            anchorPage: 1
+        )
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "packageURL": "ebook://mark-read-highlight-sync",
+            "presentationSignature": "light",
+            "sectionIndex": 0,
+            "pageIndex": 1,
+            "totalPages": 10,
+            "reading": "ltr",
+            "hasPrevSection": false,
+            "hasNextSection": true,
+            "viewportWidth": Double(web.bounds.width),
+            "viewportHeight": Double(web.bounds.height),
+            "paperColor": "#ffffff",
+            "liveNavHidden": false,
+            "trackingSignature": "sig-1",
+            "hasHorizontalNestedScrollers": false
+        ], webView: web)
+        coordinator.recordPageReadStateForTesting(isRead: false, canUnmark: false, forPage: 1, context: context, trackingSignature: "sig-1")
+        coordinator.recordPageReadStateForTesting(isRead: false, canUnmark: false, forPage: 2, context: context, trackingSignature: "sig-1")
+
+        let t0 = CACurrentMediaTime()
+        beginEligibleSlideTouch(tracker, coordinator, web, x: 300, y: 200, timeMs: 0, startUptime: t0)
+        tracker.moveSyntheticTouchForTesting(x: 180, y: 200, timeMs: 16, nowUptime: t0 + 0.016)
+
+        // Incoming card for page 2 (forward turn from navHidden=false -> true) must keep
+        // unread Mark Read face in sourceNavHidden (false, 43pt) matching the staged highlights.
+        XCTAssertEqual(overlay.overSheetView.markReadFace?.navigationHidden, false)
+        XCTAssertEqual(overlay.underSheetView.markReadFace?.navigationHidden, false)
+        XCTAssertEqual(overlay.underSheetView.markReadFace?.diameter, EBookMarkReadFace.controlSize)
+
+        tracker.endSyntheticTouchForTesting(x: 60, y: 200, timeMs: 32, nowUptime: t0 + 0.032)
+        for _ in 0..<120 where host.slideHighlightTransitionEvents.isEmpty {
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertEqual(
+            host.slideHighlightTransitionEvents,
+            [EBookSlideHighlightRevealTransition(fromHidden: false, toHidden: true)]
+        )
+        guard let highlightIdx = host.orderedSlideCallbacks.firstIndex(of: "highlight:false->true"),
+              let inactiveIdx = host.orderedSlideCallbacks.lastIndex(of: "active:false") else {
+            return XCTFail("Expected highlight reveal before cover lift, got \(host.orderedSlideCallbacks)")
+        }
+        XCTAssertLessThan(highlightIdx, inactiveIdx,
+                          "Highlight transition must be staged on host immediately before slide cover lifts")
     }
 #endif
 }

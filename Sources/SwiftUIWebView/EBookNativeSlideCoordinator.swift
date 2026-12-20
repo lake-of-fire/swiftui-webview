@@ -78,6 +78,16 @@ public struct EBookSlideCornerRadii: Equatable, Hashable, Sendable {
     }
 }
 
+public struct EBookSlideHighlightRevealTransition: Equatable, Sendable {
+    public let fromHidden: Bool
+    public let toHidden: Bool
+
+    public init(fromHidden: Bool, toHidden: Bool) {
+        self.fromHidden = fromHidden
+        self.toHidden = toHidden
+    }
+}
+
 public struct EBookMarkReadFaceAppearance: Equatable {
     public static let percentLabelColor = Color.secondary
 
@@ -252,7 +262,8 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
         direction: Int = 1,
         pageIsReadOverride: Bool? = nil,
         pageCanUnmarkOverride: Bool? = nil,
-        isChainedContinuation: Bool = false
+        isChainedContinuation: Bool = false,
+        markReadNavHidden: Bool? = nil
     ) -> EBookSlideSheetLabels {
         let anchorPage = (self.sectionIndex == currentSectionIndex ? self.sectionPageIndex : nil) ?? sourcePage
         let pageDelta = pageIndex - anchorPage
@@ -260,9 +271,12 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
         // to its page in a chain carries the visibility of the arriving card.
         let isLiveAnchor = isCurrentSheet && pageDelta == 0 && !isChainedContinuation
         let navHidden = isLiveAnchor ? liveNavigationHidden ?? navHidden : navHidden
+        let resolvedMarkReadNavHidden = isLiveAnchor
+            ? (liveNavigationHidden ?? markReadNavHidden ?? navHidden)
+            : (markReadNavHidden ?? navHidden)
         let resolvedMarkRead: (visible: Bool, isRead: Bool) = {
             guard showsMarkReadButton else { return (false, false) }
-            if hidesMarkReadWhenNavHidden && navHidden {
+            if hidesMarkReadWhenNavHidden && resolvedMarkReadNavHidden {
                 return (false, false)
             }
             if kind == .crossChapter && !isCurrentSheet {
@@ -342,7 +356,7 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
             markReadIsRead: resolvedMarkRead.isRead,
             markReadCanUnmark: canUnmark,
             markReadCommandPending: isLiveAnchor && currentPageMarkReadCommandPending,
-            markReadNavHidden: navHidden,
+            markReadNavHidden: resolvedMarkReadNavHidden,
             markReadBottomPadding: markReadBottomPadding,
             isDarkMode: isDarkMode
         )
@@ -1524,6 +1538,7 @@ internal protocol EBookNativeSlideHost: AnyObject {
     func cancelNativeLookupForSlidePageTurn()
     func makeSlideDisplayLink(target: Any, selector: Selector) -> CADisplayLink?
     func notifySlideTransitionActiveChanged(_ isActive: Bool)
+    func notifySlideHighlightTransitionRevealed(_ transition: EBookSlideHighlightRevealTransition)
 }
 
 extension EBookNativeSlideHost {
@@ -1532,6 +1547,7 @@ extension EBookNativeSlideHost {
     var isNativeLookupPresentedForSlide: Bool { false }
     var slideChromeLabels: EBookSlideChromeLabels? { nil }
     func notifySlideTransitionActiveChanged(_: Bool) {}
+    func notifySlideHighlightTransitionRevealed(_: EBookSlideHighlightRevealTransition) {}
 }
 
 @MainActor
@@ -1687,12 +1703,274 @@ public struct EBookMarkReadFace: View {
                                 ? (navigationHidden ? 0.15 : 0.075) : 0), lineWidth: 1)
                         }
                 }
-                .shadow(color: .black.opacity(appearance.showsCustomDropShadow ? (navigationHidden ? 0.109 : 0.141) : 0),
-                        radius: navigationHidden ? 4.6 : 8.8, y: navigationHidden ? 2.55 : 3.3)
+                .shadow(
+                    color: .black.opacity(appearance.showsCustomDropShadow ? (navigationHidden ? 0.109 : 0.141) : 0),
+                    radius: appearance.showsCustomDropShadow ? (navigationHidden ? 4.6 : 8.8) : 0,
+                    y: appearance.showsCustomDropShadow ? (navigationHidden ? 2.55 : 3.3) : 0
+                )
             }
         }
         .scaleEffect(diameter / Self.controlSize)
         .frame(width: Self.controlSize, height: Self.controlSize)
+    }
+}
+
+@MainActor
+private struct EBookMarkReadControlHostRoot: View {
+    let isRead: Bool
+    let canUnmark: Bool
+    let navigationHidden: Bool
+    let isCommandPending: Bool
+    let animatesNavigationTransition: Bool
+    let navigationTransitionDuration: Double
+
+    var body: some View {
+        let effectiveNavigationHidden = isRead ? false : navigationHidden
+        EBookMarkReadFace(
+            isRead: isRead,
+            canUnmark: canUnmark,
+            navigationHidden: effectiveNavigationHidden,
+            isCommandPending: isCommandPending
+        )
+        .animation(.default, value: isCommandPending)
+        .animation(
+            animatesNavigationTransition
+                ? .easeOut(duration: navigationTransitionDuration)
+                : nil,
+            value: effectiveNavigationHidden
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .ignoresSafeArea()
+    }
+}
+
+@MainActor
+public final class EBookMarkReadControlView: UIControl {
+    public static let minimumHitDiameter: CGFloat = 44
+
+    private let host: UIHostingController<EBookMarkReadControlHostRoot>
+    private var currentRoot: EBookMarkReadControlHostRoot
+    private var onTap: (() -> Void)?
+
+    internal var renderedNavigationHiddenForTesting: Bool {
+        currentRoot.isRead ? false : currentRoot.navigationHidden
+    }
+
+    public override init(frame: CGRect) {
+        let initialRoot = EBookMarkReadControlHostRoot(
+            isRead: false,
+            canUnmark: false,
+            navigationHidden: false,
+            isCommandPending: false,
+            animatesNavigationTransition: false,
+            navigationTransitionDuration: 0.30
+        )
+        self.currentRoot = initialRoot
+        let host = UIHostingController(rootView: initialRoot)
+        if #available(iOS 16.4, *) {
+            host.safeAreaRegions = []
+        }
+        host.view.backgroundColor = .clear
+        host.view.isUserInteractionEnabled = false
+        host.view.clipsToBounds = false
+        self.host = host
+        super.init(frame: frame)
+        backgroundColor = .clear
+        clipsToBounds = false
+        isAccessibilityElement = true
+        accessibilityTraits = [.button]
+        addSubview(host.view)
+        addTarget(self, action: #selector(handleTouchUpInside), for: .touchUpInside)
+    }
+
+    @available(*, unavailable)
+    public required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    public override var intrinsicContentSize: CGSize {
+        CGSize(width: EBookMarkReadFace.controlSize, height: EBookMarkReadFace.controlSize)
+    }
+
+    public override var isHighlighted: Bool {
+        didSet {
+            guard oldValue != isHighlighted else { return }
+            let targetScale: CGFloat = (isEnabled && isHighlighted) ? 0.94 : 1.0
+            UIView.animate(withDuration: 0.12, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
+                self.transform = CGAffineTransform(scaleX: targetScale, y: targetScale)
+            }
+        }
+    }
+
+    public override func layoutSubviews() {
+        super.layoutSubviews()
+        if host.view.frame != bounds {
+            host.view.frame = bounds
+        }
+    }
+
+    public override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        guard isUserInteractionEnabled, !isHidden, alpha > 0.01 else { return false }
+        let radius = max(bounds.width, bounds.height, Self.minimumHitDiameter) * 0.5
+        let dx = point.x - bounds.midX
+        let dy = point.y - bounds.midY
+        return (dx * dx + dy * dy) <= (radius * radius)
+    }
+
+    public override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        // UIControl.hitTest returns nil when isEnabled == false, which would let
+        // taps on a visible busy/non-undoable Mark Read button pass through to
+        // WKWebView and toggle navigation chrome. Keep absorbing hits while visible.
+        guard isUserInteractionEnabled, !isHidden, alpha > 0.01, self.point(inside: point, with: event) else {
+            return nil
+        }
+        return self
+    }
+
+    public override func accessibilityActivate() -> Bool {
+        guard isEnabled, isUserInteractionEnabled else { return false }
+        onTap?()
+        return true
+    }
+
+    @objc private func handleTouchUpInside() {
+        guard isEnabled else { return }
+        onTap?()
+    }
+
+    func update(
+        isRead: Bool,
+        canUnmark: Bool,
+        navigationHidden: Bool,
+        isCommandPending: Bool,
+        animatesNavigationTransition: Bool,
+        navigationTransitionDuration: Double,
+        isEnabled: Bool,
+        absorbsTouches: Bool,
+        accessibilityLabel: String,
+        accessibilityValue: String,
+        isDarkMode: Bool,
+        onTap: @escaping () -> Void
+    ) {
+        self.onTap = onTap
+        if self.isEnabled != isEnabled {
+            self.isEnabled = isEnabled
+            if !isEnabled, transform != .identity {
+                transform = .identity
+            }
+        }
+        if isUserInteractionEnabled != absorbsTouches {
+            isUserInteractionEnabled = absorbsTouches
+        }
+        let targetTraits: UIAccessibilityTraits = isEnabled ? [.button] : [.button, .notEnabled]
+        if accessibilityTraits != targetTraits {
+            accessibilityTraits = targetTraits
+        }
+        if self.accessibilityLabel != accessibilityLabel {
+            self.accessibilityLabel = accessibilityLabel
+        }
+        if self.accessibilityValue != accessibilityValue {
+            self.accessibilityValue = accessibilityValue
+        }
+        let style: UIUserInterfaceStyle = isDarkMode ? .dark : .light
+        if host.overrideUserInterfaceStyle != style {
+            host.overrideUserInterfaceStyle = style
+        }
+        let nextRoot = EBookMarkReadControlHostRoot(
+            isRead: isRead,
+            canUnmark: canUnmark,
+            navigationHidden: navigationHidden,
+            isCommandPending: isCommandPending,
+            animatesNavigationTransition: animatesNavigationTransition,
+            navigationTransitionDuration: navigationTransitionDuration
+        )
+        if currentRoot.isRead != nextRoot.isRead
+            || currentRoot.canUnmark != nextRoot.canUnmark
+            || currentRoot.navigationHidden != nextRoot.navigationHidden
+            || currentRoot.isCommandPending != nextRoot.isCommandPending
+            || currentRoot.animatesNavigationTransition != nextRoot.animatesNavigationTransition
+            || currentRoot.navigationTransitionDuration != nextRoot.navigationTransitionDuration {
+            currentRoot = nextRoot
+            host.rootView = nextRoot
+        }
+    }
+}
+
+/// Real UIKit `UIControl` hosting `EBookMarkReadFace` so touches over `WKWebView`
+/// hit-test deterministically on iOS 26 Liquid Glass and are recognized as a
+/// `UIControl` by window-level bottom safe-area tap probes.
+@MainActor
+public struct EBookMarkReadControl: UIViewRepresentable {
+    public let isRead: Bool
+    public let canUnmark: Bool
+    public let navigationHidden: Bool
+    public let isCommandPending: Bool
+    public let animatesNavigationTransition: Bool
+    public let navigationTransitionDuration: Double
+    public let isEnabled: Bool
+    public let absorbsTouches: Bool
+    public let accessibilityLabelText: String
+    public let accessibilityValueText: String
+    public let action: () -> Void
+
+    public init(
+        isRead: Bool,
+        canUnmark: Bool = false,
+        navigationHidden: Bool,
+        isCommandPending: Bool = false,
+        animatesNavigationTransition: Bool = true,
+        navigationTransitionDuration: Double = 0.30,
+        isEnabled: Bool,
+        absorbsTouches: Bool,
+        accessibilityLabel: String,
+        accessibilityValue: String,
+        action: @escaping () -> Void
+    ) {
+        self.isRead = isRead
+        self.canUnmark = isRead && canUnmark
+        self.navigationHidden = navigationHidden
+        self.isCommandPending = isCommandPending
+        self.animatesNavigationTransition = animatesNavigationTransition
+        self.navigationTransitionDuration = navigationTransitionDuration
+        self.isEnabled = isEnabled
+        self.absorbsTouches = absorbsTouches
+        self.accessibilityLabelText = accessibilityLabel
+        self.accessibilityValueText = accessibilityValue
+        self.action = action
+    }
+
+    public func makeUIView(context: Context) -> EBookMarkReadControlView {
+        let control = EBookMarkReadControlView(
+            frame: CGRect(x: 0, y: 0, width: EBookMarkReadFace.controlSize, height: EBookMarkReadFace.controlSize)
+        )
+        updateUIView(control, context: context)
+        return control
+    }
+
+    public func updateUIView(_ uiView: EBookMarkReadControlView, context: Context) {
+        uiView.update(
+            isRead: isRead,
+            canUnmark: canUnmark,
+            navigationHidden: navigationHidden,
+            isCommandPending: isCommandPending,
+            animatesNavigationTransition: animatesNavigationTransition,
+            navigationTransitionDuration: navigationTransitionDuration,
+            isEnabled: isEnabled,
+            absorbsTouches: absorbsTouches,
+            accessibilityLabel: accessibilityLabelText,
+            accessibilityValue: accessibilityValueText,
+            isDarkMode: context.environment.colorScheme == .dark,
+            onTap: action
+        )
+    }
+
+    @available(iOS 16.0, *)
+    public func sizeThatFits(
+        _ proposal: ProposedViewSize,
+        uiView: EBookMarkReadControlView,
+        context: Context
+    ) -> CGSize? {
+        CGSize(width: EBookMarkReadFace.controlSize, height: EBookMarkReadFace.controlSize)
     }
 }
 
@@ -4503,6 +4781,21 @@ final class EBookNativeSlideCoordinator {
     private var pageReadStatesTrackingSignature: String = ""
     nonisolated(unsafe) private var notificationTokens: [NSObjectProtocol] = []
 
+    internal func recordPageReadStateForTesting(
+        isRead: Bool,
+        canUnmark: Bool,
+        forPage pageIndex: Int,
+        context: EBookSlideSnapshotContext?,
+        trackingSignature: String?
+    ) {
+        recordPageReadState(
+            PageReadState(isRead: isRead, canUnmark: canUnmark),
+            forPage: pageIndex,
+            context: context,
+            trackingSignature: trackingSignature
+        )
+    }
+
     private func recordPageReadState(
         _ state: PageReadState,
         forPage pageIndex: Int,
@@ -4594,20 +4887,37 @@ final class EBookNativeSlideCoordinator {
             isCurrentSheet: false,
             direction: session.direction,
             pageIsReadOverride: state.isRead,
-            pageCanUnmarkOverride: state.canUnmark
+            pageCanUnmarkOverride: state.canUnmark,
+            markReadNavHidden: session.sourceNavHidden
         )
         overlayView.updateNeighborChromeLabels(neighborLabels, direction: session.direction)
     }
 
-    private var pendingHighlightTransition: Int?
+    private struct PendingHighlightTransition {
+        let token: Int
+        let fromHidden: Bool
+        let toHidden: Bool
+    }
+
+    private var pendingHighlightTransition: PendingHighlightTransition?
 
     private func setSlideTransitionActivePublished(_ active: Bool) {
 #if os(iOS)
         if !active && endcapChrome != nil { return }
 #endif
-        if !active, let token = pendingHighlightTransition {
+        var revealedHighlightTransition: EBookSlideHighlightRevealTransition?
+        if !active, let pending = pendingHighlightTransition {
             pendingHighlightTransition = nil
-            host?.webView.evaluateJavaScript("window.reader?.revealNativeSlideHighlights?.(\(token))", completionHandler: nil)
+            host?.webView.evaluateJavaScript("window.reader?.revealNativeSlideHighlights?.(\(pending.token))", completionHandler: nil)
+            if pending.fromHidden != pending.toHidden {
+                revealedHighlightTransition = EBookSlideHighlightRevealTransition(
+                    fromHidden: pending.fromHidden,
+                    toHidden: pending.toHidden
+                )
+            }
+        }
+        if let revealedHighlightTransition {
+            host?.notifySlideHighlightTransitionRevealed(revealedHighlightTransition)
         }
         guard isSlideTransitionActivePublished != active else { return }
         isSlideTransitionActivePublished = active
@@ -4697,7 +5007,8 @@ final class EBookNativeSlideCoordinator {
                 isCurrentSheet: false,
                 direction: direction,
                 pageIsReadOverride: neighborPageReadOverride?.isRead,
-                pageCanUnmarkOverride: neighborPageReadOverride?.canUnmark
+                pageCanUnmarkOverride: neighborPageReadOverride?.canUnmark,
+                markReadNavHidden: sourceNavHidden
             )
         overlayView.setChromeLabels(
             current: currentLabels,
@@ -8269,7 +8580,16 @@ final class EBookNativeSlideCoordinator {
         }
 
         if let token = (result?["highlightTransition"] as? NSNumber)?.intValue {
-            pendingHighlightTransition = token
+            let fromHidden = (result?["highlightTransitionFromHidden"] as? Bool)
+                ?? activeSession?.sourceNavHidden
+                ?? !liveNavHidden
+            let toHidden = (result?["highlightTransitionToHidden"] as? Bool)
+                ?? liveNavHidden
+            pendingHighlightTransition = PendingHighlightTransition(
+                token: token,
+                fromHidden: fromHidden,
+                toHidden: toHidden
+            )
         }
         if let reportedTrackingSignature {
             if let deferred = pendingTrackingUpdate,
