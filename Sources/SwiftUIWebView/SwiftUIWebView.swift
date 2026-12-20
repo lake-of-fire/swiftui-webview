@@ -33,6 +33,104 @@ private func applyTopScrollEdgeEffectHidden(_ isHidden: Bool, to webView: WKWebV
 }
 #endif
 
+/// Delivered only to an opted-in document consumer. Request headers never
+/// enter WebViewState, history metadata or the SwiftUI binding.
+public enum WebViewMainFrameEvent: Sendable {
+    case committed(id: UUID, url: URL, request: URLRequest?, type: WKNavigationType,
+                   mimeType: String?, httpStatus: Int?)
+    case retired(id: UUID)
+}
+
+public typealias WebViewMainFrameHandler = @MainActor @Sendable (WebViewMainFrameEvent, WKWebsiteDataStore) -> Void
+
+/// WebKit supplies the navigation handle at provisional start and commit,
+/// but not at action/response policy time. Never use URL equality as ownership.
+@MainActor
+struct WebViewMainFrameDocuments {
+    private struct Action {
+        let request: URLRequest
+        let type: WKNavigationType
+    }
+    private struct Response {
+        let url: URL
+        let mimeType: String?
+        let status: Int?
+    }
+    private var accepted: Action?
+    private var awaitingStartURL: URL?
+    private var provisional: (navigation: AnyObject, action: Action?, response: Response?)?
+    private var current: (id: UUID, navigation: AnyObject?)?
+    // A page-cache traversal can restore a document without a new response.
+    // Retain only the response summary for that exact history item.
+    private var history: [(WKBackForwardListItem, Response)] = []
+
+    mutating func beginPolicy() {
+        accepted = nil
+    }
+
+    mutating func allow(_ request: URLRequest, type: WKNavigationType) {
+        // If WebKit has not supplied a start handle for the previous
+        // same-URL policy, neither set of request headers is safe to reuse.
+        defer { awaitingStartURL = request.url }
+        accepted = nil
+        guard request.url != awaitingStartURL,
+              request.httpMethod == "GET", request.httpBody == nil, request.httpBodyStream == nil,
+              type != .formSubmitted, type != .formResubmitted else { return }
+        accepted = Action(request: request, type: type)
+    }
+
+    mutating func start(_ navigation: AnyObject?) {
+        provisional = navigation.map { ($0, accepted, nil) }
+        accepted = nil
+        awaitingStartURL = nil
+    }
+
+    mutating func respond(_ response: URLResponse) {
+        provisional?.response = nil
+        guard let url = response.url else { return }
+        provisional?.response = Response(url: url, mimeType: response.mimeType,
+                                         status: (response as? HTTPURLResponse)?.statusCode)
+    }
+
+    mutating func failProvisional(_ navigation: AnyObject?) {
+        if provisional?.navigation === navigation { provisional = nil }
+    }
+
+    mutating func commit(_ navigation: AnyObject?, url: URL, item: WKBackForwardListItem?) -> WebViewMainFrameEvent {
+        let id = UUID()
+        current = (id, navigation)
+        let source = provisional?.navigation === navigation ? provisional : nil
+        if source != nil { provisional = nil }
+        let action = source?.action
+        var response = source?.response
+        if let item {
+            if response == nil, action?.type == .backForward {
+                response = history.first { $0.0 === item }?.1
+            }
+            history.removeAll { $0.0 === item }
+            if let response, response.url == url, action?.request.url == url {
+                history.append((item, response))
+                if history.count > 16 { history.removeFirst() }
+            }
+        }
+        let matches = response?.url == url && action?.request.url == url
+        return .committed(id: id, url: url, request: matches ? action?.request : nil,
+                          type: action?.type ?? .other, mimeType: matches ? response?.mimeType : nil,
+                          httpStatus: matches ? response?.status : nil)
+    }
+
+    mutating func failCommitted(_ navigation: AnyObject?) -> WebViewMainFrameEvent? {
+        guard let current, current.navigation === navigation else { return nil }
+        self.current = nil
+        return .retired(id: current.id)
+    }
+
+    mutating func reset() -> WebViewMainFrameEvent? {
+        defer { self = Self() }
+        return current.map { .retired(id: $0.id) }
+    }
+}
+
 public enum WebViewDocumentContextInvalidationReason: String, Sendable {
     case navigationCommitted
     case webContentProcessTerminated
@@ -3078,6 +3176,19 @@ public class WebViewCoordinator: NSObject {
     internal var horizontalForwardSign: CGFloat = 1
     public let paginationController = WebViewPaginationController()
     
+    private var mainFrameDocuments = WebViewMainFrameDocuments()
+    var onMainFrameDocument: WebViewMainFrameHandler? {
+        didSet {
+            if onMainFrameDocument == nil { _ = mainFrameDocuments.reset() }
+        }
+    }
+
+    private func retireMainFrame(in webView: WKWebView) {
+        if let event = mainFrameDocuments.reset() {
+            onMainFrameDocument?(event, webView.configuration.websiteDataStore)
+        }
+    }
+
     var onNavigationCommitted: ((WebViewState) -> Void)?
     var onNavigationFinished: ((WebViewState) -> Void)?
     var onNavigationFailed: ((WebViewState) -> Void)?
@@ -4113,6 +4224,7 @@ public class WebViewCoordinator: NSObject {
         invalidateDocumentCallbackContext()
         hasCommittedDocument = false
         scriptCaller?.removeAllMultiTargetFrames()
+        retireMainFrame(in: webView)
         onDocumentContextInvalidated?(self.webView.state, .webViewDetached)
         navigator.releaseWebViewIfOwned(webView, reason: "coordinatorDetached")
         invalidateWebViewObservations()
@@ -4246,7 +4358,8 @@ public class WebViewCoordinator: NSObject {
         let previousWebView = navigator.webView
         invalidateForeignContentRulesApplication(on: webView)
         if previousWebView !== webView {
-            if previousWebView != nil {
+            if let previousWebView {
+                retireMainFrame(in: previousWebView)
                 invalidateDocumentCallbackContext()
                 hasCommittedDocument = false
                 scriptCaller?.removeAllMultiTargetFrames()
@@ -5266,6 +5379,7 @@ extension WebViewCoordinator: WKNavigationDelegate {
         guard ownsWebView(webView), navigator.isCurrent(failedIntent) else { return }
         navigator.clearActiveInternalReaderLoadSignal()
         navigator.cancelReaderLoadHeartbeat(reason: "didFailProvisionalNavigation")
+        mainFrameDocuments.failProvisional(navigation)
         let preservesCommittedDocument = hasCommittedDocument
         if preservesCommittedDocument {
             activateDocumentCallbackContext(for: webView)
@@ -5333,6 +5447,8 @@ extension WebViewCoordinator: WKNavigationDelegate {
         let isCurrentCallback = navigationCallbackFence(for: webView)
         let terminatedState = setLoading(false, isProvisionallyNavigating: false)
         guard isCurrentCallback() else { return }
+        retireMainFrame(in: webView)
+        guard isCurrentCallback() else { return }
         onDocumentContextInvalidated?(terminatedState, .webContentProcessTerminated)
         guard isCurrentCallback() else { return }
         if navigator.cancelContentRulesBypass(for: webView) {
@@ -5369,6 +5485,10 @@ extension WebViewCoordinator: WKNavigationDelegate {
         let isCurrentCallback = navigationCallbackFence(for: webView)
         let newState = setLoading(false, isProvisionallyNavigating: false, error: error)
         guard isCurrentCallback() else { return }
+        if let event = mainFrameDocuments.failCommitted(navigation) {
+            onMainFrameDocument?(event, webView.configuration.websiteDataStore)
+            guard isCurrentCallback() else { return }
+        }
         restoreConfiguredContentRulesAfterBypassIfNeeded(
             on: webView,
             navigation: navigation
@@ -5529,6 +5649,12 @@ extension WebViewCoordinator: WKNavigationDelegate {
         newState.error = nil
         onDocumentContextInvalidated?(newState, .navigationCommitted)
         guard isCurrentCallback() else { return }
+        if let onMainFrameDocument {
+            let event = mainFrameDocuments.commit(navigation, url: newState.pageURL,
+                                                   item: webView.backForwardList.currentItem)
+            onMainFrameDocument(event, webView.configuration.websiteDataStore)
+            guard isCurrentCallback() else { return }
+        }
         onNavigationCommitted?(newState)
         guard isCurrentCallback() else { return }
         installNavigationScrollDocument(for: webView)
@@ -5558,6 +5684,7 @@ extension WebViewCoordinator: WKNavigationDelegate {
 #if DEBUG
         navigator.recordUITestMainFrame(navigation, in: webView, committed: false)
 #endif
+        if onMainFrameDocument != nil { mainFrameDocuments.start(navigation) }
         invalidatePageStateExtraction()
         invalidateDocumentCallbackContext()
         navigator.nativeLookupHitTesting.removeAllTargets()
@@ -5734,6 +5861,7 @@ extension WebViewCoordinator: WKNavigationDelegate {
             // can suspend. This also acknowledges our own issued request; a
             // dispatch receipt is checked synchronously before that later policy.
             navigationPolicyGeneration &+= 1
+            mainFrameDocuments.beginPolicy()
             // A rejected loader redirect still fences older policy callbacks,
             // but cannot take the Reader handoff away from the loader.
             if isLateCanonicalRedirect {
@@ -5745,6 +5873,12 @@ extension WebViewCoordinator: WKNavigationDelegate {
         }
         let policyGeneration = navigationPolicyGeneration
         let policyDocumentGeneration = documentCallbackGeneration
+        func recordAllowedRequest() {
+            guard isMainDocumentNavigation, onMainFrameDocument != nil,
+                  ownsWebView(webView), navigationPolicyGeneration == policyGeneration,
+                  documentCallbackGeneration == policyDocumentGeneration else { return }
+            mainFrameDocuments.allow(navigationAction.request, type: navigationAction.navigationType)
+        }
         let contentRulesBypassOwner = isMainDocumentNavigation
             ? beginContentRulesPolicy(for: navigationAction, on: webView)
             : nil
@@ -5813,6 +5947,7 @@ extension WebViewCoordinator: WKNavigationDelegate {
                 // reader-loader still needs its source-host block policy and
                 // per-site scripts installed before WebKit commits it.
                 if decision != .allow || !isInternalReaderLoaderNavigation {
+                    if decision == .allow { recordAllowedRequest() }
                     return (decision, preferences)
                 }
             }
@@ -5867,12 +6002,14 @@ extension WebViewCoordinator: WKNavigationDelegate {
             }
         }
         
+        recordAllowedRequest()
         return (.allow, preferences)
     }
     
     @MainActor
     public func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse) async -> WKNavigationResponsePolicy {
         guard ownsWebView(webView) else { return .cancel }
+        if navigationResponse.isForMainFrame { mainFrameDocuments.respond(navigationResponse.response) }
         if let response = navigationResponse.response as? HTTPURLResponse {
 #if DEBUG
             debugPrint(
@@ -11482,6 +11619,7 @@ public struct WebView {
     let htmlInState: Bool
     let lifecycleConfig: WebViewLifecycleConfig
     let schemeHandlers: [(WKURLSchemeHandler, String)]
+    let onMainFrameDocument: WebViewMainFrameHandler?
     let onNavigationCommitted: ((WebViewState) -> Void)?
     let onNavigationFinished: ((WebViewState) -> Void)?
     let onNavigationFailed: ((WebViewState) -> Void)?
@@ -11518,6 +11656,7 @@ public struct WebView {
                 bounces: Bool = true,
                 //                onWarm: (() async -> Void)? = nil,
                 schemeHandlers: [(WKURLSchemeHandler, String)] = [],
+                onMainFrameDocument: WebViewMainFrameHandler? = nil,
                 onNavigationCommitted: ((WebViewState) -> Void)? = nil,
                 onNavigationFinished: ((WebViewState) -> Void)? = nil,
                 onNavigationFailed: ((WebViewState) -> Void)? = nil,
@@ -11546,6 +11685,7 @@ public struct WebView {
         self.bounces = bounces
         //        self.onWarm = onWarm
         self.schemeHandlers = schemeHandlers
+        self.onMainFrameDocument = onMainFrameDocument
         self.onNavigationCommitted = onNavigationCommitted
         self.onNavigationFinished = onNavigationFinished
         self.onNavigationFailed = onNavigationFailed
@@ -11599,6 +11739,7 @@ public struct WebView {
             hideNavigationDueToScroll: $hideNavigationDueToScroll,
             textSelection: $textSelection
         )
+        coordinator.onMainFrameDocument = onMainFrameDocument
         coordinator.webViewPool = resolvedWebViewPool
         coordinator.lifecycleConfig = lifecycleConfig
         // A navigator may be configured directly by library clients (and by
@@ -12672,6 +12813,7 @@ extension WebView {
     func updateCoordinatorBindings(context: Context) {
         context.coordinator.config = config
         context.coordinator.messageHandlers = webViewMessageHandlers
+        context.coordinator.onMainFrameDocument = onMainFrameDocument
         context.coordinator.onNavigationCommitted = onNavigationCommitted
         context.coordinator.onNavigationFinished = onNavigationFinished
         context.coordinator.onNavigationFailed = onNavigationFailed
