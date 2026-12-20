@@ -2966,7 +2966,7 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
     private(set) var touchStartUptime: CFTimeInterval = 0
     private(set) var touchStartEpochMs: Double = 0
     private(set) var touchRejectedAsVerticalOrDelayed = false
-    private(set) var horizontalClaimDirection: Int?
+    private var horizontalClaimDirection: Int?
     private struct TouchTarget {
         let startEpochMs: Double
         let allowLeft: Bool
@@ -3092,7 +3092,7 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
             return nil
         }
         let dx = snapshot.endX - snapshot.startX
-        guard abs(dx) >= 12,
+        guard abs(dx) >= 12, abs(dx) > abs(snapshot.endY - snapshot.startY),
               snapshot.horizontalClaimDirection == (dx < 0 ? -1 : 1) else {
             lastEndedTouch?.hadTouchTargetResolution = true
             return nil
@@ -3112,7 +3112,9 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
     }
 
     func eligibleTouchStartEpochMs(for dx: CGFloat) -> Double? {
-        guard let touchTarget, dx != 0, !touchRejectedAsVerticalOrDelayed,
+        // A horizontal start can drift into a scroll while WebKit resolves
+        // the target. Check direction again only when claiming the contact.
+        guard let touchTarget, abs(dx) > abs(latestY - startY), !touchRejectedAsVerticalOrDelayed,
               horizontalClaimDirection == (dx < 0 ? -1 : 1),
               dx < 0 ? touchTarget.allowLeft : touchTarget.allowRight else { return nil }
         return touchTarget.startEpochMs
@@ -6063,7 +6065,7 @@ final class EBookNativeSlideCoordinator {
         // - For backward turns (incoming sheet slides on top), capture the neighbor snapshot.
         if touchOwned,
            kind == .sameSection,
-           (neighborImage == nil || neighborNeedsLiveRefresh),
+           neighborNeedsLiveRefresh,
            (currentImage != nil || currentFallbackView != nil),
            webView.window != nil,
            webView.bounds.width >= 2,
@@ -6087,8 +6089,6 @@ final class EBookNativeSlideCoordinator {
                     webView: webView
                 )
             }
-        }
-        if neighborResolution.hasOppositePaint && touchOwned {
             holdForNeighborPaintIfCapturing(seq: seq)
         }
         if touchOwned && endedFlick == nil {
@@ -6341,14 +6341,13 @@ final class EBookNativeSlideCoordinator {
         kind: EBookSlideKind,
         context: EBookSlideSnapshotContext?,
         requiredTrackingSignature: String?
-    ) -> (image: WebViewSnapshotPlatformImage?, isExactMatch: Bool, hasOppositePaint: Bool) {
+    ) -> (image: WebViewSnapshotPlatformImage?, isExactMatch: Bool) {
         guard kind == .sameSection, let context,
               let entry = ringBuffer.matchingEntry(forPage: targetPage, context: context) else {
-            return (nil, false, false)
+            return (nil, false)
         }
-        let opposite = entry.key.capturedNavHidden != sourceNavHidden
         let current = requiredTrackingSignature.map { $0 == entry.key.trackingSignature } ?? true
-        return (entry.image, !opposite && current, opposite)
+        return (entry.image, entry.key.capturedNavHidden == sourceNavHidden && current)
     }
 
 #if os(iOS)
@@ -6368,11 +6367,12 @@ final class EBookNativeSlideCoordinator {
         }
     }
 
-    // A quick reversal can find only the opposite highlight variant. Keep
-    // the outgoing card over it while the live jump or recapture is in flight.
-    // Preserve the original image as a nonblank fallback on capture failure.
+    // A fallback can have the wrong navigation style or stale learning
+    // highlights. Keep it covered until the requested refresh finishes.
+    // A cache miss has no stale image and can continue animating immediately.
     private func holdForNeighborPaintIfCapturing(seq: Int) {
-        guard var session = activeSession, session.seq == seq, pendingTouchNeighborSnapshotTask != nil else { return }
+        guard var session = activeSession, session.seq == seq,
+              session.destinationImage != nil, pendingTouchNeighborSnapshotTask != nil else { return }
         session.waitingForNeighborPaint = true
         activeSession = session
         overlayView.updatePose(progress: 0, direction: session.direction, reading: session.reading, kind: session.kind)
@@ -7226,7 +7226,7 @@ final class EBookNativeSlideCoordinator {
             && currentFallbackView == nil
         if kind == .sameSection,
            !skipSpeculativePeekForBusyChainedFlick,
-           (neighborImage == nil || neighborNeedsLiveRefresh),
+           neighborNeedsLiveRefresh,
            webView.window != nil,
            webView.bounds.width >= 2,
            webView.bounds.height >= 2,
@@ -7249,9 +7249,6 @@ final class EBookNativeSlideCoordinator {
                     webView: webView
                 )
             }
-        }
-
-        if neighborFallbackImage == nil && neighborResolution.hasOppositePaint {
             holdForNeighborPaintIfCapturing(seq: seq)
         }
 
@@ -7451,18 +7448,14 @@ final class EBookNativeSlideCoordinator {
         }
         if let tracker = touchTracker, canStartNativeChainedSlideNow() {
             let dx = x - tracker.startX
-            let dy = tracker.latestY - tracker.startY
-            if abs(dx) >= EBookSlideGeometry.horizontalDragClaimThreshold
-                && (tracker.horizontalClaimDirection != nil || abs(dx) > abs(dy)) {
+            if abs(dx) >= EBookSlideGeometry.horizontalDragClaimThreshold {
                 _ = tryStartNativeChainedSlide(dx: dx, currentX: x, isInitialFlick: false)
             }
             return
         }
         if let tracker = touchTracker, canStartNativeIdleSlideNow() {
             let dx = x - tracker.startX
-            let dy = tracker.latestY - tracker.startY
-            if abs(dx) >= EBookSlideGeometry.horizontalDragClaimThreshold
-                && (tracker.horizontalClaimDirection != nil || abs(dx) > abs(dy)) {
+            if abs(dx) >= EBookSlideGeometry.horizontalDragClaimThreshold {
                 if tryStartNativeIdleSlide(dx: dx, currentX: x, isInitialFlick: false) {
                     return
                 }
@@ -7511,8 +7504,7 @@ final class EBookNativeSlideCoordinator {
            let tracker = touchTracker,
            canStartNativeChainedSlideNow() {
             let dx = x - tracker.startX
-            let dy = tracker.latestY - tracker.startY
-            if abs(dx) >= 12 && (tracker.horizontalClaimDirection != nil || abs(dx) > abs(dy)) {
+            if abs(dx) >= 12 {
                 if tryStartNativeChainedSlide(dx: dx, currentX: x, isInitialFlick: true, flickTimeMs: timeMs) {
                     return
                 }
@@ -7522,8 +7514,7 @@ final class EBookNativeSlideCoordinator {
            let tracker = touchTracker,
            canStartNativeIdleSlideNow() {
             let dx = x - tracker.startX
-            let dy = tracker.latestY - tracker.startY
-            if abs(dx) >= 12 && (tracker.horizontalClaimDirection != nil || abs(dx) > abs(dy)) {
+            if abs(dx) >= 12 {
                 if tryStartNativeIdleSlide(dx: dx, currentX: x, isInitialFlick: true, flickTimeMs: timeMs) {
                     return
                 }

@@ -3440,7 +3440,6 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         )
         XCTAssertNotNil(navMismatchFwd.image)
         XCTAssertFalse(navMismatchFwd.isExactMatch)
-        XCTAssertTrue(navMismatchFwd.hasOppositePaint)
 
         // Forward trackingSignature mismatch (Page 6 is v1, live is v2) -> returns non-blank fallback with isExactMatch = false so live-underneath jump refreshes without blank flash.
         let trackingMismatchFwd = coordinator.resolveNeighborSnapshot(
@@ -3448,7 +3447,6 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         )
         XCTAssertNotNil(trackingMismatchFwd.image)
         XCTAssertFalse(trackingMismatchFwd.isExactMatch)
-        XCTAssertFalse(trackingMismatchFwd.hasOppositePaint)
 
         // Backward navHidden mismatch (Page 6 is H, backward needs V) -> returns non-blank fallback with isExactMatch = false so live capture refreshes it.
         let navMismatchBwd = coordinator.resolveNeighborSnapshot(
@@ -4151,6 +4149,16 @@ final class WebViewSlideSnapshotTests: XCTestCase {
 
     @MainActor
     func testQuickReverseReleaseWaitsForReplacementPaintAndRecoversFromCaptureFailure() async {
+        await checkQuickReverseRelease(neighborNavHidden: false, neighborTracking: "s")
+    }
+
+    @MainActor
+    func testQuickReverseReleaseWaitsForChangedTrackingWithSameNavigation() async {
+        await checkQuickReverseRelease(neighborNavHidden: true, neighborTracking: "old")
+    }
+
+    @MainActor
+    private func checkQuickReverseRelease(neighborNavHidden: Bool, neighborTracking: String) async {
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
         let host = MockSlideHost()
         window.addSubview(host.webView)
@@ -4167,7 +4175,8 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             "presentationSignature": "light", "trackingSignature": "s", "reading": "ltr"], webView: host.webView)
         for page in [2, 3] {
             coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(context: context,
-                pageIndex: page, capturedNavHidden: page == 3, trackingSignature: "s"), anchorPage: 3)
+                pageIndex: page, capturedNavHidden: page == 3 || neighborNavHidden,
+                trackingSignature: page == 3 ? "s" : neighborTracking), anchorPage: 3)
         }
         var requestedPaint: Bool?
         var allowResponse = false
@@ -4958,6 +4967,56 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         // Releasing without crossing commit threshold cancels cleanly and emits slideTransitionActive = false.
         tracker.endSyntheticTouchForTesting(x: 204.5, y: 300, timeMs: 24, nowUptime: 10.024)
         XCTAssertEqual(host.slideTransitionActiveEvents, [true, false])
+    }
+
+    @MainActor
+    func testLateTargetCannotClaimVerticalScrollAfterSmallHorizontalStart() {
+        for targetAfterLift in [false, true] {
+            let host = MockSlideHost()
+            host.enablesImmediateNativeIdleTouchSlide = true
+            let web = host.webView
+            let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+            let overlay = SlideTransitionOverlayView(frame: web.bounds)
+            let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
+            defer { coordinator.teardown() }
+            let context = makeContext(packageURL: "ebook://vertical-drift", sectionIndex: 0,
+                                      totalPages: 10, presentationSignature: "light", viewportSize: web.bounds.size)
+            coordinator.handleMessage([
+                "action": "stateReady", "enabled": true, "sectionIndex": 0, "pageIndex": 3, "totalPages": 10,
+                "packageURL": context.packageURL, "presentationSignature": "light", "trackingSignature": "s",
+                "liveNavHidden": false, "reading": "ltr",
+            ], webView: web)
+            for page in [3, 4] {
+                coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(
+                    context: context, pageIndex: page, capturedNavHidden: false, trackingSignature: "s"
+                ), anchorPage: 3)
+            }
+
+            let time = CACurrentMediaTime()
+            tracker.beginSyntheticTouchForTesting(x: 300, y: 170, timeMs: 0, startUptime: time, startEpochMs: 1000)
+            tracker.moveSyntheticTouchForTesting(x: 294, y: 170, timeMs: 8, nowUptime: time + 0.008)
+            tracker.moveSyntheticTouchForTesting(x: 105, y: 410, timeMs: 36, nowUptime: time + 0.036)
+            if !targetAfterLift {
+                sendSlideTouchTarget(coordinator, web, x: 300, y: 170, startEpochMs: 1000)
+                XCTAssertNil(coordinator.activeSessionSeqForTesting)
+            }
+            tracker.endSyntheticTouchForTesting(x: 100, y: 420, timeMs: 40, nowUptime: time + 0.040)
+            tracker.reset()
+            if targetAfterLift {
+                sendSlideTouchTarget(coordinator, web, x: 300, y: 170, startEpochMs: 1000)
+            }
+            XCTAssertTrue(host.slideTransitionActiveEvents.isEmpty, "A vertical scroll must never start a card")
+
+            // A confirmed horizontal drag owns the card even if the finger later drifts vertically.
+            tracker.beginSyntheticTouchForTesting(x: 300, y: 170, timeMs: 200, startUptime: time + 0.2, startEpochMs: 1200)
+            sendSlideTouchTarget(coordinator, web, x: 300, y: 170, startEpochMs: 1200)
+            tracker.moveSyntheticTouchForTesting(x: 270, y: 170, timeMs: 208, nowUptime: time + 0.208)
+            let owned = coordinator.activeSessionSeqForTesting
+            XCTAssertNotNil(owned)
+            tracker.moveSyntheticTouchForTesting(x: 105, y: 410, timeMs: 236, nowUptime: time + 0.236)
+            XCTAssertEqual(coordinator.activeSessionSeqForTesting, owned)
+            tracker.endSyntheticTouchForTesting(x: 100, y: 420, timeMs: 240, nowUptime: time + 0.240, cancelled: true)
+        }
     }
 
     @MainActor
