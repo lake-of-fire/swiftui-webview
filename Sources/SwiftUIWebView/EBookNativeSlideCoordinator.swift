@@ -114,6 +114,7 @@ public struct EBookSlideSheetLabels: Equatable, Sendable {
     public let showsMarkReadButton: Bool
     public let markReadIsRead: Bool
     public fileprivate(set) var markReadCanUnmark: Bool
+    public let markReadCommandPending: Bool
     public let markReadNavHidden: Bool
     public let markReadBottomPadding: CGFloat
     public let isDarkMode: Bool
@@ -127,6 +128,7 @@ public struct EBookSlideSheetLabels: Equatable, Sendable {
         showsMarkReadButton: Bool = false,
         markReadIsRead: Bool = false,
         markReadCanUnmark: Bool = false,
+        markReadCommandPending: Bool = false,
         markReadNavHidden: Bool = false,
         markReadBottomPadding: CGFloat = 27,
         isDarkMode: Bool = false
@@ -139,6 +141,7 @@ public struct EBookSlideSheetLabels: Equatable, Sendable {
         self.showsMarkReadButton = showsMarkReadButton
         self.markReadIsRead = markReadIsRead
         self.markReadCanUnmark = markReadIsRead && markReadCanUnmark
+        self.markReadCommandPending = markReadIsRead && markReadCommandPending
         self.markReadNavHidden = markReadNavHidden
         self.markReadBottomPadding = markReadBottomPadding.isFinite ? max(0, markReadBottomPadding) : 27
         self.isDarkMode = isDarkMode
@@ -170,6 +173,7 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
     public let hidesMarkReadWhenNavHidden: Bool
     public let currentPageIsRead: Bool
     public fileprivate(set) var currentPageCanUnmark: Bool
+    public let currentPageMarkReadCommandPending: Bool
     public let liveNavigationHidden: Bool?
     public let markReadBottomPadding: CGFloat
     public let isDarkMode: Bool
@@ -192,6 +196,7 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
         hidesMarkReadWhenNavHidden: Bool = false,
         currentPageIsRead: Bool = false,
         currentPageCanUnmark: Bool = false,
+        currentPageMarkReadCommandPending: Bool = false,
         liveNavigationHidden: Bool? = nil,
         markReadBottomPadding: CGFloat = 27,
         isDarkMode: Bool = false
@@ -213,6 +218,7 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
         self.hidesMarkReadWhenNavHidden = hidesMarkReadWhenNavHidden
         self.currentPageIsRead = currentPageIsRead
         self.currentPageCanUnmark = currentPageIsRead && currentPageCanUnmark
+        self.currentPageMarkReadCommandPending = currentPageIsRead && currentPageMarkReadCommandPending
         self.liveNavigationHidden = liveNavigationHidden
         self.markReadBottomPadding = markReadBottomPadding.isFinite ? max(0, markReadBottomPadding) : 27
         self.isDarkMode = isDarkMode
@@ -304,38 +310,8 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
         // destinations use their own navigation state, even on a reversal.
         let showTop = isLiveAnchor ? showsTopLabels
             : !navHidden && (allowsTopLabelsWhenNavVisible || !usesPhoneTopLayout)
-        if kind == .crossChapter && !isCurrentSheet {
-            let showCrossChapterTitle = showTop && usesPhoneTopLayout && !bookTitleLabel.isEmpty
-            return EBookSlideSheetLabels(
-                topPrimaryText: showCrossChapterTitle ? bookTitleLabel : "",
-                topSecondaryText: "",
-                bottomPercentText: resolvedPercent,
-                topInset: topInset,
-                bottomPadding: bottomPadding,
-                showsMarkReadButton: resolvedMarkRead.visible,
-                markReadIsRead: resolvedMarkRead.isRead,
-                markReadCanUnmark: canUnmark,
-                markReadNavHidden: navHidden,
-                markReadBottomPadding: markReadBottomPadding,
-                isDarkMode: isDarkMode
-            )
-        }
-        guard showTop else {
-            return EBookSlideSheetLabels(
-                topPrimaryText: "",
-                topSecondaryText: "",
-                bottomPercentText: resolvedPercent,
-                topInset: topInset,
-                bottomPadding: bottomPadding,
-                showsMarkReadButton: resolvedMarkRead.visible,
-                markReadIsRead: resolvedMarkRead.isRead,
-                markReadCanUnmark: canUnmark,
-                markReadNavHidden: navHidden,
-                markReadBottomPadding: markReadBottomPadding,
-                isDarkMode: isDarkMode
-            )
-        }
         let resolvedPagesLeft: String = {
+            guard showTop, kind != .crossChapter || isCurrentSheet else { return "" }
             if usesPhoneTopLayout {
                 let isSheetRead = pageIsReadOverride ?? (pageDelta == 0 ? currentPageIsRead : false)
                 if isSheetRead {
@@ -354,7 +330,7 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
                 hasNextSection: hasNextSection
             )
         }()
-        let topPrimary = usesPhoneTopLayout ? bookTitleLabel : resolvedPagesLeft
+        let topPrimary = usesPhoneTopLayout && showTop ? bookTitleLabel : resolvedPagesLeft
         let topSecondary = usesPhoneTopLayout ? resolvedPagesLeft : ""
         return EBookSlideSheetLabels(
             topPrimaryText: topPrimary,
@@ -365,6 +341,7 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
             showsMarkReadButton: resolvedMarkRead.visible,
             markReadIsRead: resolvedMarkRead.isRead,
             markReadCanUnmark: canUnmark,
+            markReadCommandPending: isLiveAnchor && currentPageMarkReadCommandPending,
             markReadNavHidden: navHidden,
             markReadBottomPadding: markReadBottomPadding,
             isDarkMode: isDarkMode
@@ -1670,14 +1647,19 @@ public struct EBookMarkReadFace: View {
     public let navigationHidden: Bool
     @Environment(\.colorScheme) private var colorScheme
 
-    public init(isRead: Bool, canUnmark: Bool = false, navigationHidden: Bool) {
+    fileprivate let isCommandPending: Bool
+
+    public init(isRead: Bool, canUnmark: Bool = false, navigationHidden: Bool, isCommandPending: Bool = false) {
+        self.isCommandPending = isCommandPending
         self.isRead = isRead
         self.canUnmark = isRead && canUnmark
         self.navigationHidden = navigationHidden
     }
 
     public var diameter: CGFloat {
-        if isRead { return canUnmark ? Self.controlSize : Self.controlSize - 20 }
+        // A native progress update may paint Read before the Mark reply
+        // confirms Undo. Keep the size without granting the action early.
+        if isRead { return canUnmark || isCommandPending ? Self.controlSize : Self.controlSize - 20 }
         return navigationHidden ? Self.controlSize - 6 : Self.controlSize
     }
 
@@ -1847,6 +1829,7 @@ internal final class SlideSheetLayerView: UIView {
 
     func applyLabels(_ labels: EBookSlideSheetLabels?) {
         let normalized = (labels?.isEmpty == false) ? labels : nil
+        guard appliedLabels != normalized else { return }
         appliedLabels = normalized
         if let normalized {
             topPrimaryLabel.text = normalized.topPrimaryText
@@ -1860,11 +1843,17 @@ internal final class SlideSheetLayerView: UIView {
                 let face = EBookMarkReadFace(
                     isRead: normalized.markReadIsRead,
                     canUnmark: normalized.markReadCanUnmark,
-                    navigationHidden: normalized.markReadNavHidden
+                    navigationHidden: normalized.markReadNavHidden,
+                    isCommandPending: normalized.markReadCommandPending
                 )
                 let root = SlideMarkReadRoot(face: face)
                 if let markReadHost {
-                    markReadHost.rootView = root
+                    let current = markReadHost.rootView.face
+                    if current.isRead != face.isRead || current.canUnmark != face.canUnmark
+                        || current.navigationHidden != face.navigationHidden
+                        || current.isCommandPending != face.isCommandPending {
+                        markReadHost.rootView = root
+                    }
                 } else {
                     let host = UIHostingController(rootView: root)
                     // Even this small host can inherit part of the home-indicator

@@ -5855,6 +5855,39 @@ final class WebViewSlideSnapshotTests: XCTestCase {
     }
 
     @MainActor
+    func testEarlyReadPublicationKeepsFullSizeWithoutGrantingUndo() {
+        for hidden in [false, true] {
+            let pending = EBookMarkReadFace(isRead: true, navigationHidden: hidden, isCommandPending: true)
+            XCTAssertFalse(pending.canUnmark)
+            XCTAssertEqual(pending.diameter, 43)
+            XCTAssertEqual(EBookMarkReadFace(isRead: true, canUnmark: true, navigationHidden: hidden).diameter, 43)
+            XCTAssertEqual(EBookMarkReadFace(isRead: true, navigationHidden: hidden).diameter, 23)
+        }
+    }
+
+    @MainActor
+    func testPendingMarkSizeBelongsOnlyToTheFirstOutgoingCard() {
+        let sheet = SlideSheetLayerView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        for hidden in [true, false] {
+            let chrome = EBookSlideChromeLabels(bookTitleLabel: "Book", pagesLeftLabel: "",
+                showsTopLabels: !hidden, showsPagesLeft: false, allowsTopLabelsWhenNavVisible: true,
+                usesPhoneTopLayout: true, bottomPercentText: "30%", currentPageNumber: 4,
+                totalBookPages: 11, topInset: 20, bottomPadding: 73, showsMarkReadButton: true,
+                currentPageIsRead: true, currentPageMarkReadCommandPending: true)
+            for (page, current, chained, expected) in [(3, true, false, 43), (3, true, true, 23),
+                                                        (3, true, false, 43), (4, false, false, 23)] {
+                let labels = chrome.resolvedLabels(forPage: page, sourcePage: 3, sectionIndex: 0,
+                    totalSectionPages: 10, hasNextSection: true, navHidden: hidden,
+                    kind: .sameSection, isCurrentSheet: current, pageIsReadOverride: true,
+                    isChainedContinuation: chained)
+                sheet.applyLabels(labels)
+                XCTAssertFalse(labels.markReadCanUnmark)
+                XCTAssertEqual(sheet.markReadFace?.diameter, CGFloat(expected))
+            }
+        }
+    }
+
+    @MainActor
     func testRenderedReadCircleStaysCenteredOverHomeIndicator() throws {
         guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
             .first(where: { $0.activationState == .foregroundActive }) else {
