@@ -1430,8 +1430,15 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         try await exerciseChapterOverlap(.earlyPublication)
     }
 
+    @MainActor
+    func testChapterCommitDoesNotReplayGesturesAcrossLifecycleInterruption() async throws {
+        try await exerciseChapterOverlap(.background)
+        try await exerciseChapterOverlap(.disappear)
+    }
+
     private enum ChapterFollowUp {
         case uninterrupted, beforeReply, afterReply, nativeSwipe, delayedDestinationFlick, timeout, earlyPublication
+        case background, disappear
     }
 
     @MainActor
@@ -1519,6 +1526,29 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             XCTAssertTrue(cancellations.contains(10))
             XCTAssertTrue(coordinator.canStartNativeIdleSlideNow())
             XCTAssertNil(coordinator.activeSessionSeqForTesting)
+            return
+        }
+        if followUp == .background || followUp == .disappear {
+            beginNextTurn(page: 1)
+            if followUp == .background {
+                coordinator.invalidateAndPurge(reason: "didEnterBackground", rescheduleHarvest: false)
+            } else {
+                coordinator.handleViewDidDisappear()
+            }
+            // Publishing the landing page must not reopen input from the interrupted turn.
+            seed(3, page: 1)
+            beginNextTurn(page: 1, seq: 11)
+            for _ in 0..<100 where coordinator.hasCommitPipelineWorkForTesting || cancellations.count < 2 {
+                try await Task.sleep(nanoseconds: 2_000_000)
+            }
+            XCTAssertEqual(cancellations.sorted(), [10, 11])
+            XCTAssertEqual(commits, [9])
+            XCTAssertEqual(coordinator.knownStatePageIndexForTesting, 1)
+            coordinator.advanceCompositorSettleForTesting(remainingMs: -1)
+            XCTAssertNil(coordinator.activeSessionSeqForTesting)
+            coordinator.handleViewDidAppear()
+            beginNextTurn(page: 1, seq: 12)
+            XCTAssertEqual(coordinator.activeSessionSeqForTesting, 12)
             return
         }
         if followUp == .nativeSwipe { seed(2, page: 4) }
@@ -3980,12 +4010,12 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertTrue(host.slideHighlightTransitionEvents.isEmpty)
     }
 
-    private func unreadSlideChrome() -> EBookSlideChromeLabels {
+    private func unreadSlideChrome(liveNavigationHidden: Bool? = false) -> EBookSlideChromeLabels {
         EBookSlideChromeLabels(
             bookTitleLabel: "Book", pagesLeftLabel: "5 pages left in chapter",
             showsTopLabels: true, showsPagesLeft: true, allowsTopLabelsWhenNavVisible: true,
             usesPhoneTopLayout: true, bottomPercentText: "10%", currentPageNumber: 2, totalBookPages: 10,
-            topInset: 59, bottomPadding: 73, showsMarkReadButton: true, liveNavigationHidden: false
+            topInset: 59, bottomPadding: 73, showsMarkReadButton: true, liveNavigationHidden: liveNavigationHidden
         )
     }
 
@@ -4084,7 +4114,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
     @MainActor
     func testHandleBeginKeepsStaleForwardFallbackWhenLiveUnderneathJumpIsIneligible() {
         let host = MockSlideHost()
-        host.slideChromeLabels = unreadSlideChrome()
+        host.slideChromeLabels = unreadSlideChrome(liveNavigationHidden: nil)
         let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
         let tracker = PassiveSlideTouchTrackerGestureRecognizer()
         let coordinator = EBookNativeSlideCoordinator(
@@ -4118,8 +4148,8 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         )
         let currentImg = makeTestImage(color: .systemBlue)
         let staleNeighborImg = makeTestImage(color: .systemOrange)
-        coordinator.storeSnapshotForTesting(currentImg, for: .init(context: ctx, pageIndex: 2, capturedNavHidden: false, trackingSignature: "sig-2"), anchorPage: 2)
-        // Page 3 has the opposite paint and an older tracking signature.
+        coordinator.storeSnapshotForTesting(currentImg, for: .init(context: ctx, pageIndex: 2, capturedNavHidden: true, trackingSignature: "sig-2"), anchorPage: 2)
+        // Both cards have hidden-navigation paint. Page 3 also has older tracking.
         coordinator.storeSnapshotForTesting(staleNeighborImg, for: .init(context: ctx, pageIndex: 3, capturedNavHidden: true, trackingSignature: "sig-1"), anchorPage: 2)
 
         // MockSlideHost.webView has window == nil, so live-underneath jump cannot run.
@@ -4142,12 +4172,23 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         ], webView: host.webView)
 
         XCTAssertEqual(coordinator.activeSessionSeqForTesting, 7)
+        XCTAssertEqual(overlay.overSheetView.markReadFace?.navigationHidden, true)
         XCTAssertEqual(overlay.underSheetView.markReadFace?.navigationHidden, true)
         XCTAssertTrue(overlay.underSheetView.imageView.image === staleNeighborImg, "When live-underneath jump is ineligible, forward drag must fall back to cached neighbor image instead of blank paper")
     }
 
     @MainActor
     func testSuccessfulLiveJumpReplyAfterChainingDoesNotRestoreTheViewport() async throws {
+        try await checkDelayedLiveJump(chain: true)
+    }
+
+    @MainActor
+    func testSuccessfulLiveJumpAfterCoverLockKeepsTheSheetOpaque() async throws {
+        try await checkDelayedLiveJump(chain: false)
+    }
+
+    @MainActor
+    private func checkDelayedLiveJump(chain: Bool) async throws {
         let host = MockSlideHost()
         host.enablesImmediateNativeIdleTouchSlide = true
         let web = host.webView
@@ -4155,8 +4196,8 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         window.addSubview(web)
         window.makeKeyAndVisible()
         let tracker = PassiveSlideTouchTrackerGestureRecognizer()
-        let coordinator = EBookNativeSlideCoordinator(host: host,
-            overlayView: SlideTransitionOverlayView(frame: web.bounds), touchTracker: tracker)
+        let overlay = SlideTransitionOverlayView(frame: web.bounds)
+        let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
         let commitHold = AsyncStream<Void>.makeStream()
         let jumpHold = AsyncStream<Void>.makeStream()
         defer {
@@ -4201,10 +4242,15 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertTrue(jumpStarted)
         tracker.endSyntheticTouchForTesting(x: 60, y: 200, timeMs: 28, nowUptime: start + 0.028)
         XCTAssertTrue(coordinator.hasCommitPipelineWorkForTesting)
-        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 80, startUptime: start + 0.080, startEpochMs: 1080)
-        sendSlideTouchTarget(coordinator, web, x: 300, y: 200, startEpochMs: 1080)
-        tracker.moveSyntheticTouchForTesting(x: 220, y: 200, timeMs: 94, nowUptime: start + 0.094)
-        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 4)
+        if chain {
+            tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 80, startUptime: start + 0.080, startEpochMs: 1080)
+            sendSlideTouchTarget(coordinator, web, x: 300, y: 200, startEpochMs: 1080)
+            tracker.moveSyntheticTouchForTesting(x: 220, y: 200, timeMs: 94, nowUptime: start + 0.094)
+            XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 4)
+        } else {
+            XCTAssertTrue(overlay.overSheetView.isHidden)
+            XCTAssertFalse(overlay.underSheetView.paperView.isHidden)
+        }
         jumpHold.continuation.finish()
         for _ in 0..<50 where !jumpReturned { try await Task.sleep(nanoseconds: 2_000_000) }
         XCTAssertTrue(jumpReturned)
@@ -4212,6 +4258,12 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertFalse(coordinator.hasPendingPeekRestoreForTesting)
         XCTAssertEqual(restores, 0)
         XCTAssertTrue(coordinator.isPeekActiveForTesting)
+        if !chain {
+            XCTAssertTrue(coordinator.hasCommitPipelineWorkForTesting)
+            XCTAssertTrue(overlay.overSheetView.isHidden)
+            XCTAssertFalse(overlay.underSheetView.isHidden)
+            XCTAssertFalse(overlay.underSheetView.paperView.isHidden)
+        }
     }
 
     @MainActor
@@ -7833,8 +7885,32 @@ final class WebViewSlideSnapshotTests: XCTestCase {
     }
 
     @MainActor
-    private func exerciseDeferredFlick(beforeReply: Bool, landedPage: Int, background: Bool = false) async throws {
-        let expectsReplay = landedPage == 3 && !background
+    func testDeferredInputChecksJSManagedLandingWithAndWithoutCover() async throws {
+        for owner in [DeferredCommitOwner.jsWithCover, .jsAfterCover] {
+            try await exerciseDeferredFlick(beforeReply: true, landedPage: 2, owner: owner)
+            try await exerciseDeferredFlick(beforeReply: true, landedPage: 3, owner: owner)
+            try await exerciseDeferredFlick(beforeReply: true, landedPage: 3, background: true, owner: owner)
+            try await exerciseDeferredFlick(beforeReply: true, landedPage: 3, owner: owner, crossChapter: true)
+        }
+    }
+
+    private enum DeferredCommitOwner { case native, jsWithCover, jsAfterCover }
+    private enum HeldDrag { case confirmed, missingTarget, replaced, revoked }
+
+    @MainActor
+    func testHeldDragDuringNativeReplyRequiresTheSameConfirmedContactAtReplay() async throws {
+        for drag in [HeldDrag.confirmed, .missingTarget, .replaced, .revoked] {
+            try await exerciseDeferredFlick(beforeReply: true, landedPage: 3, held: drag)
+        }
+    }
+
+    @MainActor
+    private func exerciseDeferredFlick(
+        beforeReply: Bool, landedPage: Int, background: Bool = false,
+        owner: DeferredCommitOwner = .native, crossChapter: Bool = false, held: HeldDrag? = nil
+    ) async throws {
+        let expectsReplay = landedPage == 3 && !background && (held == nil || held == .confirmed)
+        let totalPages = crossChapter ? 5 : 10
         let host = MockSlideHost()
         host.enablesImmediateNativeIdleTouchSlide = true
         let tracker = PassiveSlideTouchTrackerGestureRecognizer()
@@ -7842,10 +7918,11 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             overlayView: SlideTransitionOverlayView(frame: host.webView.bounds), touchTracker: tracker)
         defer { coordinator.teardown() }
         let ctx = makeContext(packageURL: "ebook://deferred-contact", sectionIndex: 0,
-                              totalPages: 10, presentationSignature: "light", viewportSize: host.webView.bounds.size)
+                              totalPages: totalPages, presentationSignature: "light", viewportSize: host.webView.bounds.size)
         coordinator.handleMessage([
             "action": "stateReady", "packageURL": ctx.packageURL, "sectionIndex": 0, "pageIndex": 2,
-            "totalPages": 10, "presentationSignature": "light", "trackingSignature": "s", "reading": "ltr",
+            "totalPages": totalPages, "presentationSignature": "light", "trackingSignature": "s", "reading": "ltr",
+            "hasNextSection": true,
         ], webView: host.webView)
         for page in 2...3 {
             coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(
@@ -7854,8 +7931,9 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         }
         func deferred(_ seq: Int, epoch: Double?) {
             var body: [String: Any] = [
-                "action": "begin", "seq": seq, "sectionIndex": 0, "page": 3, "targetPage": 4, "totalPages": 10,
-                "direction": 1, "reading": "ltr", "kind": "sameSection", "isTouch": false, "deferredTouchFlick": true,
+                "action": "begin", "seq": seq, "sectionIndex": 0, "page": 3, "targetPage": 4, "totalPages": totalPages,
+                "direction": 1, "reading": "ltr", "kind": crossChapter ? "crossChapter" : "sameSection",
+                "isTouch": held != nil, "deferredTouchFlick": held == nil, "hasNextSection": true,
             ]
             body["touchStartEpochMs"] = epoch
             coordinator.handleMessage(body, webView: host.webView)
@@ -7864,29 +7942,59 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         var receivedCommit = false
         defer { coordinator.callAsyncJSOverrideForTesting = nil }
         coordinator.callAsyncJSOverrideForTesting = { body, args in
-            if body.contains("manabiCommitNativeChainedTurn") {
+            if body.contains("manabiCommitNativeChainedTurn") || args["committed"] as? Bool == true {
                 receivedCommit = true
-                XCTAssertEqual(args["maxTouchStartEpochMs"] as? Double, 1010)
+                XCTAssertEqual(args["maxTouchStartEpochMs"] as? Double, owner == .native ? 1010 : 0)
                 if beforeReply {
+                    if owner == .jsAfterCover {
+                        coordinator.handleMessage(["action": "coverSettled", "seq": 77], webView: host.webView)
+                        XCTAssertNil(coordinator.activeSessionSeqForTesting)
+                    }
+                    if let held {
+                        // The snapshot overlay prevented immediate native pickup.
+                        // WebKit resumes the same 7pt drag as the overlay leaves.
+                        host.hasSnapshotOverlay = true
+                        tracker.beginSyntheticTouchForTesting(x: 230, y: 200, timeMs: 60, startEpochMs: 1060)
+                        if held != .missingTarget {
+                            self.sendSlideTouchTarget(coordinator, host.webView, x: 230, y: 200, startEpochMs: 1070)
+                        }
+                        tracker.moveSyntheticTouchForTesting(x: 223, y: 200, timeMs: 70)
+                        host.hasSnapshotOverlay = false
+                    }
                     deferred(82, epoch: 1070)
                     XCTAssertNotEqual(coordinator.activeSessionSeqForTesting, 82)
+                    if held == .revoked {
+                        self.sendSlideTouchTarget(coordinator, host.webView, x: 230, y: 200,
+                                                  startEpochMs: 1070, allowLeft: false, allowRight: false)
+                    } else if held == .replaced {
+                        tracker.endSyntheticTouchForTesting(x: 223, y: 200, timeMs: 76)
+                        tracker.beginSyntheticTouchForTesting(x: 260, y: 200, timeMs: 90, startEpochMs: 1090)
+                    }
                     if background {
-                        coordinator.invalidateAndPurge(reason: "background", rescheduleHarvest: false)
+                        coordinator.invalidateAndPurge(reason: "didEnterBackground", rescheduleHarvest: false)
                     }
                 }
                 return ["ok": true, "committed": landedPage == 3, "moved": landedPage == 3, "sectionIndex": 0,
-                        "pageIndex": landedPage, "totalPages": 10, "liveNavHidden": true, "trackingSignature": "s"]
+                        "pageIndex": landedPage, "totalPages": totalPages, "liveNavHidden": true, "trackingSignature": "s"]
             }
             if body.contains("manabiCompleteNativeSlideTurn(seq, false)"), args["seq"] as? Int == 82 {
                 cancelledFollowUp = true
             }
             return ["ok": true]
         }
-        let start = CACurrentMediaTime()
-        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 0, startUptime: start, startEpochMs: 1000)
-        sendSlideTouchTarget(coordinator, host.webView, x: 300, y: 200, startEpochMs: 1010)
-        tracker.moveSyntheticTouchForTesting(x: 190, y: 200, timeMs: 16, nowUptime: start + 0.016)
-        tracker.endSyntheticTouchForTesting(x: 60, y: 200, timeMs: 32, nowUptime: start + 0.032)
+        if owner != .native {
+            coordinator.handleMessage([
+                "action": "begin", "seq": 77, "sectionIndex": 0, "page": 2, "targetPage": 3, "totalPages": totalPages,
+                "direction": 1, "reading": "ltr", "kind": "sameSection", "isTouch": false, "hasNextSection": true,
+            ], webView: host.webView)
+            coordinator.handleMessage(["action": "finish", "seq": 77, "commit": true], webView: host.webView)
+        } else {
+            let start = CACurrentMediaTime()
+            tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 0, startUptime: start, startEpochMs: 1000)
+            sendSlideTouchTarget(coordinator, host.webView, x: 300, y: 200, startEpochMs: 1010)
+            tracker.moveSyntheticTouchForTesting(x: 190, y: 200, timeMs: 16, nowUptime: start + 0.016)
+            tracker.endSyntheticTouchForTesting(x: 60, y: 200, timeMs: 32, nowUptime: start + 0.032)
+        }
         for _ in 0..<100 {
             if receivedCommit && !coordinator.hasCommitPipelineWorkForTesting
                 && (expectsReplay || cancelledFollowUp) { break }
@@ -7897,6 +8005,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertEqual(coordinator.knownStatePageIndexForTesting, landedPage)
         if beforeReply {
             XCTAssertEqual(coordinator.activeSessionSeqForTesting, expectsReplay ? 82 : nil)
+            if crossChapter { XCTAssertEqual(coordinator.activeSessionKindForTesting, .crossChapter) }
             XCTAssertEqual(cancelledFollowUp, !expectsReplay)
             return
         }
