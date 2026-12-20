@@ -7437,5 +7437,397 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertEqual(coordinator.activeSessionSeqForTesting, 82, "Follow-up deferred flick on newly landed destination chapter must not be cancelled by cooldown")
         XCTAssertFalse(cancelledSeqs.contains(82))
     }
+
+    @MainActor
+    func testAnimateCachedSettleSupportsPaperSettleLocksHighRefreshRateAndSkipsZeroShadowOpacity() throws {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive }) else {
+            throw XCTSkip("Requires a foreground window scene")
+        }
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        let overlay = SlideTransitionOverlayView(frame: window.bounds)
+        window.rootViewController?.view.addSubview(overlay)
+        window.makeKeyAndVisible()
+        overlay.curlEnabled = false
+        defer { window.isHidden = true }
+
+        // Same-section paper-to-paper settle (cache miss) succeeds and locks preferredFrameRateRange to screen maxFPS.
+        overlay.beginSlide(
+            direction: 1,
+            reading: .ltr,
+            kind: .sameSection,
+            currentImage: nil,
+            neighborImage: nil,
+            paperColor: EBookSlideRGBA(r: 1, g: 1, b: 1),
+            paperLiftMax: 0.04,
+            isNearBlackPaper: false
+        )
+        XCTAssertTrue(overlay.animateCachedSettle(
+            start: 0.25,
+            velocity: 1.4,
+            durationMs: 220,
+            beginTime: CACurrentMediaTime(),
+            direction: 1,
+            reading: .ltr,
+            kind: .sameSection
+        ), "Same-section paper-backed settle must be allowed on cache miss")
+        let maxFPS = Float(window.screen.maximumFramesPerSecond)
+        let moveAnim = overlay.overSheetView.layer.animation(forKey: "reader.card.transform.translation.x")
+        XCTAssertNotNil(moveAnim)
+        XCTAssertEqual(moveAnim?.preferredFrameRateRange.minimum, maxFPS)
+        XCTAssertEqual(moveAnim?.preferredFrameRateRange.maximum, maxFPS)
+        XCTAssertEqual(moveAnim?.preferredFrameRateRange.preferred, maxFPS)
+        XCTAssertNotNil(overlay.edgeShadowView.layer.animation(forKey: "reader.card.shadowOpacity"))
+
+        // Near-black OLED paper has zero shadow opacity and skips the redundant shadowOpacity CAKeyframeAnimation.
+        overlay.beginSlide(
+            direction: 1,
+            reading: .ltr,
+            kind: .sameSection,
+            currentImage: nil,
+            neighborImage: nil,
+            paperColor: EBookSlideRGBA(r: 0, g: 0, b: 0),
+            paperLiftMax: 0,
+            isNearBlackPaper: true
+        )
+        XCTAssertTrue(overlay.animateCachedSettle(
+            start: 0.25,
+            velocity: 1.4,
+            durationMs: 220,
+            beginTime: CACurrentMediaTime(),
+            direction: 1,
+            reading: .ltr,
+            kind: .sameSection
+        ))
+        XCTAssertEqual(overlay.edgeShadowView.layer.shadowOpacity, 0)
+        XCTAssertNil(overlay.edgeShadowView.layer.animation(forKey: "reader.card.shadowOpacity"))
+    }
+
+    @MainActor
+    func testZeroMillisecondChainedDragStartsWithoutTouchTargetRespectsExplicitRejectionAndNestedScrollers() async throws {
+        guard !UIAccessibility.isReduceMotionEnabled,
+              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive }) else {
+            throw XCTSkip("Requires an animated foreground window")
+        }
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        let host = MockSlideHost(frame: window.bounds)
+        host.returnRealDisplayLink = true
+        host.enablesImmediateNativeIdleTouchSlide = true
+        let web = host.webView
+        let overlay = SlideTransitionOverlayView(frame: window.bounds)
+        window.rootViewController?.view.addSubview(web)
+        window.rootViewController?.view.addSubview(overlay)
+        window.makeKeyAndVisible()
+        overlay.curlEnabled = false
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
+        defer {
+            coordinator.teardown()
+            window.isHidden = true
+        }
+
+        let context = makeContext(packageURL: "ebook://instant-chain", sectionIndex: 0,
+                                  totalPages: 10, presentationSignature: "light", viewportSize: web.bounds.size)
+        for page in 2...5 {
+            coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(
+                context: context, pageIndex: page, capturedNavHidden: true, trackingSignature: "sig-0"
+            ), anchorPage: 2)
+        }
+        coordinator.callAsyncJSOverrideForTesting = { body, _ in
+            if body.contains("manabiCommitNativeChainedTurn") {
+                return ["ok": true, "moved": true, "sectionIndex": 0, "pageIndex": 3, "totalPages": 10,
+                        "liveNavHidden": true, "trackingSignature": "sig-0", "hasPrevSection": true, "hasNextSection": true]
+            }
+            return ["ok": true]
+        }
+
+        // Case 1: hasHorizontalNestedScrollers == false -> chained drag starts at 0ms without waiting for touchTarget.
+        coordinator.handleMessage([
+            "action": "stateReady", "enabled": true, "sectionIndex": 0, "pageIndex": 2, "totalPages": 10,
+            "packageURL": context.packageURL, "presentationSignature": "light", "trackingSignature": "sig-0",
+            "liveNavHidden": true, "themeBackground": "#ffffff", "reading": "ltr",
+            "hasPrevSection": true, "hasNextSection": true, "hasHorizontalNestedScrollers": false,
+        ], webView: web)
+        let t0 = CACurrentMediaTime()
+        let baseEpochMs = Date().timeIntervalSince1970 * 1000.0
+        beginEligibleSlideTouch(tracker, coordinator, web, x: 300, y: 200, timeMs: 0, startUptime: t0)
+        tracker.moveSyntheticTouchForTesting(x: 200, y: 200, timeMs: 16, nowUptime: t0 + 0.016)
+        tracker.endSyntheticTouchForTesting(x: 80, y: 200, timeMs: 32, nowUptime: t0 + 0.032)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 3)
+
+        let t1 = t0 + 0.06
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 60, startUptime: t1, startEpochMs: baseEpochMs + 200)
+        tracker.moveSyntheticTouchForTesting(x: 260, y: 200, timeMs: 76, nowUptime: t1 + 0.016)
+        XCTAssertEqual(coordinator.activeSessionPageForTesting, 3)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 4, "Chained drag must start immediately without waiting for touchTarget when chapter has no horizontal scrollers")
+        tracker.endSyntheticTouchForTesting(x: 100, y: 200, timeMs: 92, nowUptime: t1 + 0.032)
+
+        // Case 1b: Explicit WebKit rejection (allowLeft == false) must still block the 0ms fast path.
+        let t1b = t1 + 0.06
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 110, startUptime: t1b, startEpochMs: baseEpochMs + 500)
+        sendSlideTouchTarget(coordinator, web, x: 300, y: 200, startEpochMs: tracker.touchStartEpochMs, allowLeft: false, allowRight: true)
+        tracker.moveSyntheticTouchForTesting(x: 260, y: 200, timeMs: 126, nowUptime: t1b + 0.016)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 4, "Explicit WebKit touchTarget rejection must never be bypassed by the no-scroller fast path")
+        tracker.endSyntheticTouchForTesting(x: 260, y: 200, timeMs: 136, nowUptime: t1b + 0.026)
+
+        // Case 2: Busy stateReady flips hasHorizontalNestedScrollers to true -> must wait for touchTarget.
+        coordinator.handleMessage([
+            "action": "stateReady", "enabled": true, "sectionIndex": 0, "pageIndex": 4, "totalPages": 10,
+            "packageURL": context.packageURL, "presentationSignature": "light", "trackingSignature": "sig-0",
+            "liveNavHidden": true, "themeBackground": "#ffffff", "reading": "ltr",
+            "hasPrevSection": true, "hasNextSection": true, "hasHorizontalNestedScrollers": true,
+        ], webView: web)
+        let t2 = t1b + 0.06
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 160, startUptime: t2, startEpochMs: baseEpochMs + 800)
+        tracker.moveSyntheticTouchForTesting(x: 260, y: 200, timeMs: 176, nowUptime: t2 + 0.016)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 4, "Must wait for touchTarget when chapter may contain horizontal nested scrollers")
+        sendSlideTouchTarget(coordinator, web, x: 300, y: 200, startEpochMs: tracker.touchStartEpochMs)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 5, "Must chain as soon as touchTarget confirms eligibility")
+        XCTAssertEqual(PassiveSlideTouchTrackerGestureRecognizer.lateTouchTargetWindowSeconds, 0.35, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testRapidMultiPagePaperChainingAndSkipsSpeculativePeekDuringBusyJSCommit() async throws {
+        guard !UIAccessibility.isReduceMotionEnabled,
+              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive }) else {
+            throw XCTSkip("Requires an animated foreground window")
+        }
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        let host = MockSlideHost(frame: window.bounds)
+        host.returnRealDisplayLink = true
+        host.enablesImmediateNativeIdleTouchSlide = true
+        let web = host.webView
+        let overlay = SlideTransitionOverlayView(frame: window.bounds)
+        window.rootViewController?.view.addSubview(web)
+        window.rootViewController?.view.addSubview(overlay)
+        window.makeKeyAndVisible()
+        overlay.curlEnabled = false
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
+        let commitGate = AsyncStream<Void>.makeStream()
+        defer {
+            commitGate.continuation.finish()
+            coordinator.teardown()
+            window.isHidden = true
+        }
+
+        let context = makeContext(packageURL: "ebook://rapid-paper-chain", sectionIndex: 0,
+                                  totalPages: 10, presentationSignature: "light", viewportSize: web.bounds.size)
+        coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(
+            context: context, pageIndex: 2, capturedNavHidden: true, trackingSignature: "sig-0"
+        ), anchorPage: 2)
+        coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(
+            context: context, pageIndex: 3, capturedNavHidden: true, trackingSignature: "sig-0"
+        ), anchorPage: 2)
+
+        var silentPeekCalls = 0
+        var commitCalls = 0
+        coordinator.callAsyncJSOverrideForTesting = { body, args in
+            if body.contains("beginSilentSnapshotPeek") {
+                silentPeekCalls += 1
+                return ["ok": true, "page": args["page"] ?? 4, "totalPages": 10]
+            }
+            if body.contains("manabiCommitNativeChainedTurn") {
+                commitCalls += 1
+                for await _ in commitGate.stream { break }
+                return ["ok": true, "moved": true, "sectionIndex": 0, "pageIndex": 5, "totalPages": 10,
+                        "liveNavHidden": true, "trackingSignature": "sig-0", "hasPrevSection": true, "hasNextSection": true]
+            }
+            return ["ok": true]
+        }
+
+        coordinator.handleMessage([
+            "action": "stateReady", "enabled": true, "sectionIndex": 0, "pageIndex": 2, "totalPages": 10,
+            "packageURL": context.packageURL, "presentationSignature": "light", "trackingSignature": "sig-0",
+            "liveNavHidden": true, "themeBackground": "#ffffff", "reading": "ltr",
+            "hasPrevSection": true, "hasNextSection": true, "hasHorizontalNestedScrollers": false,
+        ], webView: web)
+
+        // Flick 1: page 2 -> 3 (cached).
+        let t0 = CACurrentMediaTime()
+        beginEligibleSlideTouch(tracker, coordinator, web, x: 300, y: 200, timeMs: 0, startUptime: t0)
+        tracker.moveSyntheticTouchForTesting(x: 200, y: 200, timeMs: 16, nowUptime: t0 + 0.016)
+        tracker.endSyntheticTouchForTesting(x: 80, y: 200, timeMs: 32, nowUptime: t0 + 0.032)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 3)
+
+        // Flick 2: page 3 -> 4 (page 4 is uncached; triggers JS commit for 2 -> 3 which blocks on commitGate).
+        let t1 = t0 + 0.05
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 50, startUptime: t1)
+        tracker.endSyntheticTouchForTesting(x: 120, y: 200, timeMs: 70, nowUptime: t1 + 0.02)
+        XCTAssertEqual(coordinator.activeSessionPageForTesting, 3)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 4)
+
+        for _ in 0..<20 where commitCalls == 0 {
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertGreaterThanOrEqual(commitCalls, 1)
+        let peeksBeforePaperChain = silentPeekCalls
+
+        // Flick 3: page 4 -> 5 while page 4 is a paper-backed cache miss AND inFlightJSCommitTask is busy.
+        let t2 = t1 + 0.05
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 100, startUptime: t2)
+        tracker.endSyntheticTouchForTesting(x: 120, y: 200, timeMs: 120, nowUptime: t2 + 0.02)
+        XCTAssertEqual(coordinator.activeSessionPageForTesting, 4, "Rapid same-chapter paper-to-paper chain must succeed")
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 5)
+        await Task.yield()
+        XCTAssertEqual(silentPeekCalls, peeksBeforePaperChain, "Busy paper-to-paper chained flick must skip speculative peek")
+    }
+
+    @MainActor
+    func testCrossChapterCommitResetsHasHorizontalNestedScrollersConservativelyUnlessReported() async throws {
+        let host = MockSlideHost(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let web = host.webView
+        let overlay = RecordingSlideOverlay()
+        let coordinator = EBookNativeSlideCoordinator(
+            host: host,
+            overlayView: overlay,
+            touchTracker: PassiveSlideTouchTrackerGestureRecognizer()
+        )
+        defer { coordinator.teardown() }
+
+        let context = makeContext(packageURL: "ebook://cross-chapter-scroller-reset", sectionIndex: 0,
+                                  totalPages: 4, presentationSignature: "light", viewportSize: web.bounds.size)
+        coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(
+            context: context, pageIndex: 2, capturedNavHidden: true, trackingSignature: "sig-0"
+        ), anchorPage: 2)
+        coordinator.handleMessage([
+            "action": "stateReady", "enabled": true, "sectionIndex": 0, "pageIndex": 2, "totalPages": 4,
+            "packageURL": context.packageURL, "presentationSignature": "light", "trackingSignature": "sig-0",
+            "liveNavHidden": true, "themeBackground": "#ffffff", "reading": "ltr",
+            "hasPrevSection": true, "hasNextSection": true, "hasHorizontalNestedScrollers": false,
+        ], webView: web)
+        XCTAssertEqual(coordinator.knownStateHasHorizontalNestedScrollersForTesting, false)
+
+        // Cross-chapter commit omitting hasHorizontalNestedScrollers must reset conservatively to true.
+        coordinator.callAsyncJSOverrideForTesting = { body, args in
+            if body.contains("manabiCompleteNativeSlideTurn") {
+                let seq = (args["seq"] as? Int) ?? 0
+                if seq == 101 {
+                    return [
+                        "ok": true, "moved": true, "sectionIndex": 1, "pageIndex": 1, "totalPages": 5,
+                        "liveNavHidden": true, "trackingSignature": "sig-1",
+                        "hasPrevSection": true, "hasNextSection": true,
+                    ]
+                }
+                return [
+                    "ok": true, "moved": true, "sectionIndex": 2, "pageIndex": 1, "totalPages": 6,
+                    "liveNavHidden": true, "trackingSignature": "sig-2",
+                    "hasPrevSection": true, "hasNextSection": true,
+                    "hasHorizontalNestedScrollers": false,
+                ]
+            }
+            return ["ok": true]
+        }
+        coordinator.handleMessage([
+            "action": "begin", "seq": 101, "direction": 1, "reading": "ltr", "kind": "crossChapter",
+            "sectionIndex": 0, "page": 2, "targetPage": 3, "totalPages": 4, "isTouch": false,
+        ], webView: web)
+        coordinator.handleMessage([
+            "action": "finish", "seq": 101, "commit": true, "velocity": 2.0, "progress": 1.0,
+        ], webView: web)
+        for _ in 0..<20 where coordinator.hasCommitPipelineWorkForTesting {
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(coordinator.knownStateHasHorizontalNestedScrollersForTesting, true,
+                       "Cross-chapter commit without explicit scroller status must not inherit false from the previous chapter")
+
+        // Cross-chapter commit explicitly reporting hasHorizontalNestedScrollers == false adopts false immediately.
+        coordinator.handleMessage([
+            "action": "begin", "seq": 102, "direction": 1, "reading": "ltr", "kind": "crossChapter",
+            "sectionIndex": 1, "page": 1, "targetPage": 2, "totalPages": 5, "isTouch": false,
+        ], webView: web)
+        coordinator.handleMessage([
+            "action": "finish", "seq": 102, "commit": true, "velocity": 2.0, "progress": 1.0,
+        ], webView: web)
+        for _ in 0..<20 where coordinator.hasCommitPipelineWorkForTesting {
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(coordinator.knownStateHasHorizontalNestedScrollersForTesting, false,
+                       "Cross-chapter commit reporting hasHorizontalNestedScrollers == false should apply immediately")
+    }
+
+    @MainActor
+    func testLateTouchTargetAfterInstantNoScrollerChainRefencesDeferredSwipeWithWebKitEpoch() async throws {
+        guard !UIAccessibility.isReduceMotionEnabled,
+              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive }) else {
+            throw XCTSkip("Requires an animated foreground window")
+        }
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        let host = MockSlideHost(frame: window.bounds)
+        host.returnRealDisplayLink = true
+        host.enablesImmediateNativeIdleTouchSlide = true
+        let web = host.webView
+        let overlay = SlideTransitionOverlayView(frame: window.bounds)
+        window.rootViewController?.view.addSubview(web)
+        window.rootViewController?.view.addSubview(overlay)
+        window.makeKeyAndVisible()
+        overlay.curlEnabled = false
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
+        defer {
+            coordinator.teardown()
+            window.isHidden = true
+        }
+
+        let context = makeContext(packageURL: "ebook://late-target-refence", sectionIndex: 0,
+                                  totalPages: 8, presentationSignature: "light", viewportSize: web.bounds.size)
+        for page in 2...5 {
+            coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(
+                context: context, pageIndex: page, capturedNavHidden: true, trackingSignature: "sig-0"
+            ), anchorPage: 2)
+        }
+        var clearDeferredEpochs: [Double] = []
+        coordinator.callAsyncJSOverrideForTesting = { body, args in
+            if body.contains("clearDeferredSlideSwipe"), let epoch = args["maxTouchStartEpochMs"] as? Double {
+                clearDeferredEpochs.append(epoch)
+                return nil
+            }
+            if body.contains("manabiCommitNativeChainedTurn") {
+                return ["ok": true, "moved": true, "sectionIndex": 0, "pageIndex": 3, "totalPages": 8,
+                        "liveNavHidden": true, "trackingSignature": "sig-0",
+                        "hasPrevSection": true, "hasNextSection": true, "hasHorizontalNestedScrollers": false]
+            }
+            return ["ok": true]
+        }
+        coordinator.handleMessage([
+            "action": "stateReady", "enabled": true, "sectionIndex": 0, "pageIndex": 2, "totalPages": 8,
+            "packageURL": context.packageURL, "presentationSignature": "light", "trackingSignature": "sig-0",
+            "liveNavHidden": true, "themeBackground": "#ffffff", "reading": "ltr",
+            "hasPrevSection": true, "hasNextSection": true, "hasHorizontalNestedScrollers": false,
+        ], webView: web)
+
+        let t0 = CACurrentMediaTime()
+        let baseEpochMs = Date().timeIntervalSince1970 * 1000.0
+        beginEligibleSlideTouch(tracker, coordinator, web, x: 300, y: 200, timeMs: 0, startUptime: t0)
+        tracker.moveSyntheticTouchForTesting(x: 200, y: 200, timeMs: 16, nowUptime: t0 + 0.016)
+        tracker.endSyntheticTouchForTesting(x: 80, y: 200, timeMs: 32, nowUptime: t0 + 0.032)
+
+        // Start a 0ms chained flick (consumes ended touch before WebKit delivers touchTarget).
+        let t1 = t0 + 0.05
+        let uikitEpoch = baseEpochMs + 200
+        let webkitEpoch = uikitEpoch + 6
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 50, startUptime: t1, startEpochMs: uikitEpoch)
+        tracker.endSyntheticTouchForTesting(x: 110, y: 200, timeMs: 70, nowUptime: t1 + 0.02)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 4)
+
+        // Late touchTarget arrives with WebKit's +6ms skewed epoch -> must re-fence clearDeferredSlideSwipe.
+        sendSlideTouchTarget(coordinator, web, x: 300, y: 200, startEpochMs: webkitEpoch)
+        for _ in 0..<20 where !clearDeferredEpochs.contains(webkitEpoch) {
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(clearDeferredEpochs.contains(webkitEpoch),
+                      "Late touchTarget for a 0ms chained flick must re-fence clearDeferredSlideSwipe with WebKit's exact startEpochMs")
+    }
 #endif
 }
