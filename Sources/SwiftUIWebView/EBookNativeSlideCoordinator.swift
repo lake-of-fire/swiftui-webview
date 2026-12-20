@@ -2966,7 +2966,7 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
     private(set) var touchStartUptime: CFTimeInterval = 0
     private(set) var touchStartEpochMs: Double = 0
     private(set) var touchRejectedAsVerticalOrDelayed = false
-    fileprivate(set) var horizontalClaimDirection: Int?
+    private(set) var horizontalClaimDirection: Int?
     private struct TouchTarget {
         let startEpochMs: Double
         let allowLeft: Bool
@@ -3107,24 +3107,6 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         return snapshot
     }
 
-    func consumeLateTouchTargetForOwnedEndedTouch(
-        startEpochMs: Double,
-        x: Double,
-        y: Double,
-        nowUptime: CFTimeInterval = CACurrentMediaTime()
-    ) -> Bool {
-        guard case let .ended(index)? = targetContact(startEpochMs: startEpochMs, x: x, y: y),
-              let snapshot = lastEndedTouch,
-              snapshot.consumedForBegin,
-              !snapshot.hadTouchTargetResolution,
-              !snapshot.cancelled,
-              !snapshot.touchTargetInvalidated,
-              nowUptime - snapshot.recordedAtUptime <= Self.lateTouchTargetWindowSeconds else { return false }
-        contactStarts[index].reportedEpochMs = startEpochMs
-        lastEndedTouch?.hadTouchTargetResolution = true
-        return true
-    }
-
     func invalidateTouchTarget() {
         touchTarget = nil
         touchTargetInvalidated = true
@@ -3136,14 +3118,6 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
               horizontalClaimDirection == (dx < 0 ? -1 : 1),
               dx < 0 ? touchTarget.allowLeft : touchTarget.allowRight else { return nil }
         return touchTarget.startEpochMs
-    }
-
-    func unresolvedHorizontalTouchStartEpochMs(for dx: CGFloat) -> Double? {
-        guard touchTarget == nil, !touchTargetInvalidated,
-              dx != 0, !touchRejectedAsVerticalOrDelayed,
-              horizontalClaimDirection == (dx < 0 ? -1 : 1),
-              touchStartEpochMs > 0 else { return nil }
-        return touchStartEpochMs
     }
 
     internal func evaluateHorizontalClaimLatch(dx: CGFloat, dy: CGFloat, nowUptime: CFTimeInterval) {
@@ -4209,31 +4183,6 @@ final class EBookNativeSlideCoordinator {
         let reading: EBookSlideReadingDirection
         let hasPrevSection: Bool
         let hasNextSection: Bool
-        let hasHorizontalNestedScrollers: Bool
-
-        init(
-            context: EBookSlideSnapshotContext,
-            pageIndex: Int,
-            liveNavHidden: Bool,
-            trackingSignature: String,
-            themeBackground: String,
-            enabled: Bool,
-            reading: EBookSlideReadingDirection,
-            hasPrevSection: Bool,
-            hasNextSection: Bool,
-            hasHorizontalNestedScrollers: Bool = true
-        ) {
-            self.context = context
-            self.pageIndex = pageIndex
-            self.liveNavHidden = liveNavHidden
-            self.trackingSignature = trackingSignature
-            self.themeBackground = themeBackground
-            self.enabled = enabled
-            self.reading = reading
-            self.hasPrevSection = hasPrevSection
-            self.hasNextSection = hasNextSection
-            self.hasHorizontalNestedScrollers = hasHorizontalNestedScrollers
-        }
 
         func updating(
             context: EBookSlideSnapshotContext? = nil,
@@ -4244,8 +4193,7 @@ final class EBookNativeSlideCoordinator {
             enabled: Bool? = nil,
             reading: EBookSlideReadingDirection? = nil,
             hasPrevSection: Bool? = nil,
-            hasNextSection: Bool? = nil,
-            hasHorizontalNestedScrollers: Bool? = nil
+            hasNextSection: Bool? = nil
         ) -> KnownState {
             KnownState(
                 context: context ?? self.context,
@@ -4256,8 +4204,7 @@ final class EBookNativeSlideCoordinator {
                 enabled: enabled ?? self.enabled,
                 reading: reading ?? self.reading,
                 hasPrevSection: hasPrevSection ?? self.hasPrevSection,
-                hasNextSection: hasNextSection ?? self.hasNextSection,
-                hasHorizontalNestedScrollers: hasHorizontalNestedScrollers ?? self.hasHorizontalNestedScrollers
+                hasNextSection: hasNextSection ?? self.hasNextSection
             )
         }
     }
@@ -5490,7 +5437,6 @@ final class EBookNativeSlideCoordinator {
         let sectionEdges = resolvedSectionEdges(from: body, sectionIndex: sectionIndex)
         let hasPrevSection = sectionEdges.hasPrevSection
         let hasNextSection = sectionEdges.hasNextSection
-        let hasHorizontalNestedScrollers = (body["hasHorizontalNestedScrollers"] as? Bool) ?? true
         let context = EBookSlideSnapshotContext(
             packageURL: packageURL,
             sectionIndex: sectionIndex,
@@ -5558,8 +5504,7 @@ final class EBookNativeSlideCoordinator {
                 enabled: true,
                 reading: reading,
                 hasPrevSection: hasPrevSection,
-                hasNextSection: hasNextSection,
-                hasHorizontalNestedScrollers: hasHorizontalNestedScrollers
+                hasNextSection: hasNextSection
             )
             recordCurrentPageReadState(sample, pageIndex: pageIndex, context: context, trackingSignature: trackingSignature)
             scheduleHarvestForKnownPage(
@@ -5570,10 +5515,6 @@ final class EBookNativeSlideCoordinator {
             Self.trace("stateReady busy p=\(pageIndex)/\(totalPages) s=\(sectionIndex) navH=\(liveNavHidden) trackSig=\(trackingSignature) cached=[\(ringBuffer.cachedPagesSummaryForTrace)]")
             let knownContextDiffers = knownState.map { $0.context != context } ?? false
             let ringBufferContextDiffers = ringBuffer.cachedContext.map { $0 != context } ?? false
-            if let existing = knownState, existing.context == context,
-               existing.hasHorizontalNestedScrollers != hasHorizontalNestedScrollers {
-                knownState = existing.updating(hasHorizontalNestedScrollers: hasHorizontalNestedScrollers)
-            }
             if knownState?.context == context, !ringBufferContextDiffers,
                knownState?.trackingSignature == trackingSignature {
                 recordCurrentPageReadState(sample, pageIndex: pageIndex, context: context, trackingSignature: trackingSignature)
@@ -6882,22 +6823,10 @@ final class EBookNativeSlideCoordinator {
               let allowRight = body["allowRight"] as? Bool else { return }
         if tracker.hasActiveTouch,
            tracker.updateTouchTarget(startEpochMs: startEpochMs, x: x, y: y, allowLeft: allowLeft, allowRight: allowRight) {
-            if currentTouchOwnedByNativeChain {
-                fireClearJSDeferredSwipe(in: webView, maxTouchStartEpochMs: startEpochMs, suppressActivePointer: true)
-                return
-            }
             guard tracker.eligibleTouchStartEpochMs(for: tracker.latestX - tracker.startX) != nil,
                   abs(tracker.latestX - tracker.startX) >= EBookSlideGeometry.horizontalDragClaimThreshold else { return }
             // UIKit may have delivered the first movement before the DOM target report.
             handleTouchMoved(x: tracker.latestX)
-            return
-        }
-        if tracker.consumeLateTouchTargetForOwnedEndedTouch(startEpochMs: startEpochMs, x: x, y: y) {
-            fireClearJSDeferredSwipe(
-                in: webView,
-                maxTouchStartEpochMs: startEpochMs,
-                suppressActivePointer: !tracker.hasActiveTouch
-            )
             return
         }
         // Only a settling turn can accept a preceding flick while the next
@@ -6965,7 +6894,8 @@ final class EBookNativeSlideCoordinator {
               !host.isNativeLookupPresentedForSlide,
               !pendingPurgeAfterActiveSession,
               !currentTouchBeganWhileSlideDisabled,
-              let tracker = touchTracker else {
+              let tracker = touchTracker,
+              let touchStartEpochMs = endedTouchStartEpochMs ?? tracker.eligibleTouchStartEpochMs(for: dx) else {
             return false
         }
         let webView = host.webView
@@ -6990,21 +6920,6 @@ final class EBookNativeSlideCoordinator {
             }
             return state
         }()
-        // When the confirmed chapter has no horizontal nested scrollers (the common EPUB case)
-        // and WebKit has not explicitly rejected/invalidated this touch, allow 0ms chained swipe start
-        // without blocking on WebKit's busy JS thread for touchTarget IPC.
-        let instantNoScrollerTouchEpochMs: Double? = {
-            guard endedTouch == nil,
-                  matchingKnownState?.hasHorizontalNestedScrollers == false else {
-                return nil
-            }
-            return tracker.unresolvedHorizontalTouchStartEpochMs(for: dx)
-        }()
-        guard let touchStartEpochMs = endedTouchStartEpochMs
-            ?? tracker.eligibleTouchStartEpochMs(for: dx)
-            ?? instantNoScrollerTouchEpochMs else {
-            return false
-        }
         let context = outgoingSession.commitContext ?? matchingKnownState?.context
         let hasPrevSection = outgoingSession.hasPrevSection
         let hasNextSection = outgoingSession.hasNextSection
@@ -7025,7 +6940,7 @@ final class EBookNativeSlideCoordinator {
             kind = .crossChapter
         }
 
-        // Require rendered content for the outgoing destination page before chaining.
+        // Prefer rendered content for the outgoing destination page.
         let outgoingNavHidden = outgoingSession.destinationNavHidden
         let cachedOutgoingImage = context.flatMap {
             ringBuffer.matchingEntry(
@@ -7067,15 +6982,24 @@ final class EBookNativeSlideCoordinator {
         // Only refuse chaining without a source image when chapter context is unknown/mismatched
         // (avoid borrowing stale cross-chapter snapshots). Within the same confirmed chapter,
         // allow rapid multi-page chaining off a paper-backed miss card so consecutive flicks stay responsive.
-        let allowsSameChapterPaperChain = context != nil
-            && outgoingSession.kind == .sameSection
+        let allowsSameChapterPaperChain = kind == .sameSection
+            && matchingKnownState != nil
+            && matchingKnownState?.context == context
             && outgoingSession.destinationImage == nil
         guard candidateCurrentImage != nil || outgoingFallbackView != nil || allowsSameChapterPaperChain else {
             Self.trace("chainedBegin REJECTED_NO_CUR p=\(basePage)->\(targetPage) kind=\(kind.rawValue) cached=[\(ringBuffer.cachedPagesSummaryForTrace)]")
             return false
         }
         let resolvedCurrentImage = candidateCurrentImage
-        let reversalNeighborFallback = targetPage == outgoingSession.page ? outgoingSession.sourceImage : nil
+        // The old source may already have fallen out of the ring. It is
+        // usable on reversal only if it has the current page's highlight paint.
+        let reversalNeighborFallback: WebViewSnapshotPlatformImage? = {
+            guard targetPage == outgoingSession.page,
+                  let state = matchingKnownState, state.context == outgoingSession.commitContext,
+                  outgoingSession.sourceNavHidden == outgoingNavHidden,
+                  outgoingSession.sourceImageTrackingSignature == state.trackingSignature else { return nil }
+            return outgoingSession.sourceImage
+        }()
 
         var recordedOutgoingDirection = outgoingSession.travelDirectionRecorded
         if outgoingSession.isSettling && outgoingSession.shouldCommit && !outgoingSession.jsCommitDispatched {
@@ -7220,8 +7144,8 @@ final class EBookNativeSlideCoordinator {
             context: context,
             requiredTrackingSignature: trackingSignature
         )
-        let neighborImage = neighborResolution.image ?? neighborFallbackImage
-        let neighborNeedsLiveRefresh = !neighborResolution.isExactMatch
+        let neighborImage = neighborFallbackImage ?? neighborResolution.image
+        let neighborNeedsLiveRefresh = neighborFallbackImage == nil && !neighborResolution.isExactMatch
 
         let rawStartX = endedTouch?.startX ?? tracker.startX
         let startX = EBookSlideGeometry.adjustedDragOriginX(
@@ -7247,7 +7171,7 @@ final class EBookNativeSlideCoordinator {
             baseProgress: 0,
             progress: liveProgress,
             isTouchDriven: !isInitialFlick,
-            cachedSettleTrackingSignature: sourceMatchesExactCache && neighborResolution.isExactMatch
+            cachedSettleTrackingSignature: sourceMatchesExactCache && !neighborNeedsLiveRefresh
                 ? trackingSignature : nil,
             commitContext: context,
             isNativeChained: true,
@@ -7318,7 +7242,7 @@ final class EBookNativeSlideCoordinator {
             }
         }
 
-        if neighborResolution.hasOppositePaint {
+        if neighborFallbackImage == nil && neighborResolution.hasOppositePaint {
             holdForNeighborPaintIfCapturing(seq: seq)
         }
 
@@ -8335,7 +8259,6 @@ final class EBookNativeSlideCoordinator {
         )
         let hasPrevSection = sectionEdges.hasPrevSection
         let hasNextSection = sectionEdges.hasNextSection
-        let reportedHasHorizontalNestedScrollers = result?["hasHorizontalNestedScrollers"] as? Bool
 
         guard committed else { return }
         if (result?["supersededByChainedJump"] as? Bool) == true {
@@ -8394,11 +8317,7 @@ final class EBookNativeSlideCoordinator {
                     enabled: true,
                     reading: reading,
                     hasPrevSection: hasPrevSection,
-                    hasNextSection: hasNextSection,
-                    hasHorizontalNestedScrollers: reportedHasHorizontalNestedScrollers
-                        ?? (existing.context == updatedContext
-                            ? existing.hasHorizontalNestedScrollers
-                            : true)
+                    hasNextSection: hasNextSection
                 )
             }
             return
@@ -8425,11 +8344,7 @@ final class EBookNativeSlideCoordinator {
                     enabled: true,
                     reading: reading,
                     hasPrevSection: hasPrevSection,
-                    hasNextSection: hasNextSection,
-                    hasHorizontalNestedScrollers: reportedHasHorizontalNestedScrollers
-                        ?? (knownState?.context == ctx
-                            ? (knownState?.hasHorizontalNestedScrollers ?? true)
-                            : true)
+                    hasNextSection: hasNextSection
                 )
             } else if !moved {
                 if ok,
@@ -8455,11 +8370,7 @@ final class EBookNativeSlideCoordinator {
                         enabled: true,
                         reading: reading,
                         hasPrevSection: hasPrevSection,
-                        hasNextSection: hasNextSection,
-                        hasHorizontalNestedScrollers: reportedHasHorizontalNestedScrollers
-                            ?? (knownState?.context == ctx
-                                ? (knownState?.hasHorizontalNestedScrollers ?? true)
-                                : true)
+                        hasNextSection: hasNextSection
                     )
                 } else if shouldUpdateRingBuffer {
                     purgeRingBuffer()
@@ -9116,7 +9027,6 @@ final class EBookNativeSlideCoordinator {
         let sectionEdges = resolvedSectionEdges(from: preflight, sectionIndex: sectionIndex)
         let hasPrevSection = sectionEdges.hasPrevSection
         let hasNextSection = sectionEdges.hasNextSection
-        let preflightHasHorizontalNestedScrollers = preflight["hasHorizontalNestedScrollers"] as? Bool
         if let expandDiag = preflight["expandDiag"] as? String, !expandDiag.isEmpty {
             Self.trace("harvestExpandDiag s=\(sectionIndex) p=\(currentPage)/\(totalPages) \(expandDiag)")
         }
@@ -9156,9 +9066,7 @@ final class EBookNativeSlideCoordinator {
             enabled: true,
             reading: reading,
             hasPrevSection: hasPrevSection,
-            hasNextSection: hasNextSection,
-            hasHorizontalNestedScrollers: preflightHasHorizontalNestedScrollers
-                ?? (knownState?.context == context ? (knownState?.hasHorizontalNestedScrollers ?? true) : true)
+            hasNextSection: hasNextSection
         )
         knownState = state
         pendingForceStateSyncHarvest = false
@@ -9406,7 +9314,6 @@ final class EBookNativeSlideCoordinator {
     internal var knownStateTrackingSignatureForTesting: String? { knownState?.trackingSignature }
     internal var knownStateHasPrevSectionForTesting: Bool? { knownState?.hasPrevSection }
     internal var knownStateHasNextSectionForTesting: Bool? { knownState?.hasNextSection }
-    internal var knownStateHasHorizontalNestedScrollersForTesting: Bool? { knownState?.hasHorizontalNestedScrollers }
     internal var ringBufferCachedPageCountForTesting: Int { ringBuffer.cachedPageCount }
     internal func ringBufferHasPageForTesting(_ pageIndex: Int) -> Bool {
         guard let ctx = knownState?.context else { return false }
