@@ -43,11 +43,12 @@ public enum WebViewMainFrameEvent: Sendable {
 
 public typealias WebViewMainFrameHandler = @MainActor @Sendable (WebViewMainFrameEvent, WKWebsiteDataStore) -> Void
 
-/// WebKit supplies the navigation handle at provisional start and commit,
-/// but not at action/response policy time. Never use URL equality as ownership.
+/// Match policy callbacks to WebKit's navigation handle where available.
+/// Older systems must withhold replay when starts or responses overlap.
 @MainActor
 struct WebViewMainFrameDocuments {
     private struct Action {
+        let navigation: AnyObject?
         let request: URLRequest
         let type: WKNavigationType
     }
@@ -57,7 +58,7 @@ struct WebViewMainFrameDocuments {
         let status: Int?
     }
     private var accepted: Action?
-    private var awaitingStartURL: URL?
+    private var awaitingLegacyStart = false
     private var provisional: (navigation: AnyObject, action: Action?, response: Response?)?
     private var current: (id: UUID, navigation: AnyObject?)?
     // A page-cache traversal can restore a document without a new response.
@@ -68,24 +69,55 @@ struct WebViewMainFrameDocuments {
         accepted = nil
     }
 
-    mutating func allow(_ request: URLRequest, type: WKNavigationType) {
-        // If WebKit has not supplied a start handle for the previous
-        // same-URL policy, neither set of request headers is safe to reuse.
-        defer { awaitingStartURL = request.url }
+    mutating func allow(_ request: URLRequest, type: WKNavigationType, navigation: AnyObject? = nil,
+                        currentURL: URL? = nil) {
         accepted = nil
-        guard request.url != awaitingStartURL,
-              request.httpMethod == "GET", request.httpBody == nil, request.httpBodyStream == nil,
+        if navigation == nil {
+            // A fragment link can finish without a provisional start. It
+            // provides no document evidence and must not poison a reload.
+            if type == .linkActivated, let url = request.url, let currentURL,
+               url.fragment != nil, url.absoluteString.split(separator: "#").first
+                == currentURL.absoluteString.split(separator: "#").first { return }
+            guard !awaitingLegacyStart else { return }
+            awaitingLegacyStart = true
+        }
+        guard request.httpMethod == "GET", request.httpBody == nil, request.httpBodyStream == nil,
               type != .formSubmitted, type != .formResubmitted else { return }
-        accepted = Action(request: request, type: type)
+        accepted = Action(navigation: navigation, request: request, type: type)
     }
 
     mutating func start(_ navigation: AnyObject?) {
-        provisional = navigation.map { ($0, accepted, nil) }
-        accepted = nil
-        awaitingStartURL = nil
+        defer {
+            accepted = nil
+            awaitingLegacyStart = false
+        }
+        guard let navigation else { provisional = nil; return }
+        let owned: Bool
+        if let handle = accepted?.navigation {
+            owned = handle === navigation
+        } else {
+            // A late response from the first start is indistinguishable
+            // from the second response, even when both URLs are identical.
+            owned = provisional == nil
+        }
+        provisional = (navigation, owned ? accepted : nil, nil)
     }
 
-    mutating func respond(_ response: URLResponse) {
+    mutating func redirect(_ navigation: AnyObject?) {
+        guard provisional?.navigation === navigation else { return }
+        // Preserve the slot until a terminal callback. Even a redirect back
+        // to the initial URL can change headers or the request method.
+        provisional?.action = nil
+        provisional?.response = nil
+    }
+
+    mutating func respond(_ response: URLResponse, navigation: AnyObject? = nil) {
+        guard let action = provisional?.action else { return }
+        guard action.navigation === navigation else {
+            // A policy callback with missing ownership is not a cache hit.
+            if navigation == nil { provisional?.action = nil }
+            return
+        }
         provisional?.response = nil
         guard let url = response.url else { return }
         provisional?.response = Response(url: url, mimeType: response.mimeType,
@@ -3179,7 +3211,10 @@ public class WebViewCoordinator: NSObject {
     private var mainFrameDocuments = WebViewMainFrameDocuments()
     var onMainFrameDocument: WebViewMainFrameHandler? {
         didSet {
-            if onMainFrameDocument == nil { _ = mainFrameDocuments.reset() }
+            if onMainFrameDocument == nil, let event = mainFrameDocuments.reset(),
+               let store = navigator.webView?.configuration.websiteDataStore {
+                oldValue?(event, store)
+            }
         }
     }
 
@@ -5877,7 +5912,16 @@ extension WebViewCoordinator: WKNavigationDelegate {
             guard isMainDocumentNavigation, onMainFrameDocument != nil,
                   ownsWebView(webView), navigationPolicyGeneration == policyGeneration,
                   documentCallbackGeneration == policyDocumentGeneration else { return }
-            mainFrameDocuments.allow(navigationAction.request, type: navigationAction.navigationType)
+#if compiler(>=6.4)
+            if #available(iOS 27, macOS 27, visionOS 27, *) {
+                guard let handle = navigationAction.mainFrameNavigation else { return }
+                mainFrameDocuments.allow(navigationAction.request, type: navigationAction.navigationType,
+                                         navigation: handle)
+                return
+            }
+#endif
+            mainFrameDocuments.allow(navigationAction.request, type: navigationAction.navigationType,
+                                     currentURL: webView.url)
         }
         let contentRulesBypassOwner = isMainDocumentNavigation
             ? beginContentRulesPolicy(for: navigationAction, on: webView)
@@ -6007,9 +6051,23 @@ extension WebViewCoordinator: WKNavigationDelegate {
     }
     
     @MainActor
+    public func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
+        guard ownsWebView(webView) else { return }
+        mainFrameDocuments.redirect(navigation)
+    }
+
+    @MainActor
     public func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse) async -> WKNavigationResponsePolicy {
         guard ownsWebView(webView) else { return .cancel }
-        if navigationResponse.isForMainFrame { mainFrameDocuments.respond(navigationResponse.response) }
+        if navigationResponse.isForMainFrame, onMainFrameDocument != nil {
+            var handle: WKNavigation?
+#if compiler(>=6.4)
+            if #available(iOS 27, macOS 27, visionOS 27, *) {
+                handle = navigationResponse.mainFrameNavigation
+            }
+#endif
+            mainFrameDocuments.respond(navigationResponse.response, navigation: handle)
+        }
         if let response = navigationResponse.response as? HTTPURLResponse {
 #if DEBUG
             debugPrint(

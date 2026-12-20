@@ -254,6 +254,79 @@ final class WebViewScriptCallerTests: XCTestCase {
         }
     }
 
+    func testMainFrameRejectsLateResponsesOverlappingStartsAndRedirectLoops() throws {
+        let url = try XCTUnwrap(URL(string: "https://example.org/download"))
+        let pdf = URLResponse(url: url, mimeType: "application/pdf", expectedContentLength: 10, textEncodingName: nil)
+        let first = NSObject(), second = NSObject()
+        for scenario in ["legacy-overlap", "late-response", "wrong-start", "redirect-loop", "missing-handle"] {
+            var documents = WebViewMainFrameDocuments()
+            let legacy = scenario == "legacy-overlap"
+            if legacy || scenario == "late-response" {
+                documents.allow(URLRequest(url: url), type: .other, navigation: legacy ? nil : first)
+                documents.start(first)
+            }
+            documents.beginPolicy()
+            documents.allow(URLRequest(url: url), type: .reload,
+                            navigation: legacy ? nil : (scenario == "wrong-start" ? first : second))
+            documents.start(second)
+            if scenario == "redirect-loop" { documents.redirect(second) }
+            documents.respond(pdf, navigation: legacy || scenario == "missing-handle" ? nil
+                              : (scenario == "late-response" ? first : second))
+            guard case let .committed(_, _, request, _, mime, _) = documents.commit(second, url: url, item: nil)
+            else { return XCTFail("Missing commit") }
+            XCTAssertNil(request, scenario)
+            XCTAssertNil(mime, scenario)
+        }
+    }
+
+    func testMainFrameBoundResponseSurvivesStaleRedirectAndLegacyFragmentDoesNotConsumeReload() throws {
+        let base = try XCTUnwrap(URL(string: "https://example.org/download"))
+        let url = try XCTUnwrap(URL(string: "https://example.org/download#page=2"))
+        let pdf = URLResponse(url: url, mimeType: "application/pdf", expectedContentLength: 10, textEncodingName: nil)
+        let first = NSObject(), second = NSObject()
+        for legacy in [false, true] {
+            var documents = WebViewMainFrameDocuments()
+            documents.allow(URLRequest(url: url), type: .linkActivated,
+                            navigation: legacy ? nil : first, currentURL: base)
+            if !legacy { documents.start(first) }
+            documents.beginPolicy()
+            documents.allow(URLRequest(url: url), type: .reload, navigation: legacy ? nil : second)
+            documents.start(second)
+            documents.respond(pdf, navigation: legacy ? nil : second)
+            documents.redirect(first)
+            documents.respond(URLResponse(url: url, mimeType: "text/html", expectedContentLength: 10,
+                                          textEncodingName: nil), navigation: first)
+            guard case let .committed(_, _, request, type, mime, _) = documents.commit(second, url: url, item: nil)
+            else { return XCTFail("Missing commit") }
+            XCTAssertEqual(request?.url, url)
+            XCTAssertEqual(type, .reload)
+            XCTAssertEqual(mime, "application/pdf")
+        }
+    }
+
+    func testMainFrameOptOutRetiresOnceWithBoundStore() {
+        let model = WebView(navigator: WebViewNavigator(), state: .constant(.empty), scriptCaller: WebViewScriptCaller())
+        let coordinator = model.makeCoordinatorForTesting()
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        let webView = EnhancedWKWebView(frame: .zero, configuration: configuration)
+        coordinator.scheduleWebViewBinding(webView, paginationReason: "test.opt-out")
+        var committed: UUID?
+        var retired = [UUID]()
+        coordinator.onMainFrameDocument = { event, store in
+            XCTAssertTrue(store === configuration.websiteDataStore)
+            switch event {
+            case let .committed(id, _, _, _, _, _): committed = id
+            case let .retired(id): retired.append(id)
+            }
+        }
+        coordinator.webView(webView, didCommit: nil)
+        coordinator.onMainFrameDocument = nil
+        coordinator.tearDownBindingsForDetachedWebView(webView)
+        XCTAssertNotNil(committed)
+        XCTAssertEqual(retired, [committed].compactMap { $0 })
+    }
+
     func testHTTPClientContextCapturesBoundHTTPOnlyCookiesAndUserAgent() async throws {
         let caller = WebViewScriptCaller()
         let model = WebView(navigator: WebViewNavigator(), state: .constant(.empty), scriptCaller: caller)
