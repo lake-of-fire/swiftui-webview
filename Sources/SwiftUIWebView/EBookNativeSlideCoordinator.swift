@@ -3224,6 +3224,7 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
     }
 
     static let maxTouchClaimDelaySeconds: CFTimeInterval = 0.45
+    static let touchTargetEarlyEpochToleranceMs: Double = 20
     static let touchTargetEpochToleranceMs: Double = 80
     static let lateTouchTargetWindowSeconds: CFTimeInterval = 0.35
 
@@ -3307,7 +3308,9 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
             guard epochMs > 0, abs(x - Double(self.x)) <= 8, abs(y - Double(self.y)) <= 8 else { return false }
             // Revocations and duplicates carry exactly the original DOM timestamp.
             if let reportedEpochMs { return epoch == reportedEpochMs }
-            return abs(epoch - epochMs) <= PassiveSlideTouchTrackerGestureRecognizer.touchTargetEpochToleranceMs
+            let delta = epoch - epochMs
+            return delta >= -PassiveSlideTouchTrackerGestureRecognizer.touchTargetEarlyEpochToleranceMs
+                && delta <= PassiveSlideTouchTrackerGestureRecognizer.touchTargetEpochToleranceMs
         }
     }
     // Only the newest contact and the last ended flick are actionable.
@@ -4383,6 +4386,7 @@ final class EBookNativeSlideCoordinator {
         var publishedChapterContext: EBookSlideSnapshotContext? = nil
         var commitContext: EBookSlideSnapshotContext?
         var isNativeChained: Bool = false
+        var hasDeferredIntermediateCommit: Bool = false
         var sourceNavHidden: Bool = false
         var sourceImage: WebViewSnapshotPlatformImage? = nil
         var sourceImageTrackingSignature: String? = nil
@@ -4541,6 +4545,7 @@ final class EBookNativeSlideCoordinator {
     private static let harvestPreflightRetryDelayNanoseconds: UInt64 = 150_000_000
     private static let maxHarvestPreflightRetries = 5
     private static let cachedSettleCommitLeadMs: Double = 115
+    private static let neighborPaintHoldTimeoutNanoseconds: UInt64 = 350_000_000
     private static let commitSafetyTimeoutNanoseconds: UInt64 = 4_000_000_000
     private static let crossChapterCoverSafetyTimeoutNanoseconds: UInt64 = 65_000_000_000
     private static let deferredTouchFlickCooldownSeconds: CFTimeInterval = 0.4
@@ -4650,7 +4655,11 @@ final class EBookNativeSlideCoordinator {
     private var harvestTurnCadence = HarvestTurnCadence()
     nonisolated(unsafe) private var inFlightJSCommitTask: Task<Void, Never>?
     private var inFlightJSCommitID: UUID?
+    private var inFlightSameSectionCommitTarget: (sectionIndex: Int, pageIndex: Int, navHidden: Bool)?
     private var pendingChainedCommit: PendingChainedCommit?
+#if DEBUG
+    internal var neighborPaintHoldTimeoutNanosecondsForTesting: UInt64?
+#endif
     private var currentTouchOwnedByNativeChain = false
     private var currentTouchBeganWhileSlideDisabled = false
     private var lastEndedTouchBeganWhileSlideDisabled = false
@@ -5174,6 +5183,7 @@ final class EBookNativeSlideCoordinator {
         inFlightJSCommitTask?.cancel()
         inFlightJSCommitTask = nil
         inFlightJSCommitID = nil
+        inFlightSameSectionCommitTarget = nil
         pendingChainedCommit = nil
         currentTouchOwnedByNativeChain = false
         currentTouchBeganWhileSlideDisabled = false
@@ -5186,10 +5196,35 @@ final class EBookNativeSlideCoordinator {
     }
 
     private func rollbackCancelledChainedSession(_ session: ActiveSession) {
-        if session.ownsLiveUnderneathJump {
-            // This cancelled chained drag entered a live-underneath jump that may have
-            // superseded the outgoing session's commit; re-commit the last committed page
-            // (`session.page`) behind an opaque cover so cancelling never snaps back 2 pages.
+        let pipelineFinalTarget: (sectionIndex: Int, pageIndex: Int, navHidden: Bool)? = {
+            if let pending = pendingChainedCommit {
+                return pending.kind == .sameSection ? (pending.sectionIndex, pending.targetPage, pending.direction > 0) : nil
+            }
+            if inFlightJSCommitTask != nil {
+                return inFlightSameSectionCommitTarget
+            }
+            return nil
+        }()
+        let pipelineAlreadyLandsOnBasePage = pipelineFinalTarget?.sectionIndex == session.sectionIndex
+            && pipelineFinalTarget?.pageIndex == session.page
+            && pipelineFinalTarget?.navHidden == session.sourceNavHidden
+        let needsBasePageCommit: Bool = {
+            if session.ownsLiveUnderneathJump { return true }
+            guard !pendingPurgeAfterActiveSession, session.hasDeferredIntermediateCommit else {
+                return false
+            }
+            if inFlightJSCommitTask != nil || pendingChainedCommit != nil {
+                return !pipelineAlreadyLandsOnBasePage
+            }
+            guard let state = knownState, state.context.sectionIndex == session.sectionIndex else {
+                return false
+            }
+            return state.pageIndex != session.page || state.liveNavHidden != session.sourceNavHidden
+        }()
+        if needsBasePageCommit {
+            // Either a live-underneath jump superseded the prior commit, or earlier
+            // rapid-chained turns deferred their intermediate JS commits. Re-commit
+            // `session.page` behind an opaque cover so cancelling never snaps back 2+ pages.
             restoreInFlightCommitCover(from: session)
             enqueueChainedCommit(PendingChainedCommit(
                 sessionSeq: session.seq,
@@ -7040,10 +7075,17 @@ final class EBookNativeSlideCoordinator {
     @discardableResult
     private func preemptCommittingSettleIfPossible() -> Bool {
         guard var session = activeSession,
-              session.isSettling,
-              session.shouldCommit,
+              (session.isSettling && session.shouldCommit) || session.awaitingCommittedPaint,
               !session.covering else {
             return false
+        }
+        if session.awaitingCommittedPaint {
+            pendingTouchNeighborSnapshotTask?.cancel()
+            pendingTouchNeighborSnapshotTask = nil
+            session.waitingForNeighborPaint = false
+            session.pendingFinish = nil
+            session.enterSettling(shouldCommit: true)
+            session.settleEndProgress = 1.0
         }
         session.progress = session.settleEndProgress
         activeSession = session
@@ -7189,10 +7231,10 @@ final class EBookNativeSlideCoordinator {
     }
 
     internal func canStartNativeChainedSlideNow() -> Bool {
-        guard !pendingPurgeAfterActiveSession, !restoringInterruptedHarvest,
+        guard !pendingPurgeAfterActiveSession,
               let session = activeSession,
               session.kind == .sameSection,
-              (session.isSettling && session.shouldCommit) || session.covering,
+              (session.isSettling && session.shouldCommit) || session.covering || session.awaitingCommittedPaint,
               touchTracker?.touchRejectedAsVerticalOrDelayed != true else { return false }
         if session.commitOverlappedSettle && session.jsCommitCompleted {
             guard knownState?.context.sectionIndex == session.sectionIndex,
@@ -7227,7 +7269,9 @@ final class EBookNativeSlideCoordinator {
         }
         guard let outgoingSession = activeSession,
               outgoingSession.kind == .sameSection,
-              ((outgoingSession.isSettling && outgoingSession.shouldCommit) || outgoingSession.covering) else {
+              ((outgoingSession.isSettling && outgoingSession.shouldCommit)
+                || outgoingSession.covering
+                || outgoingSession.awaitingCommittedPaint) else {
             return false
         }
         let width = max(1, webView.bounds.width)
@@ -7263,6 +7307,10 @@ final class EBookNativeSlideCoordinator {
             kind = .crossChapter
         }
 
+        if restoringInterruptedHarvest, kind != .sameSection {
+            return false
+        }
+
         // Prefer rendered content for the outgoing destination page.
         let outgoingNavHidden = outgoingSession.destinationNavHidden
         let cachedOutgoingImage = context.flatMap {
@@ -7285,7 +7333,8 @@ final class EBookNativeSlideCoordinator {
                let snapshot = overlay.fallbackSnapshotForLockedCover(direction: outgoingSession.direction) {
                 return snapshot
             }
-            guard outgoingSession.isLiveUnderneathRevealed,
+            guard !restoringInterruptedHarvest,
+                  outgoingSession.isLiveUnderneathRevealed,
                   webView.window != nil,
                   webView.bounds.width >= 2,
                   webView.bounds.height >= 2 else {
@@ -7304,8 +7353,9 @@ final class EBookNativeSlideCoordinator {
         )
         // Only refuse chaining without a source image when chapter context is unknown/mismatched
         // (avoid borrowing stale cross-chapter snapshots). Within the same confirmed chapter,
-        // allow rapid multi-page chaining off a paper-backed miss card so consecutive flicks stay responsive.
-        let allowsSameChapterPaperChain = kind == .sameSection
+        // allow rapid multi-page chaining (including into an adjacent chapter) off a paper-backed
+        // miss card so consecutive flicks stay responsive.
+        let allowsSameChapterPaperChain = (kind == .sameSection || kind == .crossChapter)
             && matchingKnownState != nil
             && matchingKnownState?.context == context
             && outgoingSession.destinationImage == nil
@@ -7324,12 +7374,37 @@ final class EBookNativeSlideCoordinator {
             return outgoingSession.sourceImage
         }()
 
+        // When chaining same-section native turns before the outgoing turn has dispatched
+        // its JS commit (and without an active live-underneath jump), defer the throwaway
+        // intermediate commit so WebKit's main thread stays idle for rapid multi-swipe bursts.
+        // If this new turn is later cancelled, `rollbackCancelledChainedSession` commits `basePage`.
+        let deferIntermediateNativeCommit = outgoingSession.isNativeChained
+            && outgoingSession.kind == .sameSection
+            && kind == .sameSection
+            && !outgoingSession.ownsLiveUnderneathJump
+            && !outgoingSession.jsCommitDispatched
+            && ((outgoingSession.isSettling && outgoingSession.shouldCommit) || outgoingSession.awaitingCommittedPaint)
         var recordedOutgoingDirection = outgoingSession.travelDirectionRecorded
-        if outgoingSession.isSettling && outgoingSession.shouldCommit && !outgoingSession.jsCommitDispatched {
+        if !deferIntermediateNativeCommit,
+           ((outgoingSession.isSettling && outgoingSession.shouldCommit) || outgoingSession.awaitingCommittedPaint),
+           !outgoingSession.jsCommitDispatched {
             if preemptCommittingSettleIfPossible() {
                 recordedOutgoingDirection = activeSession?.travelDirectionRecorded ?? true
             }
         }
+        // Drop any unstarted intermediate same-section chained commit queued behind an in-flight
+        // commit; this newer same-section turn will either supersede it on commit or restore
+        // `basePage` via `rollbackCancelledChainedSession` on cancel.
+        let droppedPendingSameSectionCommit = kind == .sameSection
+            && !outgoingSession.ownsLiveUnderneathJump
+            && pendingChainedCommit?.kind == .sameSection
+            && pendingChainedCommit?.sectionIndex == sectionIndex
+        if droppedPendingSameSectionCommit {
+            pendingChainedCommit = nil
+        }
+        let carryDeferredIntermediateCommit = deferIntermediateNativeCommit
+            || droppedPendingSameSectionCommit
+            || (outgoingSession.hasDeferredIntermediateCommit && kind == .sameSection)
         if !recordedOutgoingDirection {
             recordTravelDirection(outgoingSession.direction)
         }
@@ -7410,6 +7485,8 @@ final class EBookNativeSlideCoordinator {
             sourceMatchesExactCache: cachedOutgoingImage != nil,
             neighborFallbackImage: reversalNeighborFallback,
             isChainedContinuation: true,
+            outgoingWasNativeChained: outgoingSession.isNativeChained,
+            hasDeferredIntermediateCommit: carryDeferredIntermediateCommit,
             dx: dx,
             currentX: currentX,
             isInitialFlick: isInitialFlick,
@@ -7443,6 +7520,8 @@ final class EBookNativeSlideCoordinator {
         sourceMatchesExactCache: Bool,
         neighborFallbackImage: WebViewSnapshotPlatformImage? = nil,
         isChainedContinuation: Bool,
+        outgoingWasNativeChained: Bool = false,
+        hasDeferredIntermediateCommit: Bool = false,
         dx: CGFloat,
         currentX: CGFloat,
         isInitialFlick: Bool,
@@ -7498,6 +7577,7 @@ final class EBookNativeSlideCoordinator {
                 ? trackingSignature : nil,
             commitContext: context,
             isNativeChained: true,
+            hasDeferredIntermediateCommit: hasDeferredIntermediateCommit,
             sourceNavHidden: sourceNavHidden,
             sourceImage: currentImage,
             sourceImageTrackingSignature: sourceMatchesExactCache ? trackingSignature : nil,
@@ -7530,16 +7610,18 @@ final class EBookNativeSlideCoordinator {
         overlayView.updatePose(progress: liveProgress, direction: direction, reading: reading, kind: kind)
         activeSession = session
         Self.trace("\(tracePrefix) seq=\(seq) p=\(basePage)->\(targetPage)/\(totalPages) kind=\(kind.rawValue) dir=\(direction) curFallback=\(currentFallbackView != nil) nbrHit=\(neighborImage != nil) flick=\(isInitialFlick)\(extraTraceFields) cached=[\(ringBuffer.cachedPagesSummaryForTrace)]")
-        // During rapid paper-to-paper chained flicks while a previous JS commit is still in flight,
-        // skip speculative peek/live-jump IPC (which would spin on navigationInFlight and block
-        // 120Hz compositor settle) and let beginSettle animate smoothly on the render server.
-        let skipSpeculativePeekForBusyChainedFlick = isInitialFlick
-            && isChainedContinuation
-            && inFlightJSCommitTask != nil
-            && currentImage == nil
-            && currentFallbackView == nil
+        // During rapid native-to-native chained flicks, paper-to-paper chained flicks,
+        // or while restoring an interrupted idle harvest, skip speculative peek/live-jump
+        // IPC (which would spin on navigationInFlight, hold `waitingForNeighborPaint`,
+        // force an intermediate commit on the next flick, or drop off 120Hz render-server
+        // settle) and let beginSettle animate smoothly on the compositor until the user
+        // stops and commits the final landing page.
+        let skipSpeculativePeekForChainedFlick = restoringInterruptedHarvest
+            || (isInitialFlick
+                && isChainedContinuation
+                && (outgoingWasNativeChained || (currentImage == nil && currentFallbackView == nil)))
         if kind == .sameSection,
-           !skipSpeculativePeekForBusyChainedFlick,
+           !skipSpeculativePeekForChainedFlick,
            neighborNeedsLiveRefresh,
            webView.window != nil,
            webView.bounds.width >= 2,
@@ -7945,7 +8027,14 @@ final class EBookNativeSlideCoordinator {
             if shouldCommit && pendingTouchNeighborSnapshotTask != nil && !skipAnimationOverride {
                 session.pendingFinish = PendingFinishRequest(commit: true, velocity: velocity)
                 activeSession = session
-                scheduleSafetyTimeout(seq: session.seq, nanoseconds: Self.commitSafetyTimeoutNanoseconds)
+                let paintHoldTimeout: UInt64 = {
+#if DEBUG
+                    return neighborPaintHoldTimeoutNanosecondsForTesting ?? Self.neighborPaintHoldTimeoutNanoseconds
+#else
+                    return Self.neighborPaintHoldTimeoutNanoseconds
+#endif
+                }()
+                scheduleSafetyTimeout(seq: session.seq, nanoseconds: paintHoldTimeout)
                 return
             }
             session.waitingForNeighborPaint = false
@@ -8115,15 +8204,14 @@ final class EBookNativeSlideCoordinator {
               pendingPeekRestoreTask == nil, !harvestGate.isPeekActive,
               !pendingPurgeAfterActiveSession, !pendingCurrentInvalidationAfterActiveSession,
               pendingTrackingUpdate == nil, !pendingStateSyncAfterActiveSession,
-              session.isNativeChained || (inFlightJSCommitTask == nil && pendingChainedCommit == nil)
+              inFlightJSCommitTask == nil, pendingChainedCommit == nil
         else { return }
 
         if session.kind == .crossChapter {
             // Start the actual foreground navigation from the first compositor
             // tick. The existing chapter view owns layout and publication, so
             // there is no second iframe, duplicate relocation or speculative UI.
-            guard state.pageIndex == session.page, inFlightJSCommitTask == nil,
-                  pendingChainedCommit == nil else { return }
+            guard state.pageIndex == session.page else { return }
             dispatchChapterCommit(overlappingSettle: true)
             return
         }
@@ -8331,11 +8419,17 @@ final class EBookNativeSlideCoordinator {
 
         let taskID = UUID()
         inFlightJSCommitID = taskID
+        if committed, let snapshot = initialSession, snapshot.kind == .sameSection {
+            inFlightSameSectionCommitTarget = (snapshot.sectionIndex, snapshot.targetPage, snapshot.destinationNavHidden)
+        } else {
+            inFlightSameSectionCommitTarget = nil
+        }
         let task = Task { @MainActor [weak self] in
             defer {
                 if let self, self.inFlightJSCommitID == taskID {
                     self.inFlightJSCommitID = nil
                     self.inFlightJSCommitTask = nil
+                    self.inFlightSameSectionCommitTarget = nil
                 }
             }
             if !activeUsesLiveUnderneathJump, let neighborCaptureTask {
@@ -8425,6 +8519,9 @@ final class EBookNativeSlideCoordinator {
                     }
                 }
                 self.pendingChainedCommit = nil
+                self.inFlightSameSectionCommitTarget = nextCommit.kind == .sameSection
+                    ? (nextCommit.sectionIndex, nextCommit.targetPage, nextCommit.direction > 0)
+                    : nil
                 self.cancelPendingPeekRestore(hideCurtain: true)
                 guard !Task.isCancelled, self.inFlightJSCommitID == taskID else {
                     return
@@ -8487,6 +8584,7 @@ final class EBookNativeSlideCoordinator {
             guard !Task.isCancelled, self.inFlightJSCommitID == taskID else { return }
             self.inFlightJSCommitID = nil
             self.inFlightJSCommitTask = nil
+            self.inFlightSameSectionCommitTarget = nil
 
             if self.activeSession != nil {
                 self.preemptForPendingChapterBegin()
@@ -9013,6 +9111,12 @@ final class EBookNativeSlideCoordinator {
 
     private func handleSafetyTimeout(seq: Int) {
         guard activeSession?.seq == seq else { return }
+        if activeSession?.awaitingCommittedPaint == true {
+            pendingTouchNeighborSnapshotTask?.cancel()
+            pendingTouchNeighborSnapshotTask = nil
+            finishNeighborPaintCapture(seq: seq)
+            return
+        }
         clearCommitPipelineState()
         cancelSessionAndNotifyJS(seq: seq, notifyJS: seq > 0)
     }

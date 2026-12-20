@@ -4539,7 +4539,8 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         tracker.moveSyntheticTouchForTesting(x: 280, y: 200, timeMs: 50, nowUptime: 330.05)
         XCTAssertTrue(coordinator.activeSessionOwnsLiveUnderneathJumpForTesting)
 
-        // Complete initial commit 2 -> 3: commit pipeline must await page 5's liveJump before dispatching page 4's chained commit.
+        // Complete initial commit 2 -> 3: 3 -> 4 was deferred when 4 -> 5 chained, so the
+        // commit pipeline runs liveJump:5 directly without dispatching a throwaway chainedCommit:4.
         initialCommitFinished = true
         releaseInitialCommit?.resume(returning: [
             "ok": true,
@@ -4554,12 +4555,19 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             "hasNextSection": true,
         ])
 
-        for _ in 0..<40 where events.count < 2 {
+        for _ in 0..<40 where events.isEmpty {
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
 
-        XCTAssertEqual(events, ["liveJump:5", "chainedCommit:4"], "Commit pipeline must let the active newer session's liveJump finish before dispatching an intermediate chained commit")
+        XCTAssertEqual(events, ["liveJump:5"], "Chaining 4 -> 5 must coalesce the unstarted 3 -> 4 commit and let liveJump:5 finish directly")
         XCTAssertTrue(overlay.underSheetView.paperView.isHidden)
+
+        // Cancelling the 4 -> 5 drag must still commit page 4 cleanly instead of snapping back to page 3.
+        tracker.endSyntheticTouchForTesting(x: 315, y: 200, timeMs: 80, nowUptime: 330.08, cancelled: true)
+        for _ in 0..<40 where events.count < 2 {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(events, ["liveJump:5", "chainedCommit:4"], "Cancelling 4 -> 5 after deferring 3 -> 4 must roll back to page 4")
     }
 
     @MainActor
@@ -7725,28 +7733,29 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             "hasPrevSection": true, "hasNextSection": true, "hasHorizontalNestedScrollers": false,
         ], webView: web)
 
-        // Flick 1: page 2 -> 3 (cached).
+        // Flick 1: page 2 -> 3 (cached). Advance settle past overlap lead so its JS commit is in-flight
+        // (blocked on commitGate) when Flick 2 & Flick 3 chain rapidly behind it.
         let t0 = CACurrentMediaTime()
         let baseEpochMs = Date().timeIntervalSince1970 * 1000.0
         beginEligibleSlideTouch(tracker, coordinator, web, x: 300, y: 200, timeMs: 0, startUptime: t0)
         tracker.moveSyntheticTouchForTesting(x: 200, y: 200, timeMs: 16, nowUptime: t0 + 0.016)
         tracker.endSyntheticTouchForTesting(x: 80, y: 200, timeMs: 32, nowUptime: t0 + 0.032)
         XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 3)
+        coordinator.advanceCompositorSettleForTesting(remainingMs: 50)
+        for _ in 0..<20 where commitCalls == 0 {
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertGreaterThanOrEqual(commitCalls, 1)
+        let peeksBeforeBusyChain = silentPeekCalls
 
-        // Flick 2: page 3 -> 4 (page 4 is uncached; triggers JS commit for 2 -> 3 which blocks on commitGate).
+        // Flick 2: page 3 -> 4 (page 4 is uncached while Flick 1's JS commit is still busy).
         let t1 = t0 + 0.05
         tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 50, startUptime: t1, startEpochMs: baseEpochMs + 200)
         sendSlideTouchTarget(coordinator, web, x: 300, y: 200, startEpochMs: tracker.touchStartEpochMs)
         tracker.endSyntheticTouchForTesting(x: 120, y: 200, timeMs: 70, nowUptime: t1 + 0.02)
         XCTAssertEqual(coordinator.activeSessionPageForTesting, 3)
         XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 4)
-
-        for _ in 0..<20 where commitCalls == 0 {
-            await Task.yield()
-            try? await Task.sleep(nanoseconds: 5_000_000)
-        }
-        XCTAssertGreaterThanOrEqual(commitCalls, 1)
-        let peeksBeforePaperChain = silentPeekCalls
 
         // Flick 3: page 4 -> 5 while page 4 is a paper-backed cache miss AND inFlightJSCommitTask is busy.
         let t2 = t1 + 0.05
@@ -7756,7 +7765,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertEqual(coordinator.activeSessionPageForTesting, 4, "Rapid same-chapter paper-to-paper chain must succeed")
         XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 5)
         await Task.yield()
-        XCTAssertEqual(silentPeekCalls, peeksBeforePaperChain, "Busy paper-to-paper chained flick must skip speculative peek")
+        XCTAssertEqual(silentPeekCalls, peeksBeforeBusyChain, "Busy chained flicks must skip speculative peek")
     }
 
     @MainActor
@@ -8217,6 +8226,546 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         }
         XCTAssertLessThan(highlightIdx, inactiveIdx,
                           "Highlight transition must be staged on host immediately before slide cover lifts")
+    }
+
+    @MainActor
+    func testRapidFiveSwipeBurstCoalescesIntermediateCommitsAndPreservesCancelRollback() async throws {
+        guard !UIAccessibility.isReduceMotionEnabled,
+              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive }) else {
+            throw XCTSkip("Requires an animated foreground window")
+        }
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        let host = MockSlideHost(frame: window.bounds)
+        host.returnRealDisplayLink = true
+        host.enablesImmediateNativeIdleTouchSlide = true
+        let web = host.webView
+        let overlay = SlideTransitionOverlayView(frame: window.bounds)
+        window.rootViewController?.view.addSubview(web)
+        window.rootViewController?.view.addSubview(overlay)
+        window.makeKeyAndVisible()
+        overlay.curlEnabled = false
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
+        defer {
+            coordinator.teardown()
+            window.isHidden = true
+        }
+
+        let context = makeContext(packageURL: "ebook://rapid-five-burst", sectionIndex: 0,
+                                  totalPages: 12, presentationSignature: "light", viewportSize: web.bounds.size)
+        for page in 2...3 {
+            coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(
+                context: context, pageIndex: page, capturedNavHidden: true, trackingSignature: "sig-0"
+            ), anchorPage: 2)
+        }
+        var committedPages: [Int] = []
+        coordinator.callAsyncJSOverrideForTesting = { body, args in
+            if body.contains("manabiCommitNativeChainedTurn"),
+               let page = (args["targetPage"] as? NSNumber)?.intValue ?? (args["targetPage"] as? Int) {
+                committedPages.append(page)
+                let dir = (args["direction"] as? NSNumber)?.intValue ?? (args["direction"] as? Int) ?? 1
+                return [
+                    "ok": true, "committed": true, "moved": true,
+                    "sectionIndex": 0, "pageIndex": page, "totalPages": 12,
+                    "liveNavHidden": dir > 0, "trackingSignature": "sig-0",
+                    "hasPrevSection": true, "hasNextSection": true,
+                ]
+            }
+            return ["ok": true]
+        }
+        coordinator.handleMessage([
+            "action": "stateReady", "enabled": true, "sectionIndex": 0, "pageIndex": 2, "totalPages": 12,
+            "packageURL": context.packageURL, "presentationSignature": "light", "trackingSignature": "sig-0",
+            "liveNavHidden": true, "themeBackground": "#ffffff", "reading": "ltr",
+            "hasPrevSection": true, "hasNextSection": true, "hasHorizontalNestedScrollers": false,
+        ], webView: web)
+
+        // Rapid 5-swipe forward burst (pages 2 -> 3 -> 4 -> 5 -> 6 -> 7) outrunning cache at same thumb spot.
+        let t0 = CACurrentMediaTime()
+        let baseEpochMs = Date().timeIntervalSince1970 * 1000.0
+        for step in 0..<5 {
+            let offsetMs = Double(step) * 65.0
+            let startUptime = t0 + offsetMs / 1000.0
+            let startEpoch = baseEpochMs + offsetMs
+            tracker.beginSyntheticTouchForTesting(x: 300, y: 420, timeMs: offsetMs, startUptime: startUptime, startEpochMs: startEpoch)
+            sendSlideTouchTarget(coordinator, web, x: 300, y: 420, startEpochMs: startEpoch + 3)
+            if step == 0 {
+                tracker.moveSyntheticTouchForTesting(x: 200, y: 420, timeMs: offsetMs + 14, nowUptime: startUptime + 0.014)
+            }
+            tracker.endSyntheticTouchForTesting(x: 100, y: 420, timeMs: offsetMs + 28, nowUptime: startUptime + 0.028)
+            XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 3 + step,
+                           "Swipe \(step + 1) of 5 must respond immediately without dropping")
+        }
+        await Task.yield()
+        XCTAssertTrue(committedPages.isEmpty,
+                      "Rapid same-section burst must defer intermediate JS commits instead of starving WebKit, got \(committedPages)")
+
+        // Let the final page 7 settle and verify ONE single coalesced commit fires directly to page 7.
+        for _ in 0..<120 where coordinator.activeSessionSeqForTesting != nil || committedPages.isEmpty {
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(committedPages, [7], "5-swipe burst must coalesce into one JS commit for page 7")
+        XCTAssertEqual(coordinator.knownStatePageIndexForTesting, 7)
+
+        // Now chain backward 7 -> 6 -> 5 (deferring 6), then drag 5 -> 4 and CANCEL back to 5.
+        for page in [5, 6, 7] {
+            coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(
+                context: context, pageIndex: page, capturedNavHidden: page == 7, trackingSignature: "sig-0"
+            ), anchorPage: 7)
+        }
+        let tBack = CACurrentMediaTime()
+        let backEpoch = Date().timeIntervalSince1970 * 1000.0
+        // Swipe back 7 -> 6
+        tracker.beginSyntheticTouchForTesting(x: 90, y: 420, timeMs: 0, startUptime: tBack, startEpochMs: backEpoch)
+        sendSlideTouchTarget(coordinator, web, x: 90, y: 420, startEpochMs: backEpoch + 2)
+        tracker.moveSyntheticTouchForTesting(x: 190, y: 420, timeMs: 14, nowUptime: tBack + 0.014)
+        tracker.endSyntheticTouchForTesting(x: 290, y: 420, timeMs: 28, nowUptime: tBack + 0.028)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 6)
+        // Swipe back 6 -> 5 (defers 6)
+        tracker.beginSyntheticTouchForTesting(x: 90, y: 420, timeMs: 65, startUptime: tBack + 0.065, startEpochMs: backEpoch + 65)
+        sendSlideTouchTarget(coordinator, web, x: 90, y: 420, startEpochMs: backEpoch + 67)
+        tracker.endSyntheticTouchForTesting(x: 290, y: 420, timeMs: 93, nowUptime: tBack + 0.093)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 5)
+        // Drag 5 -> 4 slightly and cancel back to 5
+        tracker.beginSyntheticTouchForTesting(x: 90, y: 420, timeMs: 130, startUptime: tBack + 0.130, startEpochMs: backEpoch + 130)
+        sendSlideTouchTarget(coordinator, web, x: 90, y: 420, startEpochMs: backEpoch + 132)
+        tracker.moveSyntheticTouchForTesting(x: 130, y: 420, timeMs: 146, nowUptime: tBack + 0.146)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 4)
+        tracker.endSyntheticTouchForTesting(x: 100, y: 420, timeMs: 180, nowUptime: tBack + 0.180, cancelled: true)
+
+        for _ in 0..<120 where coordinator.activeSessionSeqForTesting != nil || committedPages.count < 2 {
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(committedPages, [7, 5], "Cancelling 5 -> 4 after deferred backward chain must commit page 5 instead of snapping back to page 7")
+        XCTAssertEqual(coordinator.knownStatePageIndexForTesting, 5)
+    }
+
+    @MainActor
+    func testChainingPreemptsAwaitingCommittedPaintAndBoundedTimeoutCompletesTurn() async throws {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let host = MockSlideHost(frame: window.bounds)
+        host.enablesImmediateNativeIdleTouchSlide = true
+        window.addSubview(host.webView)
+        window.makeKeyAndVisible()
+        defer { host.webView.removeFromSuperview(); window.isHidden = true }
+
+        let overlay = SlideTransitionOverlayView(frame: window.bounds)
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
+        defer { coordinator.teardown() }
+
+        let context = makeContext(packageURL: "ebook://paint-hold-preempt", sectionIndex: 0,
+                                  totalPages: 10, presentationSignature: "light", viewportSize: host.webView.bounds.size)
+        coordinator.handleMessage([
+            "action": "stateReady", "enabled": true, "packageURL": context.packageURL,
+            "sectionIndex": 0, "pageIndex": 4, "totalPages": 10, "liveNavHidden": true,
+            "presentationSignature": "light", "trackingSignature": "s", "reading": "ltr",
+            "hasPrevSection": true, "hasNextSection": true,
+        ], webView: host.webView)
+        // Page 4 exact, page 3 stale navHidden (triggers waitingForNeighborPaint on reverse flick).
+        coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(
+            context: context, pageIndex: 4, capturedNavHidden: true, trackingSignature: "s"
+        ), anchorPage: 4)
+        coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(
+            context: context, pageIndex: 3, capturedNavHidden: false, trackingSignature: "s"
+        ), anchorPage: 4)
+
+        let peekGate = AsyncStream<Void>.makeStream()
+        defer { peekGate.continuation.finish() }
+        var peekStarted = false
+        var committedTargets: [Int] = []
+        coordinator.callAsyncJSOverrideForTesting = { body, args in
+            if body.contains("beginSilentSnapshotPeek") {
+                peekStarted = true
+                for await _ in peekGate.stream { break }
+                return ["ok": false, "reason": "unavailable"]
+            }
+            if body.contains("manabiCommitNativeChainedTurn"),
+               let page = (args["targetPage"] as? NSNumber)?.intValue ?? (args["targetPage"] as? Int) {
+                committedTargets.append(page)
+                return ["ok": true, "committed": true, "moved": true,
+                        "sectionIndex": 0, "pageIndex": page, "totalPages": 10,
+                        "liveNavHidden": false, "trackingSignature": "s",
+                        "hasPrevSection": true, "hasNextSection": true]
+            }
+            return ["ok": true]
+        }
+
+        // Part A: Reverse flick 4 -> 3 enters awaitingCommittedPaint while peek is suspended.
+        let t0 = CACurrentMediaTime()
+        let epoch0 = Date().timeIntervalSince1970 * 1000.0
+        tracker.beginSyntheticTouchForTesting(x: 80, y: 240, timeMs: 0, startUptime: t0, startEpochMs: epoch0)
+        sendSlideTouchTarget(coordinator, host.webView, x: 80, y: 240, startEpochMs: epoch0 + 2)
+        tracker.moveSyntheticTouchForTesting(x: 240, y: 240, timeMs: 16, nowUptime: t0 + 0.016)
+        tracker.endSyntheticTouchForTesting(x: 310, y: 240, timeMs: 32, nowUptime: t0 + 0.032)
+        for _ in 0..<40 where !peekStarted {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(peekStarted)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 3)
+        XCTAssertTrue(coordinator.canStartNativeChainedSlideNow(),
+                      "awaitingCommittedPaint must allow rapid follow-up swipe to preempt and chain")
+
+        // Follow-up reverse swipe 3 -> 2 must immediately preempt the held paint capture.
+        let t1 = t0 + 0.065
+        let epoch1 = epoch0 + 65
+        tracker.beginSyntheticTouchForTesting(x: 80, y: 240, timeMs: 65, startUptime: t1, startEpochMs: epoch1)
+        sendSlideTouchTarget(coordinator, host.webView, x: 80, y: 240, startEpochMs: epoch1 + 2)
+        tracker.endSyntheticTouchForTesting(x: 310, y: 240, timeMs: 90, nowUptime: t1 + 0.025)
+        XCTAssertEqual(coordinator.activeSessionPageForTesting, 3)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 2,
+                       "Next reverse swipe must advance to page 2 instead of being ignored during waitingForNeighborPaint")
+
+        // Let page 2 commit cleanly.
+        peekGate.continuation.finish()
+        for _ in 0..<80 where coordinator.activeSessionSeqForTesting != nil {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(committedTargets, [2])
+
+        // Part B: A single reverse turn stuck in waitingForNeighborPaint must release after the
+        // bounded paint-hold timeout and COMMIT the turn instead of freezing or cancelling it.
+        let stalledGate = AsyncStream<Void>.makeStream()
+        defer { stalledGate.continuation.finish() }
+        coordinator.neighborPaintHoldTimeoutNanosecondsForTesting = 40_000_000
+        coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(
+            context: context, pageIndex: 2, capturedNavHidden: false, trackingSignature: "s"
+        ), anchorPage: 2)
+        coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(
+            context: context, pageIndex: 1, capturedNavHidden: true, trackingSignature: "s"
+        ), anchorPage: 2)
+        coordinator.callAsyncJSOverrideForTesting = { body, args in
+            if body.contains("beginSilentSnapshotPeek") {
+                for await _ in stalledGate.stream { break }
+                return ["ok": false, "reason": "unavailable"]
+            }
+            if body.contains("manabiCommitNativeChainedTurn"),
+               let page = (args["targetPage"] as? NSNumber)?.intValue ?? (args["targetPage"] as? Int) {
+                committedTargets.append(page)
+                return ["ok": true, "committed": true, "moved": true,
+                        "sectionIndex": 0, "pageIndex": page, "totalPages": 10,
+                        "liveNavHidden": false, "trackingSignature": "s",
+                        "hasPrevSection": true, "hasNextSection": true]
+            }
+            return ["ok": true]
+        }
+        let t2 = CACurrentMediaTime()
+        let epoch2 = Date().timeIntervalSince1970 * 1000.0
+        tracker.beginSyntheticTouchForTesting(x: 80, y: 240, timeMs: 0, startUptime: t2, startEpochMs: epoch2)
+        sendSlideTouchTarget(coordinator, host.webView, x: 80, y: 240, startEpochMs: epoch2 + 2)
+        tracker.moveSyntheticTouchForTesting(x: 240, y: 240, timeMs: 16, nowUptime: t2 + 0.016)
+        tracker.endSyntheticTouchForTesting(x: 310, y: 240, timeMs: 32, nowUptime: t2 + 0.032)
+
+        for _ in 0..<80 where committedTargets.count < 2 {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(committedTargets, [2, 1],
+                       "Bounded neighbor paint-hold timeout must complete and commit the turn instead of cancelling")
+    }
+
+    @MainActor
+    func testRapidSameSpotThumbFlicksUnderEightyMsDoNotCollideAsAmbiguous() {
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let t0 = CACurrentMediaTime()
+
+        // Flick 1 begins at (300, 500), ends at 28ms.
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 500, timeMs: 0, startUptime: t0, startEpochMs: 1000)
+        tracker.endSyntheticTouchForTesting(x: 120, y: 500, timeMs: 28, nowUptime: t0 + 0.028)
+
+        // Flick 2 begins 65ms later at the exact same thumb spot BEFORE Flick 1's touchTarget arrives.
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 500, timeMs: 65, startUptime: t0 + 0.065, startEpochMs: 1065)
+
+        // Flick 1's touchTarget (1004ms) cannot belong to Flick 2 (1065ms, 61ms in the future) and must match Flick 1.
+        let ended = tracker.matchEndedTouchTarget(
+            startEpochMs: 1004, x: 300, y: 500, allowLeft: true, allowRight: true, nowUptime: t0 + 0.070
+        )
+        XCTAssertNotNil(ended, "Flick 1's target must not collide as ambiguous with a newer contact 61ms later")
+
+        // Flick 2's touchTarget (1068ms) must then cleanly match Flick 2 without colliding with resolved Flick 1.
+        XCTAssertTrue(
+            tracker.updateTouchTarget(startEpochMs: 1068, x: 300, y: 500, allowLeft: true, allowRight: true),
+            "Flick 2's target must resolve cleanly after Flick 1 matched"
+        )
+    }
+
+    @MainActor
+    func testPaperBackedChainCanCrossChapterBoundary() async throws {
+        guard !UIAccessibility.isReduceMotionEnabled,
+              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive }) else {
+            throw XCTSkip("Requires an animated foreground window")
+        }
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        let host = MockSlideHost(frame: window.bounds)
+        host.returnRealDisplayLink = true
+        host.enablesImmediateNativeIdleTouchSlide = true
+        let web = host.webView
+        let overlay = SlideTransitionOverlayView(frame: window.bounds)
+        window.rootViewController?.view.addSubview(web)
+        window.rootViewController?.view.addSubview(overlay)
+        window.makeKeyAndVisible()
+        overlay.curlEnabled = false
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
+        defer {
+            coordinator.teardown()
+            window.isHidden = true
+        }
+
+        // Section has 6 totalPages (readable pages 1..4). Seed only pages 2 & 3 so page 4 is a paper miss.
+        let context = makeContext(packageURL: "ebook://paper-cross-chapter", sectionIndex: 0,
+                                  totalPages: 6, presentationSignature: "light", viewportSize: web.bounds.size)
+        for page in 2...3 {
+            coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(
+                context: context, pageIndex: page, capturedNavHidden: true, trackingSignature: "sig-0"
+            ), anchorPage: 2)
+        }
+        coordinator.callAsyncJSOverrideForTesting = { body, args in
+            if body.contains("manabiCommitNativeChainedTurn") {
+                return ["ok": true, "committed": true, "moved": true,
+                        "sectionIndex": 1, "pageIndex": 1, "totalPages": 8,
+                        "liveNavHidden": false, "trackingSignature": "sig-1",
+                        "hasPrevSection": true, "hasNextSection": true]
+            }
+            return ["ok": true]
+        }
+        coordinator.handleMessage([
+            "action": "stateReady", "enabled": true, "sectionIndex": 0, "pageIndex": 2, "totalPages": 6,
+            "packageURL": context.packageURL, "presentationSignature": "light", "trackingSignature": "sig-0",
+            "liveNavHidden": true, "themeBackground": "#ffffff", "reading": "ltr",
+            "hasPrevSection": true, "hasNextSection": true, "hasHorizontalNestedScrollers": false,
+        ], webView: web)
+
+        let t0 = CACurrentMediaTime()
+        let epoch0 = Date().timeIntervalSince1970 * 1000.0
+        // Swipe 1: 2 -> 3 (cached)
+        beginEligibleSlideTouch(tracker, coordinator, web, x: 300, y: 200, timeMs: 0, startUptime: t0)
+        tracker.moveSyntheticTouchForTesting(x: 200, y: 200, timeMs: 14, nowUptime: t0 + 0.014)
+        tracker.endSyntheticTouchForTesting(x: 90, y: 200, timeMs: 28, nowUptime: t0 + 0.028)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 3)
+
+        // Swipe 2: 3 -> 4 (page 4 is uncached last readable page -> paper-backed card)
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 65, startUptime: t0 + 0.065, startEpochMs: epoch0 + 200)
+        sendSlideTouchTarget(coordinator, web, x: 300, y: 200, startEpochMs: epoch0 + 202)
+        tracker.endSyntheticTouchForTesting(x: 90, y: 200, timeMs: 90, nowUptime: t0 + 0.090)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 4)
+
+        // Swipe 3: 4 -> next chapter (crossChapter off a paper-backed card must succeed, not REJECTED_NO_CUR!)
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 130, startUptime: t0 + 0.130, startEpochMs: epoch0 + 400)
+        sendSlideTouchTarget(coordinator, web, x: 300, y: 200, startEpochMs: epoch0 + 402)
+        tracker.endSyntheticTouchForTesting(x: 90, y: 200, timeMs: 155, nowUptime: t0 + 0.155)
+        XCTAssertEqual(coordinator.activeSessionKindForTesting, .crossChapter,
+                       "Rapid paper-backed chain reaching the last page must be able to chain into the next chapter")
+    }
+
+    @MainActor
+    func testChainingCachedPagesSucceedsDuringInterruptedHarvestRestore() async throws {
+        guard !UIAccessibility.isReduceMotionEnabled,
+              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive }) else {
+            throw XCTSkip("Requires an animated foreground window")
+        }
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        let host = MockSlideHost(frame: window.bounds)
+        host.returnRealDisplayLink = true
+        host.enablesImmediateNativeIdleTouchSlide = true
+        let web = host.webView
+        let overlay = SlideTransitionOverlayView(frame: window.bounds)
+        window.rootViewController?.view.addSubview(web)
+        window.rootViewController?.view.addSubview(overlay)
+        window.makeKeyAndVisible()
+        overlay.curlEnabled = false
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
+        let peekGate = AsyncStream<Void>.makeStream()
+        let restoreGate = AsyncStream<Void>.makeStream()
+        defer {
+            peekGate.continuation.finish()
+            restoreGate.continuation.finish()
+            coordinator.teardown()
+            window.isHidden = true
+        }
+
+        var sawPeek = false
+        var events: [String] = []
+        coordinator.callAsyncJSOverrideForTesting = { body, args in
+            if body.contains("canRunSilentSnapshotHarvest") {
+                return ["ok": true, "packageURL": "ebook://chain-restore", "sectionIndex": 0, "pageIndex": 2,
+                        "totalPages": 10, "liveNavHidden": true, "presentationSignature": "light",
+                        "trackingSignature": "sig-1"]
+            }
+            if body.contains("beginSilentSnapshotPeek") {
+                sawPeek = true
+                for await _ in peekGate.stream { break }
+                return ["ok": false]
+            }
+            if body.contains("endSilentSnapshotPeek") {
+                for await _ in restoreGate.stream { break }
+                events.append("restoreCompleted")
+                return ["ok": true]
+            }
+            if body.contains("manabiCommitNativeChainedTurn"),
+               let page = (args["targetPage"] as? NSNumber)?.intValue ?? (args["targetPage"] as? Int) {
+                events.append("commit:\(page)")
+                return ["ok": true, "committed": true, "moved": true,
+                        "sectionIndex": 0, "pageIndex": page, "totalPages": 10,
+                        "liveNavHidden": true, "trackingSignature": "sig-1",
+                        "hasPrevSection": true, "hasNextSection": true]
+            }
+            return ["ok": true]
+        }
+
+        let ctx = makeContext(packageURL: "ebook://chain-restore", sectionIndex: 0, totalPages: 10,
+                              presentationSignature: "light", viewportSize: web.bounds.size)
+        for page in 2...4 {
+            coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(
+                context: ctx, pageIndex: page, capturedNavHidden: true, trackingSignature: "sig-1"
+            ), anchorPage: 2)
+        }
+        coordinator.handleMessage([
+            "action": "stateReady", "enabled": true, "packageURL": ctx.packageURL,
+            "sectionIndex": 0, "pageIndex": 2, "totalPages": 10, "liveNavHidden": true,
+            "presentationSignature": "light", "trackingSignature": "sig-1", "reading": "ltr",
+            "hasPrevSection": true, "hasNextSection": true,
+        ], webView: web)
+
+        let deadline = CACurrentMediaTime() + 3.0
+        while !sawPeek && CACurrentMediaTime() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(sawPeek)
+
+        // Swipe 1 (2 -> 3) interrupts idle harvest, leaving isRestoringInterruptedHarvest == true.
+        let t0 = CACurrentMediaTime()
+        let epoch0 = Date().timeIntervalSince1970 * 1000.0
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 0, startUptime: t0, startEpochMs: epoch0)
+        sendSlideTouchTarget(coordinator, web, x: 300, y: 200, startEpochMs: epoch0 + 2)
+        tracker.moveSyntheticTouchForTesting(x: 200, y: 200, timeMs: 14, nowUptime: t0 + 0.014)
+        tracker.endSyntheticTouchForTesting(x: 90, y: 200, timeMs: 28, nowUptime: t0 + 0.028)
+        XCTAssertTrue(coordinator.isRestoringInterruptedHarvestForTesting)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 3)
+
+        // Swipe 2 (3 -> 4) while restore is still suspended must chain immediately instead of dropping.
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 65, startUptime: t0 + 0.065, startEpochMs: epoch0 + 65)
+        sendSlideTouchTarget(coordinator, web, x: 300, y: 200, startEpochMs: epoch0 + 67)
+        tracker.endSyntheticTouchForTesting(x: 90, y: 200, timeMs: 90, nowUptime: t0 + 0.090)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 4,
+                       "Rapid chained swipe must succeed during interrupted idle-harvest restore")
+
+        // Release restore and verify the coalesced commit runs cleanly AFTER restore completes.
+        restoreGate.continuation.finish()
+        peekGate.continuation.finish()
+        for _ in 0..<120 where events.count < 2 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(events, ["restoreCompleted", "commit:4"])
+    }
+
+    @MainActor
+    func testCancelAfterDroppingQueuedCommitDuringRestoreCommitsBasePage() async throws {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let host = MockSlideHost(frame: window.bounds)
+        host.enablesImmediateNativeIdleTouchSlide = true
+        let web = host.webView
+        let overlay = SlideTransitionOverlayView(frame: window.bounds)
+        window.addSubview(web)
+        window.addSubview(overlay)
+        window.makeKeyAndVisible()
+        overlay.curlEnabled = false
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
+        let peekGate = AsyncStream<Void>.makeStream()
+        let restoreGate = AsyncStream<Void>.makeStream()
+        defer {
+            peekGate.continuation.finish()
+            restoreGate.continuation.finish()
+            coordinator.teardown()
+            window.isHidden = true
+        }
+
+        var sawPeek = false
+        var events: [String] = []
+        coordinator.callAsyncJSOverrideForTesting = { body, args in
+            if body.contains("canRunSilentSnapshotHarvest") {
+                return ["ok": true, "packageURL": "ebook://chain-restore-cancel", "sectionIndex": 0, "pageIndex": 2,
+                        "totalPages": 10, "liveNavHidden": true, "presentationSignature": "light",
+                        "trackingSignature": "sig-1"]
+            }
+            if body.contains("beginSilentSnapshotPeek") {
+                sawPeek = true
+                for await _ in peekGate.stream { break }
+                return ["ok": false]
+            }
+            if body.contains("endSilentSnapshotPeek") {
+                for await _ in restoreGate.stream { break }
+                events.append("restoreCompleted")
+                return ["ok": true]
+            }
+            if body.contains("manabiCommitNativeChainedTurn"),
+               let page = (args["targetPage"] as? NSNumber)?.intValue ?? (args["targetPage"] as? Int) {
+                events.append("commit:\(page)")
+                return ["ok": true, "committed": true, "moved": true,
+                        "sectionIndex": 0, "pageIndex": page, "totalPages": 10,
+                        "liveNavHidden": true, "trackingSignature": "sig-1",
+                        "hasPrevSection": true, "hasNextSection": true]
+            }
+            return ["ok": true]
+        }
+
+        let ctx = makeContext(packageURL: "ebook://chain-restore-cancel", sectionIndex: 0, totalPages: 10,
+                              presentationSignature: "light", viewportSize: web.bounds.size)
+        for page in 2...4 {
+            coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(
+                context: ctx, pageIndex: page, capturedNavHidden: true, trackingSignature: "sig-1"
+            ), anchorPage: 2)
+        }
+        coordinator.handleMessage([
+            "action": "stateReady", "enabled": true, "packageURL": ctx.packageURL,
+            "sectionIndex": 0, "pageIndex": 2, "totalPages": 10, "liveNavHidden": true,
+            "presentationSignature": "light", "trackingSignature": "sig-1", "reading": "ltr",
+            "hasPrevSection": true, "hasNextSection": true,
+        ], webView: web)
+
+        let deadline = CACurrentMediaTime() + 3.0
+        while !sawPeek && CACurrentMediaTime() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(sawPeek)
+
+        // Swipe 1 (2 -> 3) interrupts idle harvest and immediately finishes settle (returnRealDisplayLink == false),
+        // entering covering and suspending the commit pipeline on pendingRestore before popping page 3.
+        let t0 = CACurrentMediaTime()
+        let epoch0 = Date().timeIntervalSince1970 * 1000.0
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 0, startUptime: t0, startEpochMs: epoch0)
+        sendSlideTouchTarget(coordinator, web, x: 300, y: 200, startEpochMs: epoch0 + 2)
+        tracker.moveSyntheticTouchForTesting(x: 200, y: 200, timeMs: 14, nowUptime: t0 + 0.014)
+        tracker.endSyntheticTouchForTesting(x: 90, y: 200, timeMs: 28, nowUptime: t0 + 0.028)
+        XCTAssertTrue(coordinator.isRestoringInterruptedHarvestForTesting)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 3)
+
+        // Drag 3 -> 4 drops the unstarted queued page 3 commit while restore is still suspended,
+        // then cancels back to page 3. Rollback must re-enqueue page 3 instead of assuming it is still in flight.
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 65, startUptime: t0 + 0.065, startEpochMs: epoch0 + 65)
+        sendSlideTouchTarget(coordinator, web, x: 300, y: 200, startEpochMs: epoch0 + 67)
+        tracker.moveSyntheticTouchForTesting(x: 250, y: 200, timeMs: 80, nowUptime: t0 + 0.080)
+        XCTAssertEqual(coordinator.activeSessionPageForTesting, 3)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 4)
+        tracker.endSyntheticTouchForTesting(x: 295, y: 200, timeMs: 100, nowUptime: t0 + 0.100, cancelled: true)
+
+        restoreGate.continuation.finish()
+        peekGate.continuation.finish()
+        for _ in 0..<120 where coordinator.activeSessionSeqForTesting != nil || events.count < 2 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(events, ["restoreCompleted", "commit:3"],
+                       "Cancelling after dropping an unstarted queued commit must re-enqueue basePage so WebView does not snap back")
+        XCTAssertEqual(coordinator.knownStatePageIndexForTesting, 3)
     }
 #endif
 }
