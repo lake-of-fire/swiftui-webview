@@ -1433,12 +1433,13 @@ final class WebViewSlideSnapshotTests: XCTestCase {
     @MainActor
     func testChapterCommitDoesNotReplayGesturesAcrossLifecycleInterruption() async throws {
         try await exerciseChapterOverlap(.background)
+        try await exerciseChapterOverlap(.hide)
         try await exerciseChapterOverlap(.disappear)
     }
 
     private enum ChapterFollowUp {
         case uninterrupted, beforeReply, afterReply, nativeSwipe, delayedDestinationFlick, timeout, earlyPublication
-        case background, disappear
+        case background, hide, disappear
     }
 
     @MainActor
@@ -1528,12 +1529,14 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             XCTAssertNil(coordinator.activeSessionSeqForTesting)
             return
         }
-        if followUp == .background || followUp == .disappear {
+        if followUp == .background || followUp == .hide || followUp == .disappear {
             beginNextTurn(page: 1)
-            if followUp == .background {
-                coordinator.invalidateAndPurge(reason: "didEnterBackground", rescheduleHarvest: false)
-            } else {
+            if followUp == .disappear {
                 coordinator.handleViewDidDisappear()
+            } else {
+                coordinator.invalidateAndPurge(
+                    reason: followUp == .hide ? "didHide" : "didEnterBackground", rescheduleHarvest: false
+                )
             }
             // Publishing the landing page must not reopen input from the interrupted turn.
             seed(3, page: 1)

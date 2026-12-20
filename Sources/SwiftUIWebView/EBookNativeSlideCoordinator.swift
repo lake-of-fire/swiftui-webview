@@ -5638,7 +5638,7 @@ final class EBookNativeSlideCoordinator {
             || reason == "disabled"
         if (activeSession != nil || inFlightJSCommitTask != nil || pendingChainedCommit != nil)
             && !isDestructiveInvalidation {
-            if reason == "didEnterBackground" || reason == "viewDidDisappear" {
+            if reason == "didEnterBackground" || reason == "didHide" || reason == "viewDidDisappear" {
                 inputInterruptedDuringCommit = true
                 if let pending = pendingBeginAfterProtectedCommit {
                     pendingBeginAfterProtectedCommit = nil
