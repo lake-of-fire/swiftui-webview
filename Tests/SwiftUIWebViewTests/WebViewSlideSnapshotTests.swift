@@ -7642,6 +7642,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
 
         // Flick 1: page 2 -> 3 (cached).
         let t0 = CACurrentMediaTime()
+        let baseEpochMs = Date().timeIntervalSince1970 * 1000.0
         beginEligibleSlideTouch(tracker, coordinator, web, x: 300, y: 200, timeMs: 0, startUptime: t0)
         tracker.moveSyntheticTouchForTesting(x: 200, y: 200, timeMs: 16, nowUptime: t0 + 0.016)
         tracker.endSyntheticTouchForTesting(x: 80, y: 200, timeMs: 32, nowUptime: t0 + 0.032)
@@ -7649,7 +7650,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
 
         // Flick 2: page 3 -> 4 (page 4 is uncached; triggers JS commit for 2 -> 3 which blocks on commitGate).
         let t1 = t0 + 0.05
-        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 50, startUptime: t1, startEpochMs: tracker.touchStartEpochMs + 200)
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 50, startUptime: t1, startEpochMs: baseEpochMs + 200)
         sendSlideTouchTarget(coordinator, web, x: 300, y: 200, startEpochMs: tracker.touchStartEpochMs)
         tracker.endSyntheticTouchForTesting(x: 120, y: 200, timeMs: 70, nowUptime: t1 + 0.02)
         XCTAssertEqual(coordinator.activeSessionPageForTesting, 3)
@@ -7664,7 +7665,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
 
         // Flick 3: page 4 -> 5 while page 4 is a paper-backed cache miss AND inFlightJSCommitTask is busy.
         let t2 = t1 + 0.05
-        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 100, startUptime: t2, startEpochMs: tracker.touchStartEpochMs + 200)
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 100, startUptime: t2, startEpochMs: baseEpochMs + 400)
         sendSlideTouchTarget(coordinator, web, x: 300, y: 200, startEpochMs: tracker.touchStartEpochMs)
         tracker.endSyntheticTouchForTesting(x: 120, y: 200, timeMs: 120, nowUptime: t2 + 0.02)
         XCTAssertEqual(coordinator.activeSessionPageForTesting, 4, "Rapid same-chapter paper-to-paper chain must succeed")
