@@ -4502,6 +4502,7 @@ final class EBookNativeSlideCoordinator {
         let direction: Int
         let kind: EBookSlideKind
         let context: EBookSlideSnapshotContext?
+        let sourceNavHidden: Bool?
     }
 
     private static let idleHarvestDelayNanoseconds: UInt64 = 90_000_000
@@ -5232,7 +5233,8 @@ final class EBookNativeSlideCoordinator {
                 targetPage: session.page,
                 direction: session.sourceNavHidden ? 1 : -1,
                 kind: .sameSection,
-                context: session.commitContext
+                context: session.commitContext,
+                sourceNavHidden: session.sourceNavHidden
             ))
             return
         }
@@ -7437,9 +7439,10 @@ final class EBookNativeSlideCoordinator {
         host.cancelNativeLookupForSlidePageTurn()
         cancelIdleHarvest()
         if harvestGate.isPeekActive && pendingPeekRestoreTask == nil {
-            if outgoingSession.isLiveUnderneathRevealed {
-                // Outgoing session already jumped the live WebView forward to `basePage`;
-                // do not restore it backward to `basePage - 1` while chaining forward.
+            if outgoingSession.isLiveUnderneathRevealed
+                || (outgoingSession.ownsLiveUnderneathJump && inFlightJSCommitTask != nil) {
+                // Outgoing session already jumped (or queued a commit that will finalize any live
+                // jump) to `basePage`; do not restore it backward while chaining forward.
                 activeHarvestTask?.cancel()
                 activeHarvestTask = nil
             } else {
@@ -8292,7 +8295,8 @@ final class EBookNativeSlideCoordinator {
                 targetPage: session.targetPage,
                 direction: session.direction,
                 kind: .crossChapter,
-                context: nil
+                context: nil,
+                sourceNavHidden: nil
             ))
         } else {
             dispatchJSCompletion(for: session, committed: true)
@@ -8329,7 +8333,8 @@ final class EBookNativeSlideCoordinator {
             targetPage: session.targetPage,
             direction: session.direction,
             kind: .sameSection,
-            context: session.commitContext
+            context: session.commitContext,
+            sourceNavHidden: session.sourceNavHidden
         ))
     }
 
@@ -8544,7 +8549,8 @@ final class EBookNativeSlideCoordinator {
                         targetPage: targetPage,
                         direction: direction,
                         kind: kind,
-                        seq: seq
+                        seq: seq,
+                        sourceNavHidden: sourceNavHidden
                     });
                     """,
                     arguments: [
@@ -8553,6 +8559,7 @@ final class EBookNativeSlideCoordinator {
                         "direction": nextCommit.direction,
                         "kind": nextCommit.kind.rawValue,
                         "seq": nextCommit.sessionSeq,
+                        "sourceNavHidden": nextCommit.sourceNavHidden ?? NSNull(),
                     ],
                     in: webView
                 ) as? [String: Any]
@@ -8688,6 +8695,8 @@ final class EBookNativeSlideCoordinator {
                 fromHidden: fromHidden,
                 toHidden: toHidden
             )
+        } else {
+            pendingHighlightTransition = nil
         }
         if let reportedTrackingSignature {
             if let deferred = pendingTrackingUpdate,
@@ -9821,7 +9830,8 @@ final class EBookNativeSlideCoordinator {
             targetPage: targetPage,
             direction: direction,
             kind: kind,
-            context: knownState?.context
+            context: knownState?.context,
+            sourceNavHidden: nil
         )
     }
 

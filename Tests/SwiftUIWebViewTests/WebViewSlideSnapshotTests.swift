@@ -8767,5 +8767,157 @@ final class WebViewSlideSnapshotTests: XCTestCase {
                        "Cancelling after dropping an unstarted queued commit must re-enqueue basePage so WebView does not snap back")
         XCTAssertEqual(coordinator.knownStatePageIndexForTesting, 3)
     }
+
+    @MainActor
+    func testRapidChainedCommitsClearStaleHighlightTransitionAndSyncSamePageReversal() async throws {
+        guard !UIAccessibility.isReduceMotionEnabled,
+              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive }) else {
+            throw XCTSkip("Requires an animated foreground window")
+        }
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        let host = MockSlideHost(frame: window.bounds)
+        host.returnRealDisplayLink = true
+        host.enablesImmediateNativeIdleTouchSlide = true
+        let web = host.webView
+        let overlay = SlideTransitionOverlayView(frame: window.bounds)
+        window.rootViewController?.view.addSubview(web)
+        window.rootViewController?.view.addSubview(overlay)
+        window.makeKeyAndVisible()
+        overlay.curlEnabled = false
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
+        defer {
+            coordinator.teardown()
+            window.isHidden = true
+        }
+
+        let ctx = makeContext(packageURL: "ebook://chained-highlight-sync", sectionIndex: 0, totalPages: 10,
+                              presentationSignature: "light", viewportSize: web.bounds.size)
+        for page in 1...3 {
+            coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(
+                context: ctx, pageIndex: page, capturedNavHidden: true, trackingSignature: "sig-1"
+            ), anchorPage: 1)
+        }
+        coordinator.handleMessage([
+            "action": "stateReady", "enabled": true, "packageURL": ctx.packageURL,
+            "sectionIndex": 0, "pageIndex": 1, "totalPages": 10, "liveNavHidden": true,
+            "presentationSignature": "light", "trackingSignature": "sig-1", "reading": "ltr",
+            "hasPrevSection": false, "hasNextSection": true,
+        ], webView: web)
+
+        // Part A: Rapid reversal p1(navHidden=true) -> p2(deferred) -> p1(dir=-1) commits targetPage=1
+        // with sourceNavHidden=true and direction=-1. When JS returns moved=false with updated
+        // liveNavHidden=false + highlightTransition(true->false), cover lift must notify the reveal.
+        var commitPayloads: [[String: Any]] = []
+        coordinator.callAsyncJSOverrideForTesting = { body, args in
+            if body.contains("manabiCommitNativeChainedTurn") {
+                commitPayloads.append(args)
+                return [
+                    "ok": true, "committed": true, "moved": false,
+                    "sectionIndex": 0, "pageIndex": 1, "totalPages": 10,
+                    "liveNavHidden": false, "trackingSignature": "sig-1",
+                    "hasPrevSection": false, "hasNextSection": true,
+                    "highlightTransition": 11,
+                    "highlightTransitionFromHidden": true,
+                    "highlightTransitionToHidden": false,
+                ]
+            }
+            return ["ok": true]
+        }
+
+        let t0 = CACurrentMediaTime()
+        let epoch0 = Date().timeIntervalSince1970 * 1000.0
+        // Swipe 1: p1 -> p2 (forward, navHidden true -> true)
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 300, timeMs: 0, startUptime: t0, startEpochMs: epoch0)
+        sendSlideTouchTarget(coordinator, web, x: 300, y: 300, startEpochMs: epoch0 + 2)
+        tracker.moveSyntheticTouchForTesting(x: 190, y: 300, timeMs: 14, nowUptime: t0 + 0.014)
+        tracker.endSyntheticTouchForTesting(x: 90, y: 300, timeMs: 28, nowUptime: t0 + 0.028)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 2)
+
+        // Swipe 2: p2 -> p1 (backward reversal, defers p2 commit)
+        tracker.beginSyntheticTouchForTesting(x: 90, y: 300, timeMs: 65, startUptime: t0 + 0.065, startEpochMs: epoch0 + 65)
+        sendSlideTouchTarget(coordinator, web, x: 90, y: 300, startEpochMs: epoch0 + 67)
+        tracker.endSyntheticTouchForTesting(x: 300, y: 300, timeMs: 90, nowUptime: t0 + 0.090)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 1)
+
+        for _ in 0..<120 where coordinator.activeSessionSeqForTesting != nil || commitPayloads.isEmpty {
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(commitPayloads.count, 1)
+        XCTAssertEqual((commitPayloads[0]["targetPage"] as? NSNumber)?.intValue ?? (commitPayloads[0]["targetPage"] as? Int), 1)
+        XCTAssertEqual((commitPayloads[0]["direction"] as? NSNumber)?.intValue ?? (commitPayloads[0]["direction"] as? Int), -1)
+        XCTAssertEqual(commitPayloads[0]["sourceNavHidden"] as? Bool, true)
+        XCTAssertEqual(
+            host.slideHighlightTransitionEvents,
+            [EBookSlideHighlightRevealTransition(fromHidden: true, toHidden: false)]
+        )
+
+        // Part B: Commit 1 (p1 -> p2, false -> true) returns a highlightTransition while Commit 2
+        // (p2 -> p3, true -> true) chains behind it and returns no highlightTransition.
+        // Lifting p3's cover must NOT replay Commit 1's stale false->true highlight transition.
+        host.slideHighlightTransitionEvents.removeAll()
+        commitPayloads.removeAll()
+        let firstCommitGate = AsyncStream<Void>.makeStream()
+        defer { firstCommitGate.continuation.finish() }
+        var firstCommitStarted = false
+        coordinator.callAsyncJSOverrideForTesting = { body, args in
+            if body.contains("manabiCommitNativeChainedTurn") {
+                commitPayloads.append(args)
+                let page = (args["targetPage"] as? NSNumber)?.intValue ?? (args["targetPage"] as? Int) ?? 2
+                if page == 2 {
+                    firstCommitStarted = true
+                    for await _ in firstCommitGate.stream { break }
+                    return [
+                        "ok": true, "committed": true, "moved": true,
+                        "sectionIndex": 0, "pageIndex": 2, "totalPages": 10,
+                        "liveNavHidden": true, "trackingSignature": "sig-1",
+                        "hasPrevSection": false, "hasNextSection": true,
+                        "highlightTransition": 21,
+                        "highlightTransitionFromHidden": false,
+                        "highlightTransitionToHidden": true,
+                    ]
+                }
+                return [
+                    "ok": true, "committed": true, "moved": true,
+                    "sectionIndex": 0, "pageIndex": page, "totalPages": 10,
+                    "liveNavHidden": true, "trackingSignature": "sig-1",
+                    "hasPrevSection": false, "hasNextSection": true,
+                ]
+            }
+            return ["ok": true]
+        }
+
+        // Force p1 -> p2 to commit immediately (no real display link) so it is in-flight when p2 -> p3 chains.
+        host.returnRealDisplayLink = false
+        let t1 = CACurrentMediaTime()
+        let epoch1 = Date().timeIntervalSince1970 * 1000.0
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 300, timeMs: 0, startUptime: t1, startEpochMs: epoch1)
+        sendSlideTouchTarget(coordinator, web, x: 300, y: 300, startEpochMs: epoch1 + 2)
+        tracker.moveSyntheticTouchForTesting(x: 190, y: 300, timeMs: 14, nowUptime: t1 + 0.014)
+        tracker.endSyntheticTouchForTesting(x: 90, y: 300, timeMs: 28, nowUptime: t1 + 0.028)
+        for _ in 0..<40 where !firstCommitStarted {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(firstCommitStarted)
+
+        // Chain p2 -> p3 while p1 -> p2 commit is still in flight.
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 300, timeMs: 65, startUptime: t1 + 0.065, startEpochMs: epoch1 + 65)
+        sendSlideTouchTarget(coordinator, web, x: 300, y: 300, startEpochMs: epoch1 + 67)
+        tracker.endSyntheticTouchForTesting(x: 90, y: 300, timeMs: 90, nowUptime: t1 + 0.090)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 3)
+
+        firstCommitGate.continuation.finish()
+        for _ in 0..<120 where coordinator.activeSessionSeqForTesting != nil || commitPayloads.count < 2 {
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(commitPayloads.count, 2)
+        XCTAssertEqual(commitPayloads[1]["sourceNavHidden"] as? Bool, true)
+        XCTAssertTrue(host.slideHighlightTransitionEvents.isEmpty,
+                      "Subsequent chained commit without a highlight transition must clear stale pendingHighlightTransition, got \(host.slideHighlightTransitionEvents)")
+    }
 #endif
 }
