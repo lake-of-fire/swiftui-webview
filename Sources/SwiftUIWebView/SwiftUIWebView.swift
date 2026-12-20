@@ -3106,6 +3106,7 @@ public class WebViewCoordinator: NSObject {
     private var navigationPolicyGeneration: UInt64 = 0
     private var documentCallbackContextIsActive = false
     private var navigationScrollDocument: WebViewNavigationScrollDocument?
+    private let ebookTurn = EBookPageTurnPresentation()
     private let trustedUserActionAdmissions =
         WebViewTrustedUserActionAdmissionStore()
     // Existence of the displayed committed document is independent from its
@@ -3661,6 +3662,7 @@ public class WebViewCoordinator: NSObject {
         documentCallbackGeneration &+= 1
         documentCallbackContextIsActive = false
         navigationScrollDocument = nil
+        ebookTurn.retire()
 #if os(iOS)
         initialScrollBottomPublication?.rendererWaitState = .retired
         initialScrollBottomPublication = nil
@@ -4836,6 +4838,18 @@ extension WebViewCoordinator: WKScriptMessageHandler {
                 isMainFrame: message.frameInfo.isMainFrame,
                 current: captureDocumentCallbackContext(for: sourceWebView)
             ) == true else { return }
+        }
+
+        if message.name == "ebookSlideController" {
+            guard let body = message.body as? [String: Any],
+                  sourceWebView.url?.scheme == "ebook", sourceWebView.url?.host == "ebook",
+                  navigationScrollDocument?.admits(
+                    body[WebViewNavigationScrollDocument.senderField] as? String,
+                    isMainFrame: message.frameInfo.isMainFrame,
+                    current: captureDocumentCallbackContext(for: sourceWebView)
+                  ) == true else { return }
+            ebookTurn.receive(body, in: sourceWebView)
+            return
         }
 
         if message.name == WebViewTrustedUserActionBroker.handlerName {
@@ -13174,6 +13188,7 @@ extension WebView {
         "swiftUIWebViewImageUpdated",
         "swiftUIWebViewPageIconUpdated",
         "swiftUIWebViewPaginationReadback",
+        "ebookSlideController",
         "swiftUIWebViewTextSelection",
         "readerBootstrapPing",
         "readerDocState",

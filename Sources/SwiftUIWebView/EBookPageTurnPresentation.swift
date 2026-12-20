@@ -1,0 +1,208 @@
+import WebKit
+import QuartzCore
+#if os(iOS)
+import UIKit
+#else
+import AppKit
+#endif
+
+public enum EBookPageTurnStyle: String {
+    case instant, slide
+    public static let storageKey = "ebookPageTurnStyle"
+
+    static func current(in defaults: UserDefaults = .standard) -> Self {
+        defaults.string(forKey: storageKey).flatMap(Self.init(rawValue:)) ?? .slide
+    }
+}
+
+/// One outgoing sheet, scoped to the presenting WebView's committed document.
+/// The live destination stays in WebKit. This layer cannot navigate, intercept
+/// hits, capture other windows or publish preview progress and lookup targets.
+@MainActor
+final class EBookPageTurnPresentation {
+    @MainActor
+    private final class Turn {
+        let id: String
+        let size: CGSize
+        let grabY: CGFloat
+        var y: CGFloat
+        var displacement: CGFloat = 0
+        var released = false
+        var settling = false
+        let clip = CALayer()
+        let paper = CALayer()
+        let sheet = CALayer()
+#if DEBUG && os(iOS)
+        var curl: EBookCurlSurface?
+#endif
+        init(id: String, size: CGSize, y: CGFloat) {
+            self.id = id
+            self.size = size
+            grabY = y
+            self.y = y
+        }
+    }
+
+    private weak var host: WKWebView?
+    private var active: Turn?
+    private var deadline: Task<Void, Never>?
+    private var animation: Task<Void, Never>?
+
+    func retire() {
+        deadline?.cancel()
+        deadline = nil
+        animation?.cancel()
+        animation = nil
+        active?.clip.removeFromSuperlayer()
+        active = nil
+        host = nil
+    }
+
+    func receive(_ body: [String: Any], in view: WKWebView) {
+        guard let phase = body["phase"] as? String,
+              let id = body["id"] as? String, !id.isEmpty, id.utf8.count <= 64,
+              let x = body["displacement"] as? Double, x.isFinite,
+              let y = body["y"] as? Double, y.isFinite else { return }
+        let fingerY = CGFloat(max(0, min(1, y))) * view.bounds.height
+        if phase == "begin" {
+            retire()
+            guard EBookPageTurnStyle.current() == .slide, view.window != nil,
+                  view.bounds.width > 1, view.bounds.height > 1 else { return }
+#if os(iOS)
+            guard !UIAccessibility.isReduceMotionEnabled else { return }
+#else
+            guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+#endif
+            let turn = Turn(id: id, size: view.bounds.size, y: fingerY)
+            host = view
+            active = turn
+            expire(turn)
+            capture(turn, in: view)
+            return
+        }
+        guard let turn = active, host === view, turn.id == id else { return }
+        if phase == "retire" || view.window == nil || view.bounds.size != turn.size {
+            retire()
+            return
+        }
+        guard !turn.settling else { return }
+        switch phase {
+        case "drag", "release":
+            guard !turn.released else { return }
+            turn.released = phase == "release"
+            turn.y = fingerY
+            turn.displacement = CGFloat(max(-1, min(1, x)))
+            draw(turn, offset: turn.displacement)
+            if turn.released { expire(turn) }
+        case "commit" where turn.released:
+            settle(turn, commit: true)
+        case "cancel":
+            settle(turn, commit: false)
+        default: break
+        }
+    }
+
+    private func expire(_ turn: Turn) {
+        deadline?.cancel()
+        let limit: UInt64 = turn.released ? 1_500_000_000 : 10_000_000_000
+        deadline = Task { @MainActor [weak self, weak turn] in
+            try? await Task.sleep(nanoseconds: limit)
+            guard !Task.isCancelled, let self, let turn, self.active === turn else { return }
+            self.retire()
+        }
+    }
+
+    private func capture(_ turn: Turn, in view: WKWebView) {
+        let config = WKSnapshotConfiguration()
+        config.rect = view.bounds
+        config.afterScreenUpdates = false
+        // Never retain an unbounded desktop raster for a transient animation.
+        let scale = min(1, 1440 / max(view.bounds.width, view.bounds.height))
+        config.snapshotWidth = NSNumber(value: Double(view.bounds.width * scale))
+        view.takeSnapshot(with: config) { [weak self, weak view, weak turn] image, _ in
+            guard let self, let turn, self.active === turn, !turn.settling,
+                  let view, self.host === view, view.window != nil, view.bounds.size == turn.size,
+                  let image else { return }
+#if os(iOS)
+            let parent = view.layer
+            let paperColor = view.underPageBackgroundColor ?? UIColor.systemBackground
+            guard let pixels = image.cgImage else { return }
+#else
+            guard let parent = view.layer,
+                  let pixels = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+            let paperColor = view.underPageBackgroundColor ?? NSColor.textBackgroundColor
+#endif
+            let bounds = CGRect(origin: .zero, size: turn.size)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            defer { CATransaction.commit() }
+            turn.clip.frame = view.bounds
+            turn.clip.masksToBounds = true
+            turn.paper.frame = bounds
+            turn.paper.backgroundColor = paperColor.cgColor
+            turn.clip.addSublayer(turn.paper)
+            turn.sheet.frame = bounds
+            turn.sheet.backgroundColor = paperColor.cgColor
+            turn.sheet.contents = pixels
+            turn.sheet.shadowOpacity = 0.28
+            turn.sheet.shadowRadius = 10
+            turn.sheet.shadowPath = CGPath(rect: bounds, transform: nil)
+            turn.clip.addSublayer(turn.sheet)
+#if DEBUG && os(iOS)
+            if EBookPageCurlPreference.isEnabled,
+               let curl = EBookCurlSurface(bounds: bounds, image: image, paper: paperColor, startY: turn.grabY) {
+                turn.curl = curl
+                turn.clip.addSublayer(curl.layer)
+            }
+#endif
+            parent.addSublayer(turn.clip)
+            self.draw(turn, offset: turn.displacement)
+        }
+    }
+
+    private func draw(_ turn: Turn, offset: CGFloat) {
+        guard turn.clip.superlayer != nil else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+#if DEBUG && os(iOS)
+        if let curl = turn.curl {
+            curl.currentY = turn.y
+            if curl.draw(amount: Double(abs(offset)), rtl: offset > 0) {
+                turn.sheet.isHidden = true
+                return
+            }
+            curl.layer.removeFromSuperlayer()
+            turn.curl = nil
+            turn.sheet.isHidden = false
+        }
+#endif
+        turn.sheet.setAffineTransform(CGAffineTransform(translationX: offset * turn.size.width, y: 0))
+    }
+
+    private func settle(_ turn: Turn, commit: Bool) {
+        // A late capture might already show the destination. Never install
+        // it above a finished turn, even when the next turn uses the same URL.
+        guard turn.clip.superlayer != nil else { retire(); return }
+        turn.settling = true
+        if commit { turn.paper.removeFromSuperlayer() }
+        let origin = turn.displacement
+        let target: CGFloat = commit ? (origin < 0 ? -1 : 1) : 0
+        let duration = 0.10 + 0.16 * Double(abs(target - origin))
+        let start = CACurrentMediaTime()
+        animation = Task { @MainActor [weak self, weak turn] in
+            while !Task.isCancelled {
+                guard let self, let turn, self.active === turn else { return }
+                guard let host = self.host, host.window != nil, host.bounds.size == turn.size else {
+                    self.retire()
+                    return
+                }
+                let t = min(1, (CACurrentMediaTime() - start) / duration)
+                let remaining = CGFloat((1 - t) * (1 - t) * (1 - t))
+                self.draw(turn, offset: target + (origin - target) * remaining)
+                if t >= 1 { self.retire(); return }
+                try? await Task.sleep(nanoseconds: 16_000_000)
+            }
+        }
+    }
+}

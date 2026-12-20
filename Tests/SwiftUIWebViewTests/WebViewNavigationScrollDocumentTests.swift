@@ -1,8 +1,65 @@
+import CoreGraphics
 import JavaScriptCore
 import XCTest
 @testable import SwiftUIWebView
 
 final class WebViewNavigationScrollDocumentTests: XCTestCase {
+    func testPageTurnDefaultsRespectInstantAndRecoverUnsupportedValues() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertEqual(EBookPageTurnStyle.current(in: defaults), .slide)
+        defaults.set("instant", forKey: EBookPageTurnStyle.storageKey)
+        XCTAssertEqual(EBookPageTurnStyle.current(in: defaults), .instant)
+        defaults.set("unknown", forKey: EBookPageTurnStyle.storageKey)
+        XCTAssertEqual(EBookPageTurnStyle.current(in: defaults), .slide)
+    }
+
+#if DEBUG && os(iOS)
+    func testCornerSteeringAndReversal() {
+        let size = CGSize(width: 390, height: 844)
+        func fold(_ y: CGFloat, _ current: CGFloat, _ amount: Double = 0.45) -> CurlFold {
+            CurlFold(size: size, amount: amount, startY: y, currentY: current)
+        }
+        let top = fold(12, 12), bottom = fold(832, 832), middle = fold(422, 422)
+        XCTAssertLessThan(top.normal.y, 0)
+        XCTAssertEqual(top.normal.y, -bottom.normal.y, accuracy: 0.0001)
+        XCTAssertEqual(middle.normal.y, 0)
+        XCTAssertLessThan(top.radius, middle.radius)
+        XCTAssertNotEqual(top.normal.y, fold(12, 86).normal.y)
+        XCTAssertGreaterThan(fold(12, 12, 0.2).tangent, top.tangent)
+        XCTAssertEqual(fold(12, 12).tangent, top.tangent)
+    }
+
+    func testIncomingCornerAndVerticalSteering() {
+        let size = CGSize(width: 390, height: 844)
+        for incoming in [false, true] {
+            func fold(_ y: CGFloat, _ current: CGFloat) -> CurlFold {
+                CurlFold(size: size, amount: 0.5, startY: y, currentY: current, incoming: incoming)
+            }
+            // Intersect the cylindrical silhouette with each horizontal edge.
+            // The incoming material occupies the other side of the silhouette.
+            func topLead(_ f: CurlFold) -> Float {
+                let top = (f.tangent + f.radius) / f.normal.x
+                let bottom = (f.tangent + f.radius - 844 * f.normal.y) / f.normal.x
+                return incoming ? top - bottom : bottom - top
+            }
+            XCTAssertGreaterThan(topLead(fold(12, 12)), 0)
+            XCTAssertLessThan(topLead(fold(832, 832)), 0)
+            // Project a material point beyond the cylinder onto the back plane.
+            // Horizontal mirroring for RTL leaves its vertical coordinate intact.
+            func projectedY(_ f: CurlFold) -> Float {
+                let distance = 390 * f.normal.x + 422 * f.normal.y - f.tangent
+                XCTAssertGreaterThan(distance, Float.pi * f.radius)
+                return 422 - (2 * distance - Float.pi * f.radius) * f.normal.y
+            }
+            XCTAssertGreaterThan(projectedY(fold(422, 512)), 422)
+            XCTAssertLessThan(projectedY(fold(422, 332)), 422)
+        }
+    }
+
+#endif
+
     func testSameWebViewSuccessorRejectsOldAndMissingStampsOnBothChannels() {
         let webView = NSObject()
         let host = ObjectIdentifier(webView)
