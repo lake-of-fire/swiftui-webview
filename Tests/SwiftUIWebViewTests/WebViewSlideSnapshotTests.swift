@@ -3181,6 +3181,37 @@ final class WebViewSlideSnapshotTests: XCTestCase {
     }
 
     @MainActor
+    func testRejectedChainedTurnKeepsCurrentPageAndRequestsLiveState() {
+        let host = MockSlideHost()
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: RecordingSlideOverlay(), touchTracker: tracker)
+        defer { coordinator.teardown() }
+        let context = makeContext(packageURL: "ebook://rejected", sectionIndex: 1, totalPages: 8,
+                                  presentationSignature: "light", viewportSize: host.webView.bounds.size)
+        coordinator.handleMessage([
+            "action": "stateReady", "enabled": true, "packageURL": context.packageURL,
+            "sectionIndex": 1, "pageIndex": 2, "totalPages": 8, "liveNavHidden": true,
+            "presentationSignature": "light", "trackingSignature": "current", "reading": "ltr",
+            "hasPrevSection": true, "hasNextSection": true,
+        ], webView: host.webView)
+        coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(
+            context: context, pageIndex: 2, capturedNavHidden: true, trackingSignature: "current"
+        ), anchorPage: 2)
+        coordinator.applyJSCommitResultForTesting([
+            "ok": true, "committed": false, "moved": false, "reason": "sectionChanged",
+            "sectionIndex": 1, "pageIndex": 1, "totalPages": 8, "liveNavHidden": false,
+            "trackingSignature": "stale",
+        ], committed: true, kind: .sameSection, direction: -1, expectedTargetPage: 3,
+           commitContext: context.withSection(sectionIndex: 0, totalPages: 8), shouldUpdateRingBuffer: true)
+        XCTAssertEqual(coordinator.knownStatePageIndexForTesting, 2)
+        XCTAssertEqual(coordinator.knownStateLiveNavHiddenForTesting, true)
+        XCTAssertEqual(coordinator.knownStateTrackingSignatureForTesting, "current")
+        XCTAssertTrue(coordinator.ringBufferHasPageForTesting(2))
+        XCTAssertFalse(coordinator.isPendingPurgeAfterActiveSessionForTesting)
+        XCTAssertTrue(coordinator.isPendingStateSyncAfterActiveSessionForTesting)
+    }
+
+    @MainActor
     func testSupersededByChainedJumpCommitResultDoesNotPurgeRingBuffer() {
         let host = MockSlideHost()
         let overlay = RecordingSlideOverlay()
@@ -8003,6 +8034,13 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         hosting.view.layoutIfNeeded()
         window.layoutIfNeeded()
 
+        func assertStablePressSize(_ control: EBookMarkReadControlView, file: StaticString = #filePath, line: UInt = #line) {
+            control.isHighlighted = true
+            XCTAssertTrue(control.transform.isIdentity, "Pressing must preserve the control size", file: file, line: line)
+            control.isHighlighted = false
+            XCTAssertTrue(control.transform.isIdentity, "Releasing must preserve the control size", file: file, line: line)
+        }
+
         let controlCenter = CGPoint(x: window.bounds.midX, y: window.bounds.maxY - 27 - EBookMarkReadFace.controlSize / 2)
 
         // 1. Unread + nav visible: must hit EBookMarkReadControlView (UIControl), never WKWebView.
@@ -8012,6 +8050,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         }
         XCTAssertTrue(control is UIControl)
         XCTAssertEqual(control.renderedNavigationHiddenForTesting, false)
+        assertStablePressSize(control)
         control.sendActions(for: .touchUpInside)
         XCTAssertEqual(tapCount, 1)
         XCTAssertTrue(control.accessibilityActivate())
@@ -8045,9 +8084,10 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             onTap: { tapCount += 1 }
         )
         hosting.view.layoutIfNeeded()
-        let hitRead = window.hitTest(controlCenter, with: nil) as? EBookMarkReadControlView
-        XCTAssertNotNil(hitRead)
-        XCTAssertEqual(hitRead?.renderedNavigationHiddenForTesting, false,
+        guard let hitRead = window.hitTest(controlCenter, with: nil) as? EBookMarkReadControlView else {
+            return XCTFail("Expected Undo to hit EBookMarkReadControlView")
+        }
+        XCTAssertEqual(hitRead.renderedNavigationHiddenForTesting, false,
                        "Marked-read green face must not vary with navigationHidden")
         XCTAssertEqual(
             EBookMarkReadFace(isRead: true, canUnmark: true, navigationHidden: false).diameter,
@@ -8057,7 +8097,8 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             EBookMarkReadFace(isRead: true, canUnmark: false, navigationHidden: false).diameter,
             EBookMarkReadFace(isRead: true, canUnmark: false, navigationHidden: true).diameter
         )
-        hitRead?.sendActions(for: .touchUpInside)
+        assertStablePressSize(hitRead)
+        hitRead.sendActions(for: .touchUpInside)
         XCTAssertEqual(tapCount, 3)
 
         // 4. Visible + disabled (e.g. busy): must still absorb taps (never leak to WKWebView) without firing action.

@@ -1792,16 +1792,6 @@ public final class EBookMarkReadControlView: UIControl {
         CGSize(width: EBookMarkReadFace.controlSize, height: EBookMarkReadFace.controlSize)
     }
 
-    public override var isHighlighted: Bool {
-        didSet {
-            guard oldValue != isHighlighted else { return }
-            let targetScale: CGFloat = (isEnabled && isHighlighted) ? 0.94 : 1.0
-            UIView.animate(withDuration: 0.12, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
-                self.transform = CGAffineTransform(scaleX: targetScale, y: targetScale)
-            }
-        }
-    }
-
     public override func layoutSubviews() {
         super.layoutSubviews()
         if host.view.frame != bounds {
@@ -1855,9 +1845,6 @@ public final class EBookMarkReadControlView: UIControl {
         self.onTap = onTap
         if self.isEnabled != isEnabled {
             self.isEnabled = isEnabled
-            if !isEnabled, transform != .identity {
-                transform = .identity
-            }
         }
         if isUserInteractionEnabled != absorbsTouches {
             isUserInteractionEnabled = absorbsTouches
@@ -8681,6 +8668,13 @@ final class EBookNativeSlideCoordinator {
 
         guard committed else { return }
         if (result?["supersededByChainedJump"] as? Bool) == true {
+            return
+        }
+
+        if kind == .sameSection, ok, !moved, (result?["committed"] as? Bool) == false {
+            // A rejected turn no longer owns the page. Reconcile through the
+            // live state path after the active chain finishes.
+            pendingStateSyncAfterActiveSession = true
             return
         }
 
