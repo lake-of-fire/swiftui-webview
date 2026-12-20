@@ -8966,6 +8966,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         for reason in ["paintSuperseded", "sectionChanged"] {
             let host = MockSlideHost()
             host.returnRealDisplayLink = false
+            host.enablesImmediateNativeIdleTouchSlide = true
             let web = host.webView
             web.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
             let window = UIWindow(frame: web.frame)
@@ -9163,23 +9164,30 @@ final class WebViewSlideSnapshotTests: XCTestCase {
     }
 
     @MainActor
-    func testRejectedOverlappedCommitPreventsChainingOffSameTargetPage() async {
-        let host = MockSlideHost()
-        host.returnRealDisplayLink = true
-        let web = host.webView
-        web.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
-        let window = UIWindow(frame: web.frame)
-        window.addSubview(web)
-        window.makeKeyAndVisible()
-        defer {
-            web.removeFromSuperview()
-            window.isHidden = true
+    func testRejectedOverlappedCommitPreventsChainingOffSameTargetPage() async throws {
+        guard !UIAccessibility.isReduceMotionEnabled,
+              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive }) else {
+            throw XCTSkip("Requires an animated foreground window")
         }
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        let host = MockSlideHost(frame: window.bounds)
+        host.returnRealDisplayLink = true
+        host.enablesImmediateNativeIdleTouchSlide = true
+        let web = host.webView
+        let overlay = SlideTransitionOverlayView(frame: window.bounds)
+        window.rootViewController?.view.addSubview(web)
+        window.rootViewController?.view.addSubview(overlay)
+        window.makeKeyAndVisible()
+        overlay.curlEnabled = false
 
-        let overlay = RecordingSlideOverlay()
         let tracker = PassiveSlideTouchTrackerGestureRecognizer()
         let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
-        defer { coordinator.teardown() }
+        defer {
+            coordinator.teardown()
+            window.isHidden = true
+        }
 
         let ctx = EBookSlideSnapshotContext(
             packageURL: "ebook://rejected-overlap-chain",
