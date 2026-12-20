@@ -7818,6 +7818,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         let webkitEpoch = uikitEpoch + 6
         tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 50, startUptime: t1, startEpochMs: uikitEpoch)
         tracker.endSyntheticTouchForTesting(x: 110, y: 200, timeMs: 70, nowUptime: t1 + 0.02)
+        tracker.reset()
         XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 4)
 
         // Late touchTarget arrives with WebKit's +6ms skewed epoch -> must re-fence clearDeferredSlideSwipe.
@@ -7828,6 +7829,100 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         }
         XCTAssertTrue(clearDeferredEpochs.contains(webkitEpoch),
                       "Late touchTarget for a 0ms chained flick must re-fence clearDeferredSlideSwipe with WebKit's exact startEpochMs")
+    }
+
+    @MainActor
+    func testDelayedTouch1TargetAfterTouch2InstantChainDoesNotDowngradeClearDeferredSwipe() async throws {
+        guard !UIAccessibility.isReduceMotionEnabled,
+              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive }) else {
+            throw XCTSkip("Requires an animated foreground window")
+        }
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        let host = MockSlideHost(frame: window.bounds)
+        host.returnRealDisplayLink = true
+        host.enablesImmediateNativeIdleTouchSlide = true
+        let web = host.webView
+        let overlay = SlideTransitionOverlayView(frame: window.bounds)
+        window.rootViewController?.view.addSubview(web)
+        window.rootViewController?.view.addSubview(overlay)
+        window.makeKeyAndVisible()
+        overlay.curlEnabled = false
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
+        defer {
+            coordinator.teardown()
+            window.isHidden = true
+        }
+
+        let context = makeContext(packageURL: "ebook://late-target-no-downgrade", sectionIndex: 0,
+                                  totalPages: 8, presentationSignature: "light", viewportSize: web.bounds.size)
+        for page in 2...6 {
+            coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(
+                context: context, pageIndex: page, capturedNavHidden: true, trackingSignature: "sig-0"
+            ), anchorPage: 2)
+        }
+        var clearDeferredCalls: [(epoch: Double, suppress: Bool)] = []
+        coordinator.callAsyncJSOverrideForTesting = { body, args in
+            if body.contains("clearDeferredSlideSwipe"),
+               let epoch = args["maxTouchStartEpochMs"] as? Double,
+               let suppress = args["suppressActivePointer"] as? Bool {
+                clearDeferredCalls.append((epoch: epoch, suppress: suppress))
+                return nil
+            }
+            if body.contains("manabiCommitNativeChainedTurn") {
+                return ["ok": true, "moved": true, "sectionIndex": 0, "pageIndex": 3, "totalPages": 8,
+                        "liveNavHidden": true, "trackingSignature": "sig-0",
+                        "hasPrevSection": true, "hasNextSection": true, "hasHorizontalNestedScrollers": false]
+            }
+            return ["ok": true]
+        }
+        coordinator.handleMessage([
+            "action": "stateReady", "enabled": true, "sectionIndex": 0, "pageIndex": 2, "totalPages": 8,
+            "packageURL": context.packageURL, "presentationSignature": "light", "trackingSignature": "sig-0",
+            "liveNavHidden": true, "themeBackground": "#ffffff", "reading": "ltr",
+            "hasPrevSection": true, "hasNextSection": true, "hasHorizontalNestedScrollers": false,
+        ], webView: web)
+
+        let t0 = CACurrentMediaTime()
+        let baseEpochMs = Date().timeIntervalSince1970 * 1000.0
+        beginEligibleSlideTouch(tracker, coordinator, web, x: 300, y: 200, timeMs: 0, startUptime: t0)
+        tracker.moveSyntheticTouchForTesting(x: 200, y: 200, timeMs: 16, nowUptime: t0 + 0.016)
+        tracker.endSyntheticTouchForTesting(x: 80, y: 200, timeMs: 32, nowUptime: t0 + 0.032)
+        tracker.reset()
+
+        // Touch 1: 0ms chained flick (page 3 -> 4), reset by UIKit before WebKit delivers touchTarget.
+        let t1 = t0 + 0.05
+        let touch1UIKitEpoch = baseEpochMs + 200
+        let touch1WebKitEpoch = touch1UIKitEpoch + 6
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 50, startUptime: t1, startEpochMs: touch1UIKitEpoch)
+        tracker.endSyntheticTouchForTesting(x: 110, y: 200, timeMs: 70, nowUptime: t1 + 0.02)
+        tracker.reset()
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 4)
+
+        // Touch 2: begins at a distinct x and immediately starts a 0ms chained drag (page 4 -> 5),
+        // scheduling a pending clearDeferredSlideSwipe(maxTouchStartEpochMs: touch2Epoch, suppressActivePointer: true).
+        let t2 = t1 + 0.05
+        let touch2Epoch = baseEpochMs + 250
+        tracker.beginSyntheticTouchForTesting(x: 260, y: 200, timeMs: 100, startUptime: t2, startEpochMs: touch2Epoch)
+        tracker.moveSyntheticTouchForTesting(x: 220, y: 200, timeMs: 116, nowUptime: t2 + 0.016)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 5)
+
+        // Delayed Touch 1 touchTarget arrives while Touch 2's clearDeferredSlideSwipe is still pending.
+        sendSlideTouchTarget(coordinator, web, x: 300, y: 200, startEpochMs: touch1WebKitEpoch)
+        XCTAssertEqual(tracker.lastEndedTouch?.hadTouchTargetResolution, true,
+                       "Delayed Touch 1 touchTarget must match the preserved consumed ended flick")
+
+        for _ in 0..<20 where clearDeferredCalls.isEmpty {
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        let finalCall = try XCTUnwrap(clearDeferredCalls.last)
+        XCTAssertGreaterThanOrEqual(finalCall.epoch, touch2Epoch,
+                                    "Delayed Touch 1 touchTarget must not downgrade Touch 2's pending maxTouchStartEpochMs")
+        XCTAssertTrue(finalCall.suppress,
+                      "Delayed Touch 1 touchTarget must preserve suppressActivePointer == true while Touch 2 is native-chained")
     }
 #endif
 }
