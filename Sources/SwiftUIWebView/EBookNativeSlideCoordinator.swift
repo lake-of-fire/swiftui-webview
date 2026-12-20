@@ -425,12 +425,40 @@ final class EBookNativeSlideCoordinator {
     private var harvestPreflightRetryCount = 0
     nonisolated(unsafe) private var safetyTimeoutTask: Task<Void, Never>?
     private var pendingReharvestAfterCurrent = false
-    private var pendingPurgeAfterActiveSession = false
-    private var pendingClearKnownStateAfterActiveSession = false
-    private var pendingCurrentInvalidationAfterActiveSession = false
-    private var pendingCurrentInvalidationPageIndex: Int?
-    private var pendingCurrentInvalidationLiveNavHidden: Bool?
-    private var pendingStateSyncAfterActiveSession = false
+    // Accumulate invalidations while a turn owns the overlay. A full purge
+    // supersedes a single-page update. Consume the entire batch before callbacks
+    // can enqueue work for the next turn.
+    private struct DeferredInvalidation {
+        struct Purge {
+            var reschedule: Bool
+            var clearKnownState: Bool
+        }
+
+        struct CurrentPage {
+            let index: Int?
+            let liveNavHidden: Bool?
+        }
+
+        var purge: Purge?
+        var currentPage: CurrentPage?
+        var requiresStateSync = false
+        var tracking: DeferredTrackingUpdate?
+
+        mutating func requestPurge(reschedule: Bool = true, clearKnownState: Bool = false) {
+            // A passive refresh cannot override a background or memory purge.
+            purge = Purge(
+                reschedule: reschedule && (purge?.reschedule ?? true),
+                clearKnownState: clearKnownState || purge?.clearKnownState == true
+            )
+        }
+
+        mutating func invalidatePage(_ index: Int?, liveNavHidden: Bool?) {
+            let previous = currentPage?.index == index ? currentPage?.liveNavHidden : nil
+            currentPage = CurrentPage(index: index, liveNavHidden: liveNavHidden ?? previous)
+        }
+    }
+
+    private var invalidation = DeferredInvalidation()
     private struct TrackingSnapshotReuse {
         let from: String
         let tokens: Set<Int>
@@ -441,10 +469,8 @@ final class EBookNativeSlideCoordinator {
         let reuse: TrackingSnapshotReuse?
         var samples: [Int: PageReadSample] = [:]
     }
-    private var pendingTrackingUpdate: DeferredTrackingUpdate?
     private var stateReadyRevision: UInt64 = 0
     private var pendingForceStateSyncHarvest = false
-    private var pendingRescheduleAfterActiveSession = false
     private var lastCoverLockedAt: CFTimeInterval = 0
 #if os(iOS)
     private var endcapDocument: Double = 0
@@ -545,6 +571,7 @@ final class EBookNativeSlideCoordinator {
     private var pageReadStatesByPage: [Int: PageReadState] = [:]
     private var pageReadStatesContext: EBookSlideSnapshotContext?
     private var pageReadStatesTrackingSignature: String = ""
+    private let notificationCenter: NotificationCenter
     nonisolated(unsafe) private var notificationTokens: [NSObjectProtocol] = []
 
     internal func recordPageReadStateForTesting(
@@ -822,10 +849,11 @@ final class EBookNativeSlideCoordinator {
         self.host = host
         self.overlayView = overlayView
         self.touchTracker = touchTracker
+        self.notificationCenter = .default
 #if DEBUG
         if let overlay = overlayView as? SlideTransitionOverlayView {
             overlay.curlTouch = touchTracker
-            notificationTokens.append(NotificationCenter.default.addObserver(
+            notificationTokens.append(notificationCenter.addObserver(
                 forName: UserDefaults.didChangeNotification, object: UserDefaults.standard, queue: .main
             ) { [weak self, weak overlay] _ in
                 Task { @MainActor in
@@ -852,79 +880,54 @@ final class EBookNativeSlideCoordinator {
             self?.handleMultiTouchCancel()
         }
 
-        let center = NotificationCenter.default
-        notificationTokens.append(
-            center.addObserver(
-                forName: UIApplication.didEnterBackgroundNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor in
-                    guard let self else { return }
-                    self.cancelOrRestoreActiveSessionForInterruption()
-                    self.invalidateAndPurge(reason: "didEnterBackground", rescheduleHarvest: false)
-                }
-            }
-        )
-        notificationTokens.append(
-            center.addObserver(
-                forName: UIApplication.didBecomeActiveNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor in
-                    self?.handleViewDidAppear()
-                }
-            }
-        )
-        notificationTokens.append(
-            center.addObserver(
-                forName: UIApplication.didReceiveMemoryWarningNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor in
-                    self?.cancelDisplayPreparationTasks()
-                    self?.invalidateAndPurge(reason: "memoryWarning", rescheduleHarvest: false)
-                }
-            }
-        )
+        observeLifecycle()
     }
 #elseif os(macOS)
     init(
         host: any EBookNativeSlideHost,
-        overlayView: any EBookSlideOverlayControlling
+        overlayView: any EBookSlideOverlayControlling,
+        notificationCenter: NotificationCenter = .default
     ) {
         self.host = host
         self.overlayView = overlayView
-
-        let center = NotificationCenter.default
-        notificationTokens.append(
-            center.addObserver(
-                forName: NSApplication.didHideNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor in
-                    guard let self else { return }
-                    self.cancelOrRestoreActiveSessionForInterruption()
-                    self.invalidateAndPurge(reason: "didHide", rescheduleHarvest: false)
-                }
-            }
-        )
-        notificationTokens.append(
-            center.addObserver(
-                forName: NSApplication.didBecomeActiveNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor in
-                    self?.handleViewDidAppear()
-                }
-            }
-        )
+        self.notificationCenter = notificationCenter
+        observeLifecycle()
     }
 #endif
+
+    private func observeLifecycle() {
+#if os(iOS)
+        let interruption = UIApplication.didEnterBackgroundNotification
+        let reason = "didEnterBackground"
+        let activation = UIApplication.didBecomeActiveNotification
+        observe(UIApplication.didReceiveMemoryWarningNotification) { coordinator in
+            coordinator.cancelDisplayPreparationTasks()
+            coordinator.invalidateAndPurge(reason: "memoryWarning", rescheduleHarvest: false)
+        }
+#elseif os(macOS)
+        let interruption = NSApplication.didHideNotification
+        let reason = "didHide"
+        let activation = NSApplication.didBecomeActiveNotification
+#endif
+        observe(interruption) { coordinator in
+            coordinator.cancelOrRestoreActiveSessionForInterruption()
+            coordinator.invalidateAndPurge(reason: reason, rescheduleHarvest: false)
+        }
+        observe(activation) { $0.handleViewDidAppear() }
+    }
+
+    private func observe(
+        _ name: Notification.Name,
+        action: @escaping @MainActor @Sendable (EBookNativeSlideCoordinator) -> Void
+    ) {
+        notificationTokens.append(notificationCenter.addObserver(
+            forName: name, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                if let self { action(self) }
+            }
+        })
+    }
 
     deinit {
         displayLink?.invalidate()
@@ -940,7 +943,7 @@ final class EBookNativeSlideCoordinator {
         inFlightJSCommitTask?.cancel()
         safetyTimeoutTask?.cancel()
         for token in notificationTokens {
-            NotificationCenter.default.removeObserver(token)
+            notificationCenter.removeObserver(token)
         }
     }
 
@@ -985,7 +988,7 @@ final class EBookNativeSlideCoordinator {
             && pipelineFinalTarget?.navHidden == session.sourceNavHidden
         let needsBasePageCommit: Bool = {
             if session.ownsLiveUnderneathJump { return true }
-            guard !pendingPurgeAfterActiveSession, session.hasDeferredIntermediateCommit else {
+            guard invalidation.purge == nil, session.hasDeferredIntermediateCommit else {
                 return false
             }
             if inFlightJSCommitTask != nil || pendingChainedCommit != nil {
@@ -1181,18 +1184,6 @@ final class EBookNativeSlideCoordinator {
 #endif
     }
 
-    private func clearPendingCurrentInvalidation() {
-        pendingCurrentInvalidationAfterActiveSession = false
-        pendingCurrentInvalidationPageIndex = nil
-        pendingCurrentInvalidationLiveNavHidden = nil
-    }
-
-    private func markDeferredPurgeForActiveSession() {
-        if !pendingPurgeAfterActiveSession {
-            pendingRescheduleAfterActiveSession = true
-        }
-        pendingPurgeAfterActiveSession = true
-    }
 
     private func resolvedSectionEdges(
         from payload: [String: Any]?,
@@ -1227,7 +1218,7 @@ final class EBookNativeSlideCoordinator {
     func teardown() {
         resetForWebViewChange(reason: "teardown")
         for token in notificationTokens {
-            NotificationCenter.default.removeObserver(token)
+            notificationCenter.removeObserver(token)
         }
         notificationTokens.removeAll()
     }
@@ -1258,13 +1249,8 @@ final class EBookNativeSlideCoordinator {
         safetyTimeoutTask?.cancel()
         safetyTimeoutTask = nil
         pendingReharvestAfterCurrent = false
-        pendingPurgeAfterActiveSession = false
-        pendingClearKnownStateAfterActiveSession = false
-        clearPendingCurrentInvalidation()
-        pendingStateSyncAfterActiveSession = false
-        pendingTrackingUpdate = nil
+        invalidation = DeferredInvalidation()
         pendingForceStateSyncHarvest = false
-        pendingRescheduleAfterActiveSession = false
         pendingBeginAfterProtectedCommit = nil
         preferredHarvestDirection = 1
         preferredHarvestDirectionStreak = 2
@@ -1325,14 +1311,10 @@ final class EBookNativeSlideCoordinator {
             // Invalidate the current image immediately. Neighbor images
             // remain usable as fallbacks until the new paint is captured.
             guard activeSession == nil, inFlightJSCommitTask == nil, pendingChainedCommit == nil else {
-                pendingCurrentInvalidationAfterActiveSession = true
-                pendingCurrentInvalidationPageIndex = knownState?.pageIndex
-                if let updatedLiveNavHidden {
-                    pendingCurrentInvalidationLiveNavHidden = updatedLiveNavHidden
-                }
+                invalidation.invalidatePage(knownState?.pageIndex, liveNavHidden: updatedLiveNavHidden)
                 return
             }
-            clearPendingCurrentInvalidation()
+            invalidation.currentPage = nil
             cancelHarvest(restorePeekIfNeeded: true)
             harvestPreflightRetryCount = 0
             if let updatedLiveNavHidden, let existing = knownState {
@@ -1351,9 +1333,7 @@ final class EBookNativeSlideCoordinator {
             if let session = activeSession, session.commitOverlappedSettle {
                 // The captured page turns with the old width, so lock it to the
                 // resized viewport while the already dispatched navigation finishes.
-                pendingPurgeAfterActiveSession = true
-                pendingClearKnownStateAfterActiveSession = true
-                pendingRescheduleAfterActiveSession = rescheduleHarvest
+                invalidation.purge = .init(reschedule: rescheduleHarvest, clearKnownState: true)
                 if let pending = pendingBeginAfterProtectedCommit {
                     pendingBeginAfterProtectedCommit = nil
                     dispatchJSCancelOnly(seq: pending.seq)
@@ -1385,22 +1365,11 @@ final class EBookNativeSlideCoordinator {
                     dispatchJSCancelOnly(seq: pending.seq)
                 }
             }
-            let wasAlreadyPending = pendingPurgeAfterActiveSession
-            pendingPurgeAfterActiveSession = true
-            if !rescheduleHarvest {
-                pendingRescheduleAfterActiveSession = false
-            } else if !wasAlreadyPending {
-                pendingRescheduleAfterActiveSession = true
-            }
+            invalidation.requestPurge(reschedule: rescheduleHarvest)
             return
         }
-        pendingPurgeAfterActiveSession = false
-        pendingClearKnownStateAfterActiveSession = false
-        clearPendingCurrentInvalidation()
-        pendingStateSyncAfterActiveSession = false
-        pendingTrackingUpdate = nil
+        invalidation = DeferredInvalidation()
         pendingForceStateSyncHarvest = false
-        pendingRescheduleAfterActiveSession = false
         var skipPeekScrollRestore = false
         if isDestructiveInvalidation {
             if reason == "viewportResize" {
@@ -1594,8 +1563,8 @@ final class EBookNativeSlideCoordinator {
         let isIdle = activeSession == nil && inFlightJSCommitTask == nil && pendingChainedCommit == nil
         if isIdle {
             Self.trace("stateReady idle p=\(pageIndex)/\(totalPages) s=\(sectionIndex) navH=\(liveNavHidden) trackSig=\(trackingSignature) cached=[\(ringBuffer.cachedPagesSummaryForTrace)]")
-            pendingStateSyncAfterActiveSession = false
-            pendingTrackingUpdate = nil
+            invalidation.requiresStateSync = false
+            invalidation.tracking = nil
             pendingForceStateSyncHarvest = false
             let previousIsRead = pageReadStatesContext == context ? pageReadStatesByPage[pageIndex]?.isRead : nil
             retainTrackingSnapshots(trackingReuse, context: context, trackingSignature: trackingSignature)
@@ -1658,20 +1627,20 @@ final class EBookNativeSlideCoordinator {
                 recordCurrentPageReadState(sample, pageIndex: pageIndex, context: context, trackingSignature: trackingSignature)
             }
             if knownContextDiffers || ringBufferContextDiffers {
-                markDeferredPurgeForActiveSession()
+                invalidation.requestPurge()
                 if knownContextDiffers && !inputInterruptedDuringCommit {
-                    pendingRescheduleAfterActiveSession = true
+                    invalidation.purge?.reschedule = true
                 }
             } else if knownState == nil
                 || knownState?.trackingSignature != trackingSignature
                 || trackingReuse != nil
                 || knownState?.liveNavHidden != liveNavHidden {
-                pendingStateSyncAfterActiveSession = true
+                invalidation.requiresStateSync = true
                 if knownState?.trackingSignature != trackingSignature || trackingReuse != nil {
-                    if pendingTrackingUpdate?.signature != trackingSignature
-                        || pendingTrackingUpdate?.context != context {
+                    if invalidation.tracking?.signature != trackingSignature
+                        || invalidation.tracking?.context != context {
                         var reuse = trackingReuse
-                        if let deferred = pendingTrackingUpdate, deferred.context == context {
+                        if let deferred = invalidation.tracking, deferred.context == context {
                             reuse = nil
                             if let earlier = deferred.reuse,
                                let latest = trackingReuse, deferred.signature == latest.from {
@@ -1680,18 +1649,18 @@ final class EBookNativeSlideCoordinator {
                                 )
                             }
                         }
-                        pendingTrackingUpdate = DeferredTrackingUpdate(
+                        invalidation.tracking = DeferredTrackingUpdate(
                             context: context, signature: trackingSignature, reuse: reuse
                         )
                     }
                     if let sample {
-                        pendingTrackingUpdate?.samples[pageIndex] = sample
+                        invalidation.tracking?.samples[pageIndex] = sample
                     }
-                } else if pendingTrackingUpdate?.context == context {
-                    pendingTrackingUpdate = nil
+                } else if invalidation.tracking?.context == context {
+                    invalidation.tracking = nil
                 }
-            } else if pendingTrackingUpdate?.context == context {
-                pendingTrackingUpdate = nil
+            } else if invalidation.tracking?.context == context {
+                invalidation.tracking = nil
             }
         }
     }
@@ -1827,7 +1796,7 @@ final class EBookNativeSlideCoordinator {
                 destination = sectionIndex != knownState?.context.sectionIndex ? .chapter : nil
             }
             guard let destination, host?.webView === webView,
-                  destination == .chapter || !pendingPurgeAfterActiveSession else {
+                  destination == .chapter || invalidation.purge == nil else {
                 dispatchJSCancelOnly(seq: seq)
                 return
             }
@@ -2036,7 +2005,7 @@ final class EBookNativeSlideCoordinator {
                     }
                     if let resolvedCurrent,
                        let ctx = lookupContext,
-                       !self.pendingCurrentInvalidationAfterActiveSession {
+                       self.invalidation.currentPage == nil {
                         let key = EBookSlideSnapshotCacheKey(
                             context: ctx,
                             pageIndex: page,
@@ -3044,7 +3013,7 @@ final class EBookNativeSlideCoordinator {
     }
 
     internal func canStartNativeChainedSlideNow(isReplayingEndedTouch: Bool = false) -> Bool {
-        guard !pendingPurgeAfterActiveSession,
+        guard invalidation.purge == nil,
               let session = activeSession,
               !session.jsCommitRejected,
               session.kind == .sameSection,
@@ -3500,7 +3469,7 @@ final class EBookNativeSlideCoordinator {
         guard activeSession == nil,
               let host,
               host.enablesImmediateNativeIdleTouchSlide,
-              !pendingPurgeAfterActiveSession,
+              invalidation.purge == nil,
               inFlightJSCommitTask == nil,
               pendingChainedCommit == nil,
               pendingBeginAfterProtectedCommit == nil,
@@ -3997,8 +3966,8 @@ final class EBookNativeSlideCoordinator {
         }
         guard let state = knownState, state.context == session.commitContext,
               pendingPeekRestoreTask == nil, !harvestGate.isPeekActive,
-              !pendingPurgeAfterActiveSession, !pendingCurrentInvalidationAfterActiveSession,
-              pendingTrackingUpdate == nil, !pendingStateSyncAfterActiveSession,
+              invalidation.purge == nil, invalidation.currentPage == nil,
+              invalidation.tracking == nil, !invalidation.requiresStateSync,
               inFlightJSCommitTask == nil, pendingChainedCommit == nil
         else { return }
 
@@ -4518,13 +4487,12 @@ final class EBookNativeSlideCoordinator {
             // highlight transition so cover lift cannot replay a stale reveal,
             // and reconcile through the live state path after the chain ends.
             pendingHighlightTransition = nil
-            pendingStateSyncAfterActiveSession = true
+            invalidation.requiresStateSync = true
             if let reportedSection, let currentSection = knownState?.context.sectionIndex ?? activeSession?.sectionIndex,
                reportedSection != currentSection {
                 // The live reader already left our chapter. Do not chain from
                 // its snapshots or discard a new chapter already published.
-                markDeferredPurgeForActiveSession()
-                pendingClearKnownStateAfterActiveSession = true
+                invalidation.requestPurge(clearKnownState: true)
                 if pendingChainedCommit?.sectionIndex == currentSection { pendingChainedCommit = nil }
                 drainPendingPurgeIfIdle()
             }
@@ -4546,12 +4514,12 @@ final class EBookNativeSlideCoordinator {
             pendingHighlightTransition = nil
         }
         if let reportedTrackingSignature {
-            if let deferred = pendingTrackingUpdate,
-               kind == .sameSection, !pendingPurgeAfterActiveSession,
+            if let deferred = invalidation.tracking,
+               kind == .sameSection, invalidation.purge == nil,
                deferred.context == commitContext, deferred.signature == reportedTrackingSignature {
                 applyTrackingUpdate(deferred)
             }
-            pendingTrackingUpdate = nil
+            invalidation.tracking = nil
         }
 
         let sectionMatchesContext = commitContext.map { ctx in
@@ -4563,7 +4531,7 @@ final class EBookNativeSlideCoordinator {
             if shouldUpdateRingBuffer {
                 purgeRingBuffer()
             } else {
-                markDeferredPurgeForActiveSession()
+                invalidation.requestPurge()
             }
             if let existing = knownState,
                let sectionIndex = reportedSection,
@@ -4586,7 +4554,7 @@ final class EBookNativeSlideCoordinator {
                 if activeSession?.kind == .crossChapter {
                     activeSession?.publishedChapterContext = updatedContext
                 }
-                clearPendingCurrentInvalidation()
+                invalidation.currentPage = nil
                 knownState = existing.updating(
                     context: updatedContext,
                     pageIndex: pageIndex,
@@ -4613,7 +4581,7 @@ final class EBookNativeSlideCoordinator {
                     )
                     prepareNearWindowEntriesForDisplay(around: landedPage, context: ctx)
                 }
-                clearPendingCurrentInvalidation()
+                invalidation.currentPage = nil
                 knownState = KnownState(
                     context: ctx,
                     pageIndex: landedPage,
@@ -4638,9 +4606,9 @@ final class EBookNativeSlideCoordinator {
                         )
                         prepareNearWindowEntriesForDisplay(around: actualPage, context: ctx)
                     } else if actualPage != expectedTargetPage {
-                        markDeferredPurgeForActiveSession()
+                        invalidation.requestPurge()
                     }
-                    clearPendingCurrentInvalidation()
+                    invalidation.currentPage = nil
                     knownState = KnownState(
                         context: ctx,
                         pageIndex: actualPage,
@@ -4655,7 +4623,7 @@ final class EBookNativeSlideCoordinator {
                 } else if shouldUpdateRingBuffer {
                     purgeRingBuffer()
                 } else {
-                    markDeferredPurgeForActiveSession()
+                    invalidation.requestPurge()
                 }
             }
         }
@@ -4833,16 +4801,12 @@ final class EBookNativeSlideCoordinator {
             return true
         }
         inputInterruptedDuringCommit = false
-        if pendingPurgeAfterActiveSession {
-            let shouldReschedule = pendingRescheduleAfterActiveSession
-            let shouldClearKnownState = pendingClearKnownStateAfterActiveSession
-            pendingPurgeAfterActiveSession = false
-            pendingClearKnownStateAfterActiveSession = false
-            clearPendingCurrentInvalidation()
-            pendingForceStateSyncHarvest = shouldReschedule && pendingStateSyncAfterActiveSession
-            pendingStateSyncAfterActiveSession = false
-            pendingTrackingUpdate = nil
-            pendingRescheduleAfterActiveSession = false
+        let pending = invalidation
+        invalidation = DeferredInvalidation()
+        if let purge = pending.purge {
+            let shouldReschedule = purge.reschedule
+            let shouldClearKnownState = purge.clearKnownState
+            pendingForceStateSyncHarvest = shouldReschedule && pending.requiresStateSync
             if shouldClearKnownState { knownState = nil }
             // A deferred invalidation can preserve page identity even though
             // the interaction (for example, before backgrounding) has ended.
@@ -4857,10 +4821,9 @@ final class EBookNativeSlideCoordinator {
             }
             return shouldReschedule
         }
-        if pendingCurrentInvalidationAfterActiveSession {
-            let invalidatedPage = pendingCurrentInvalidationPageIndex
-            let updatedLiveNavHidden = pendingCurrentInvalidationLiveNavHidden
-            clearPendingCurrentInvalidation()
+        if let currentPage = pending.currentPage {
+            let invalidatedPage = currentPage.index
+            let updatedLiveNavHidden = currentPage.liveNavHidden
             if let existing = knownState,
                invalidatedPage == nil || invalidatedPage == existing.pageIndex {
                 if let updatedLiveNavHidden {
@@ -4871,10 +4834,8 @@ final class EBookNativeSlideCoordinator {
                 }
             }
         }
-        if pendingStateSyncAfterActiveSession {
-            pendingStateSyncAfterActiveSession = false
-            if let deferred = pendingTrackingUpdate {
-                pendingTrackingUpdate = nil
+        if pending.requiresStateSync {
+            if let deferred = pending.tracking {
                 if let existing = knownState, existing.context == deferred.context {
                     applyTrackingUpdate(deferred)
                     knownState = existing.updating(trackingSignature: deferred.signature)
@@ -5606,13 +5567,14 @@ final class EBookNativeSlideCoordinator {
         guard let ctx = knownState?.context else { return false }
         return ringBuffer.matchingEntry(forPage: pageIndex, context: ctx) != nil
     }
-    internal var isPendingPurgeAfterActiveSessionForTesting: Bool { pendingPurgeAfterActiveSession }
+    internal var inputInterruptedDuringCommitForTesting: Bool { inputInterruptedDuringCommit }
+    internal var isPendingPurgeAfterActiveSessionForTesting: Bool { invalidation.purge != nil }
     internal var isRestoringInterruptedHarvestForTesting: Bool { restoringInterruptedHarvest }
     internal var isPendingCurrentInvalidationAfterActiveSessionForTesting: Bool {
-        pendingCurrentInvalidationAfterActiveSession
+        invalidation.currentPage != nil
     }
     internal var isPendingStateSyncAfterActiveSessionForTesting: Bool {
-        pendingStateSyncAfterActiveSession
+        invalidation.requiresStateSync
     }
     internal var isPendingForceStateSyncHarvestForTesting: Bool {
         pendingForceStateSyncHarvest

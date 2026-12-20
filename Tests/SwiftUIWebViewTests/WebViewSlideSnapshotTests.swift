@@ -2677,12 +2677,17 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             return
         }
 
+        // A later invalidation with no value must preserve the last explicit
+        // visibility for this page until the cancelled turn is drained.
+        coordinator.invalidateAndPurge(reason: "navHiddenChanged", rescheduleHarvest: false, updatedLiveNavHidden: true)
+        coordinator.invalidateAndPurge(reason: "navHiddenChanged", rescheduleHarvest: false)
         // Cancelling the session drains the deferred current-only invalidation: page 3 removed, neighbors survive.
         coordinator.handleMessage([
             "action": "cancel",
             "seq": 42,
         ], webView: host.webView)
         XCTAssertFalse(coordinator.isPendingCurrentInvalidationAfterActiveSessionForTesting)
+        XCTAssertEqual(coordinator.knownStateLiveNavHiddenForTesting, true)
         XCTAssertFalse(coordinator.ringBufferHasPageForTesting(3))
         for neighbor in [1, 2, 4, 5, 6] {
             XCTAssertTrue(coordinator.ringBufferHasPageForTesting(neighbor))
