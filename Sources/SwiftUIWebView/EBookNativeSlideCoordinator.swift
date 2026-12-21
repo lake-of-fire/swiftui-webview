@@ -4543,6 +4543,13 @@ final class EBookNativeSlideCoordinator {
         }
 
         if kind == .sameSection {
+            // An offer can arrive while hydration withholds stateReady. Carry
+            // the confirmed read bit into the committed signature now, so
+            // retiring Undo before a reverse drag leaves the compact Read face.
+            if let ctx = commitContext, let previous = knownState?.trackingSignature,
+               let reportedTrackingSignature, previous != reportedTrackingSignature {
+                pageReads.retain([], context: ctx, from: previous, to: reportedTrackingSignature)
+            }
             let landedPage = reportedPage ?? expectedTargetPage
             if moved, let ctx = commitContext {
                 if shouldUpdateRingBuffer {

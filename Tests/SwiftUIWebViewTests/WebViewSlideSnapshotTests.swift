@@ -6755,17 +6755,27 @@ final class WebViewSlideSnapshotTests: XCTestCase {
 
     @MainActor
     func testReverseCannotRestoreRetiredUndoAtCommit() {
-        checkReverseUndo(changedTracking: true, retireBeforeCommit: true)
+        checkReverseUndo(changedTracking: true, retirement: .beforeCommit)
     }
 
     @MainActor
     func testRetiredUndoStillRecordsReadAndEvictsTheUnreadCard() {
-        checkReverseUndo(changedTracking: true, retireBeforeCommit: true, wasUnread: true)
+        checkReverseUndo(changedTracking: true, retirement: .beforeCommit, wasUnread: true)
     }
 
     @MainActor
     func testUndoWhileHydratingReachesFirstAndReverseCardsWithoutPromotingStalePixels() {
         checkReverseUndo(changedTracking: true, hydrationBlocked: true)
+    }
+
+    @MainActor
+    func testUndoRetiredAfterHydratingTurnKeepsCompactReadOnReverse() {
+        checkReverseUndo(changedTracking: true, retirement: .beforeReverse, hydrationBlocked: true)
+    }
+
+    @MainActor
+    func testHydratingOfferDropsTheUnreadImageBeforeAdvance() {
+        checkReverseUndo(changedTracking: true, wasUnread: true, hydrationBlocked: true)
     }
 
     func testHydrationOfferCannotOutliveItsReceiptOrMoveToAnotherLayout() throws {
@@ -6789,8 +6799,10 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertNil(cache.state(for: 3, context: context, signature: "newer"))
     }
 
+    private enum UndoRetirement { case beforeCommit, beforeReverse, duringReverse }
+
     @MainActor
-    private func checkReverseUndo(changedTracking: Bool, retireBeforeCommit: Bool = false,
+    private func checkReverseUndo(changedTracking: Bool, retirement: UndoRetirement = .duringReverse,
                                   wasUnread: Bool = false, hydrationBlocked: Bool = false) {
         let host = MockSlideHost()
         host.slideChromeLabels = EBookSlideChromeLabels(bookTitleLabel: "Book", pagesLeftLabel: "",
@@ -6828,6 +6840,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             var offer = state
             offer["action"] = "pageUndoOffered"
             offer["pageUndoSequence"] = 10
+            offer["currentPageIsRead"] = true
             offer["currentPageCanUnmark"] = true
             // A stale context must not even advance the accepted receipt.
             for (key, value) in [("sectionIndex", 2 as Any), ("pageIndex", 4), ("totalPages", 11),
@@ -6837,8 +6850,12 @@ final class WebViewSlideSnapshotTests: XCTestCase {
                 stale["pageUndoSequence"] = 11
                 coordinator.handleMessage(stale, webView: host.webView)
             }
+            XCTAssertTrue(coordinator.ringBufferHasPageForTesting(3))
             coordinator.handleMessage(offer, webView: host.webView)
             XCTAssertEqual(coordinator.knownStateTrackingSignatureForTesting, "sig-1")
+            XCTAssertEqual(coordinator.ringBufferHasPageForTesting(3), !wasUnread)
+            XCTAssertTrue(coordinator.ringBufferHasPageForTesting(4))
+            if wasUnread { return }
         }
         begin(77, from: 3, to: 4)
         XCTAssertEqual(overlay.overSheetView.markReadFace?.isRead, !wasUnread)
@@ -6854,10 +6871,11 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         if !hydrationBlocked {
             coordinator.handleMessage(state, webView: host.webView)
         }
-        if retireBeforeCommit {
+        func retire() {
             coordinator.handleMessage(["action": "pageUndoRetired", "packageURL": context.packageURL,
                                        "pageUndoSequence": 10], webView: host.webView)
         }
+        if retirement == .beforeCommit { retire() }
         XCTAssertTrue(coordinator.ringBufferHasPageForTesting(3))
 
         coordinator.applyJSCommitResultForTesting(
@@ -6868,18 +6886,18 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         )
         coordinator.handleMessage(["action": "coverSettled", "seq": 77], webView: host.webView)
         XCTAssertEqual(coordinator.ringBufferHasPageForTesting(3), !wasUnread)
+        if retirement == .beforeReverse { retire() }
         begin(78, from: 4, to: 3)
         XCTAssertEqual(coordinator.activeSessionSeqForTesting, 78)
         XCTAssertEqual(overlay.overSheetView.markReadFace?.isRead, true)
         let undoDiameter: CGFloat = overlay.overSheetView.markReadFace?.navigationHidden == true ? 37 : 43
-        XCTAssertEqual(overlay.overSheetView.markReadFace?.diameter, retireBeforeCommit ? 23 : undoDiameter)
-        if retireBeforeCommit { return }
+        XCTAssertEqual(overlay.overSheetView.markReadFace?.diameter, retirement == .duringReverse ? undoDiameter : 23)
+        guard retirement == .duringReverse else { return }
 
         coordinator.handleMessage(["action": "pageUndoRetired", "packageURL": context.packageURL,
                                    "pageUndoSequence": 9], webView: host.webView)
         XCTAssertEqual(overlay.overSheetView.markReadFace?.diameter, 43)
-        coordinator.handleMessage(["action": "pageUndoRetired", "packageURL": context.packageURL,
-                                   "pageUndoSequence": 10], webView: host.webView)
+        retire()
         XCTAssertEqual(overlay.overSheetView.markReadFace?.diameter, 23)
     }
 
