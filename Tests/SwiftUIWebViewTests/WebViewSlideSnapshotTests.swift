@@ -7268,6 +7268,65 @@ final class WebViewSlideSnapshotTests: XCTestCase {
     }
 
     @MainActor
+    func testBothSheetsTrackDragReversalCacheArrivalAndCoverInEachReadingDirection() {
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
+        let web = MockSlideHost().webView
+        let initial = CATransform3DMakeTranslation(9, 4, 0)
+        web.layer.sublayerTransform = initial
+        let source = makeTestImage(color: .systemRed)
+        let destination = makeTestImage(color: .systemBlue)
+        overlay.layoutIfNeeded()
+        // These distances are independent of the geometry helper. The top
+        // card moves a full width and the bottom card moves 35% of a width.
+        for reading in [EBookSlideReadingDirection.ltr, .rtl] {
+            let sign: CGFloat = reading == .ltr ? -1 : 1
+            for turn in [1, -1] {
+                for cached in [false, true] {
+                    let forward = turn > 0
+                    let from = forward ? overlay.overSheetView : overlay.underSheetView
+                    let to = forward ? overlay.underSheetView : overlay.overSheetView
+                    overlay.beginSlide(direction: turn, reading: reading, kind: .sameSection,
+                        currentImage: source, neighborImage: cached ? destination : nil,
+                        paperColor: .init(r: 1, g: 1, b: 1), paperLiftMax: 0.125, isNearBlackPaper: false)
+                    XCTAssertTrue(from.imageView.image === source)
+                    var live = false
+                    for progress in [0.1, 0.6, 0.35, 0.8, 1.0] {
+                        overlay.updatePose(progress: progress, direction: turn, reading: reading, kind: .sameSection)
+                        let context = "\(reading) turn=\(turn) cached=\(cached) at \(progress)"
+                        let outgoing = sign * (forward ? 400 : -140) * CGFloat(progress)
+                        let incoming = sign * (forward ? -140 : 400) * CGFloat(1 - progress)
+                        XCTAssertFalse(from.isHidden, context)
+                        XCTAssertFalse(to.isHidden, context)
+                        XCTAssertEqual(from.transform.tx, outgoing, accuracy: 0.01, context)
+                        XCTAssertEqual(to.transform.tx, incoming, accuracy: 0.01, context)
+                        if !cached && forward && progress == 0.1 {
+                            overlay.revealLiveWebViewUnderneath(web, direction: turn)
+                            live = true
+                        }
+                        XCTAssertEqual(web.layer.sublayerTransform.m41, initial.m41 + (live ? incoming : 0),
+                                       accuracy: 0.01, context)
+                        if !cached && progress == 0.35 {
+                            overlay.updateNeighborImage(destination, direction: turn)
+                            live = false
+                            XCTAssertEqual(to.transform.tx, incoming, accuracy: 0.01, context)
+                            XCTAssertTrue(CATransform3DEqualToTransform(web.layer.sublayerTransform, initial), context)
+                        }
+                        if cached || progress == 0.35 || progress >= 0.8 {
+                            XCTAssertTrue(to.imageView.image === destination, context)
+                            XCTAssertFalse(to.paperView.isHidden, context)
+                        }
+                    }
+                    overlay.lockCommittedCover(direction: turn)
+                    XCTAssertTrue(from.isHidden)
+                    XCTAssertFalse(to.isHidden)
+                    XCTAssertEqual(to.transform, .identity)
+                    overlay.resetAndHide()
+                }
+            }
+        }
+    }
+
+    @MainActor
     func testForwardPaperLiveAndCachedDestinationsUseTheSameParallax() {
         let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
         let webView = MockSlideHost().webView

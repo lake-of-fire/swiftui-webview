@@ -192,6 +192,13 @@ public final class EBookMarkReadControlView: UIControl {
     private var touchActivation: (@MainActor () -> Bool)?
     private var hasTrackedTouch = false
 
+#if DEBUG
+    // UI tests cannot poll AX between adjacent SwiftUI publications. Keep
+    // only changes to this mounted control, excluding updates under a card.
+    private let recordsFaces = ProcessInfo.processInfo.environment["MANABI_UI_TEST_RECORD_PAGE_FACES"] == "1"
+    private var exposedFaces: [String] = []
+#endif
+
     var animatesReadTransitionForTesting: Bool { currentRoot.stateAnimation != nil }
 
     internal var renderedNavigationHiddenForTesting: Bool {
@@ -220,6 +227,7 @@ public final class EBookMarkReadControlView: UIControl {
         super.init(frame: frame)
         backgroundColor = .clear
         clipsToBounds = false
+        accessibilityIdentifier = "ReaderEBook.PageRead"
         isAccessibilityElement = true
         accessibilityTraits = [.button]
         addSubview(host.view)
@@ -344,9 +352,6 @@ public final class EBookMarkReadControlView: UIControl {
         if self.accessibilityLabel != accessibilityLabel {
             self.accessibilityLabel = accessibilityLabel
         }
-        if self.accessibilityValue != accessibilityValue {
-            self.accessibilityValue = accessibilityValue
-        }
         let style: UIUserInterfaceStyle = isDarkMode ? .dark : .light
         if host.overrideUserInterfaceStyle != style {
             host.overrideUserInterfaceStyle = style
@@ -370,6 +375,21 @@ public final class EBookMarkReadControlView: UIControl {
             || currentRoot.navigationTransitionDuration != nextRoot.navigationTransitionDuration {
             currentRoot = nextRoot
             host.rootView = nextRoot
+        }
+        var value = accessibilityValue
+#if DEBUG
+        if recordsFaces {
+            let face = currentRoot.face
+            let sample = absorbsTouches ? "\(face.state)@\(Int(face.diameter))" : "covered"
+            if exposedFaces.last != sample {
+                if exposedFaces.count == 48 { exposedFaces.removeFirst() }
+                exposedFaces.append(sample)
+            }
+            value += ";faces=" + exposedFaces.joined(separator: ",")
+        }
+#endif
+        if self.accessibilityValue != value {
+            self.accessibilityValue = value
         }
     }
 }
