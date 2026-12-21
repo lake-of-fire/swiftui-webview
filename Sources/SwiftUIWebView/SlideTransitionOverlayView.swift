@@ -706,6 +706,11 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         }
     }
 
+    override func willMove(toSuperview newSuperview: UIView?) {
+        if newSuperview == nil { restoreLiveUnderSheet() }
+        super.willMove(toSuperview: newSuperview)
+    }
+
     override func didMoveToWindow() {
         super.didMoveToWindow()
         refreshSheetCornerRadii(force: true)
@@ -1199,6 +1204,21 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         offsetLiveUnderSheet(by: 0)
         liveUnderSheetWebView = nil
         CATransaction.commit()
+    }
+
+    func snapshotForChainedSlide(of webView: EnhancedWKWebView) -> UIView? {
+        guard liveUnderSheetWebView === webView else {
+            return webView.snapshotView(afterScreenUpdates: false)
+        }
+        // The last composited frame can still carry the first drag's parallax.
+        // Capture the restored page before it becomes the next outgoing card.
+        restoreLiveUnderSheet()
+        let snapshot = webView.snapshotView(afterScreenUpdates: true)
+        if snapshot == nil {
+            // The coordinator may decline to chain without a source image.
+            revealLiveWebViewUnderneath(webView, direction: 1)
+        }
+        return snapshot
     }
 
     func fallbackSnapshotForLockedCover(direction: Int) -> UIView? {

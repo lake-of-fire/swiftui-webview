@@ -1286,10 +1286,10 @@ final class WebViewSlideSnapshotTests: XCTestCase {
 
     private final class SlideTestWebView: EnhancedWKWebView {
         private var stubScrollView: StubZoomScrollView?
-        var snapshotViewOverride: (() -> UIView?)?
+        var snapshotViewOverride: ((Bool) -> UIView?)?
 
         override func snapshotView(afterScreenUpdates afterUpdates: Bool) -> UIView? {
-            if let snapshotViewOverride { return snapshotViewOverride() }
+            if let snapshotViewOverride { return snapshotViewOverride(afterUpdates) }
             return super.snapshotView(afterScreenUpdates: afterUpdates)
         }
 
@@ -3930,7 +3930,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
 
         let page4Snapshot = UIView(frame: web.bounds)
         var snapshotCount = 0
-        host.slideWebView.snapshotViewOverride = {
+        host.slideWebView.snapshotViewOverride = { _ in
             snapshotCount += 1
             return snapshotCount == 1 ? page4Snapshot : nil
         }
@@ -6550,7 +6550,12 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             XCTAssertFalse(expired.state.acceptsTap)
             XCTAssertEqual(EBookMarkReadState(isRead: true, canUnmark: true, commandPending: true), .undoing)
             XCTAssertFalse(EBookMarkReadState.undoing.acceptsTap)
-            XCTAssertGreaterThan(pending.readFillOpacity, unread.readFillOpacity)
+            let undoing = EBookMarkReadFace(isRead: true, canUnmark: true, navigationHidden: hidden, isCommandPending: true)
+            XCTAssertTrue(pending.showsGreenCheck)
+            XCTAssertGreaterThanOrEqual(pending.readFillOpacity, 0.85)
+            XCTAssertFalse(undoing.showsGreenCheck)
+            XCTAssertLessThan(undoing.readFillOpacity, pending.readFillOpacity)
+            XCTAssertEqual(undoing.diameter, unread.diameter)
             XCTAssertLessThan(pending.readFillOpacity, undo.readFillOpacity)
             XCTAssertEqual(earlyRead.readFillOpacity, pending.readFillOpacity)
             XCTAssertEqual(expired.readFillOpacity, undo.readFillOpacity)
@@ -7183,6 +7188,86 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         overlay.resetAndHide()
         XCTAssertTrue(CATransform3DEqualToTransform(webView.layer.sublayerTransform, initialTransform))
         XCTAssertTrue(overlay.isHidden)
+    }
+
+    @MainActor
+    func testChainDuringLiveSettleSnapshotsCenteredDestinationBeforeNextSlide() async throws {
+        let host = MockSlideHost()
+        let web = host.slideWebView
+        let window = UIWindow(frame: web.bounds)
+        let overlay = SlideTransitionOverlayView(frame: web.bounds)
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
+        window.addSubview(web)
+        window.addSubview(overlay)
+        window.makeKeyAndVisible()
+        defer {
+            coordinator.teardown()
+            window.isHidden = true
+        }
+        let initial = CATransform3DMakeTranslation(7, 2, 0)
+        web.layer.sublayerTransform = initial
+        coordinator.callAsyncJSOverrideForTesting = { body, _ in
+            if body.contains("beginLiveSlideMissJump") {
+                return ["ok": true, "page": 4, "totalPages": 10]
+            }
+            return ["ok": true]
+        }
+        let context = makeContext(packageURL: "ebook://live-parallax", sectionIndex: 0,
+                                  totalPages: 10, presentationSignature: "light", viewportSize: web.bounds.size)
+        coordinator.handleMessage([
+            "action": "stateReady", "enabled": true, "sectionIndex": 0, "pageIndex": 3, "totalPages": 10,
+            "packageURL": context.packageURL, "presentationSignature": "light", "trackingSignature": "stable",
+            "liveNavHidden": true, "themeBackground": "#ffffff", "reading": "ltr",
+        ], webView: web)
+        for page in [3, 5] {
+            coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(
+                context: context, pageIndex: page, capturedNavHidden: true, trackingSignature: "stable"
+            ), anchorPage: 3)
+        }
+        let uptime = CACurrentMediaTime()
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 0, startUptime: uptime, startEpochMs: 1000)
+        coordinator.handleMessage([
+            "action": "begin", "seq": 1, "sectionIndex": 0, "page": 3, "targetPage": 4,
+            "totalPages": 10, "direction": 1, "reading": "ltr", "kind": "sameSection", "isTouch": true,
+        ], webView: web)
+        for _ in 0..<100 where !overlay.underSheetView.paperView.isHidden {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(overlay.underSheetView.paperView.isHidden)
+        tracker.moveSyntheticTouchForTesting(x: 110, y: 200, timeMs: 30, nowUptime: uptime + 0.030)
+        // Hold the first turn in settle until the next display link tick.
+        host.returnRealDisplayLink = true
+        tracker.endSyntheticTouchForTesting(x: 80, y: 200, timeMs: 40, nowUptime: uptime + 0.040)
+        XCTAssertGreaterThan(web.layer.sublayerTransform.m41, initial.m41)
+        let snapshot = UIView(frame: web.bounds)
+        web.snapshotViewOverride = { [unowned web] afterUpdates in
+            XCTAssertTrue(afterUpdates)
+            XCTAssertTrue(CATransform3DEqualToTransform(web.layer.sublayerTransform, initial))
+            return snapshot
+        }
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 100, startUptime: uptime + 0.100, startEpochMs: 1100)
+        sendSlideTouchTarget(coordinator, web, x: 300, y: 200, startEpochMs: 1100)
+        tracker.moveSyntheticTouchForTesting(x: 270, y: 200, timeMs: 116, nowUptime: uptime + 0.116)
+        XCTAssertTrue(snapshot.superview === overlay.overSheetView)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 5)
+    }
+
+    @MainActor
+    func testDetachingLiveSlideRestoresWebViewTransform() {
+        let web = MockSlideHost().webView
+        let initial = CATransform3DMakeTranslation(7, 2, 0)
+        web.layer.sublayerTransform = initial
+        let container = UIView(frame: web.bounds)
+        let overlay = SlideTransitionOverlayView(frame: web.bounds)
+        container.addSubview(overlay)
+        overlay.beginSlide(direction: 1, reading: .ltr, kind: .sameSection, currentImage: makeTestImage(),
+                           neighborImage: nil, paperColor: .init(r: 1, g: 1, b: 1), paperLiftMax: 0.125, isNearBlackPaper: false)
+        overlay.updatePose(progress: 0.5, direction: 1, reading: .ltr, kind: .sameSection)
+        overlay.revealLiveWebViewUnderneath(web, direction: 1)
+        XCTAssertGreaterThan(web.layer.sublayerTransform.m41, initial.m41)
+        overlay.removeFromSuperview()
+        XCTAssertTrue(CATransform3DEqualToTransform(web.layer.sublayerTransform, initial))
     }
 
     @MainActor

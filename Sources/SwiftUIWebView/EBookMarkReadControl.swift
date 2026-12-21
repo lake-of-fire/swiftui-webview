@@ -61,8 +61,6 @@ public struct EBookMarkReadFace: View {
     public let navigationHidden: Bool
     @Environment(\.colorScheme) private var colorScheme
 
-    var isCommandPending: Bool { state.isPending }
-
     public init(isRead: Bool, canUnmark: Bool = false, navigationHidden: Bool, isCommandPending: Bool = false) {
         self.state = EBookMarkReadState(isRead: isRead, canUnmark: canUnmark, commandPending: isCommandPending)
         self.navigationHidden = navigationHidden
@@ -76,13 +74,17 @@ public struct EBookMarkReadFace: View {
         navigationHidden && !isCompactRead
     }
 
-    private var showsConfirmedRead: Bool {
-        state.isRead
-    }
+    // Pending feedback is visual only. The read bit and Undo eligibility
+    // continue to describe the last committed state.
+    var showsGreenCheck: Bool { state == .marking || state == .undoable || state == .read }
 
     var readFillOpacity: Double {
-        if showsConfirmedRead { return 1 }
-        return isCommandPending ? 0.34 : 0
+        switch state {
+        case .unread: return 0
+        case .marking: return 0.90
+        case .undoing: return 0.20
+        case .undoable, .read: return 1
+        }
     }
 
     public var diameter: CGFloat {
@@ -96,18 +98,18 @@ public struct EBookMarkReadFace: View {
                 if #available(iOS 26, *) { return true }
                 return false
             }(),
-            isRead: showsConfirmedRead, isPressed: false, isNavigationHidden: renderedNavigationHidden
+            isRead: showsGreenCheck, isPressed: false, isNavigationHidden: renderedNavigationHidden
         )
         let readColor = Color(red: 0.188, green: 0.553, blue: 0.376)
         ZStack {
             if #available(iOS 26, *) {
                 Color.clear
                     .glassEffect(.regular, in: Circle())
-                    .opacity(showsConfirmedRead ? 0 : 1)
+                    .opacity(showsGreenCheck ? 0 : 1)
             } else {
                 Circle()
                     .stroke(
-                        Color.white.opacity(!showsConfirmedRead && colorScheme == .dark
+                        Color.white.opacity(!showsGreenCheck && colorScheme == .dark
                             ? (renderedNavigationHidden ? 0.15 : 0.075) : 0),
                         lineWidth: 1
                     )
@@ -117,11 +119,11 @@ public struct EBookMarkReadFace: View {
             Image(systemName: "checkmark")
                 .font(.system(size: 21, weight: .medium))
                 .foregroundStyle(appearance.unreadCheckmarkColor)
-                .opacity(showsConfirmedRead ? 0 : 1)
+                .opacity(showsGreenCheck ? 0 : 1)
             Image(systemName: "checkmark")
                 .font(.system(size: 21, weight: .semibold))
                 .foregroundStyle(.white)
-                .opacity(showsConfirmedRead ? 1 : 0)
+                .opacity(showsGreenCheck ? 1 : 0)
         }
         .frame(width: Self.controlSize, height: Self.controlSize)
         .shadow(
@@ -141,6 +143,7 @@ private struct EBookMarkReadControlHostRoot: View {
     let navigationHidden: Bool
     let isCommandPending: Bool
     let animatesNavigationTransition: Bool
+    let animatesReadTransition: Bool
     let navigationTransitionDuration: Double
 
     var face: EBookMarkReadFace {
@@ -152,13 +155,16 @@ private struct EBookMarkReadControlHostRoot: View {
         )
     }
 
+    // A card handoff replaces the whole face, even when navigation
+    // visibility happens to stay the same across the two pages.
+    var stateAnimation: Animation? {
+        animatesReadTransition ? .easeOut(duration: 0.20) : nil
+    }
+
     var body: some View {
-        // Reused slide sheets must paint the incoming page at its final
-        // size and tint on the first frame. Animate only the live control.
         let control = face
         control
-            .animation(.easeOut(duration: 0.20), value: control.readFillOpacity)
-            .animation(.easeOut(duration: 0.20), value: control.isCompactRead)
+            .animation(stateAnimation, value: control.state)
             .animation(
                 animatesNavigationTransition
                     ? .easeOut(duration: navigationTransitionDuration)
@@ -178,6 +184,8 @@ public final class EBookMarkReadControlView: UIControl {
     private var currentRoot: EBookMarkReadControlHostRoot
     private var onTap: (() -> Void)?
 
+    var animatesReadTransitionForTesting: Bool { currentRoot.stateAnimation != nil }
+
     internal var renderedNavigationHiddenForTesting: Bool {
         currentRoot.face.renderedNavigationHidden
     }
@@ -189,6 +197,7 @@ public final class EBookMarkReadControlView: UIControl {
             navigationHidden: false,
             isCommandPending: false,
             animatesNavigationTransition: false,
+            animatesReadTransition: false,
             navigationTransitionDuration: 0.30
         )
         self.currentRoot = initialRoot
@@ -295,6 +304,9 @@ public final class EBookMarkReadControlView: UIControl {
             navigationHidden: navigationHidden,
             isCommandPending: isCommandPending,
             animatesNavigationTransition: animatesNavigationTransition,
+            // SwiftUI can deliver the new page and uncover the live control
+            // in one update. Suppress that edge as well as the covered frames.
+            animatesReadTransition: animatesNavigationTransition && currentRoot.animatesNavigationTransition,
             navigationTransitionDuration: navigationTransitionDuration
         )
         if currentRoot.isRead != nextRoot.isRead

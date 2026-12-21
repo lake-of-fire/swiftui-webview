@@ -3107,6 +3107,9 @@ final class EBookNativeSlideCoordinator {
                   webView.bounds.height >= 2 else {
                 return nil
             }
+            if let overlay = overlayView as? SlideTransitionOverlayView {
+                return overlay.snapshotForChainedSlide(of: webView)
+            }
             return webView.snapshotView(afterScreenUpdates: false)
         }()
         let fallbackEntry = context.flatMap {
