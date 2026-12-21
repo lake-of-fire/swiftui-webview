@@ -7190,21 +7190,163 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertTrue(overlay.isHidden)
     }
 
+    // Exercise the UIKit capture itself, including its synchronization with
+    // the render server. Keep timings as evidence, independent of device Hz.
+    @MainActor
+    func testRealWebViewLiveChainSnapshotFramePacing() async throws {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive }) else {
+            throw XCTSkip("Requires a foreground window scene")
+        }
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        let host = MockSlideHost(frame: window.bounds)
+        let web = host.slideWebView
+        let overlay = SlideTransitionOverlayView(frame: window.bounds)
+        window.rootViewController?.view.addSubview(web)
+        window.rootViewController?.view.addSubview(overlay)
+        window.makeKeyAndVisible()
+        let probe = FrameProbe()
+        let link = CADisplayLink(target: probe, selector: #selector(FrameProbe.tick(_:)))
+        link.preferredFramesPerSecond = scene.screen.maximumFramesPerSecond
+        link.add(to: .main, forMode: .common)
+        defer {
+            link.invalidate()
+            overlay.removeFromSuperview()
+            window.isHidden = true
+        }
+        web.loadHTMLString("""
+            <meta name="viewport" content="width=device-width,initial-scale=1">
+            <body style="writing-mode:vertical-rl;font:22px/1.7 system-ui">
+            <div style="position:fixed;inset:0 auto 0 0;width:20px;background:red;z-index:1"></div>
+            <div style="position:fixed;inset:0 0 0 auto;width:20px;background:blue;z-index:1"></div>
+            <b id="page">1</b>\(String(repeating: "図書館で<ruby>本<rt>ほん</rt></ruby>を読む。", count: 80))
+            </body>
+            """, baseURL: nil)
+        let start = CACurrentMediaTime()
+        while web.isLoading && CACurrentMediaTime() - start < 5 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        func waitForFrames(_ count: Int) async throws {
+            let target = probe.ticks.count + count
+            let deadline = CACurrentMediaTime() + 1
+            while probe.ticks.count < target && CACurrentMediaTime() < deadline {
+                try await Task.sleep(nanoseconds: 1_000_000)
+            }
+            XCTAssertGreaterThanOrEqual(probe.ticks.count, target)
+        }
+        var captureMs: [Double] = []
+        var frameGapsMs: [Double] = []
+        var baselineMs: [Double] = []
+        var card: UIView?
+        for page in 2...13 {
+            overlay.beginSlide(direction: 1, reading: .ltr, kind: .sameSection,
+                currentImage: nil, currentFallbackView: card, neighborImage: nil,
+                paperColor: .init(r: 1, g: 1, b: 1), paperLiftMax: 0.125, isNearBlackPaper: false)
+            _ = try await web.evaluateJavaScript("document.getElementById('page').textContent='\(page)'")
+            overlay.revealLiveWebViewUnderneath(web, direction: 1)
+            for step in 1...6 {
+                overlay.updatePose(progress: Double(step) / 8, direction: 1, reading: .ltr, kind: .sameSection)
+                try await waitForFrames(1)
+            }
+            XCTAssertGreaterThan(web.layer.sublayerTransform.m41, 0)
+            let before = probe.ticks.count
+            let t = CACurrentMediaTime()
+            let snapshot = overlay.snapshotForChainedSlide(of: web)
+            captureMs.append((CACurrentMediaTime() - t) * 1000)
+            let frozen = try XCTUnwrap(snapshot)
+            XCTAssertEqual(frozen.bounds.size, web.bounds.size)
+            XCTAssertEqual(frozen.transform, .identity)
+            card = frozen
+            XCTAssertEqual(web.layer.sublayerTransform.m41, 0)
+            try await waitForFrames(2)
+            let ticks = probe.ticks
+            if before >= 3 && ticks.count >= before + 2 {
+                baselineMs.append((ticks[before - 1] - ticks[before - 2]) * 1000)
+                frameGapsMs.append(max(ticks[before] - ticks[before - 1], ticks[before + 1] - ticks[before]) * 1000)
+            }
+        }
+        let report = "captureMs=\(captureMs) frameGapsMs=\(frameGapsMs) baselineMs=\(baselineMs)"
+        let attachment = XCTAttachment(string: report)
+        attachment.name = "Live chain frame timings"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+
+        // Backwards misses paint a real WKSnapshot rather than a live page.
+        // Interleave one native paint barrier with the older double wait.
+        var doubleWaitMs: [Double] = []
+        var nativeWaitMs: [Double] = []
+        var widths: [Int] = []
+        for page in (1...12).reversed() {
+            let nativeOnly = page.isMultiple(of: 2)
+            overlay.beginSlide(direction: -1, reading: .ltr, kind: .sameSection,
+                currentImage: nil, currentFallbackView: card, neighborImage: nil,
+                paperColor: .init(r: 1, g: 1, b: 1), paperLiftMax: 0.125, isNearBlackPaper: false)
+            let color = nativeOnly ? "lime" : "red"
+            let t = CACurrentMediaTime()
+            _ = try await web.callAsyncJavaScript("""
+                document.getElementById('page').textContent = '\(page)'
+                document.querySelector('div').style.background = '\(color)'
+                void document.body.offsetHeight
+                if (!nativeOnly) await new Promise(resolve => requestAnimationFrame(resolve))
+                return true
+                """, arguments: ["nativeOnly": nativeOnly], in: nil, contentWorld: .page)
+            let config = WKSnapshotConfiguration()
+            config.rect = web.bounds
+            config.afterScreenUpdates = true
+            let result: UIImage? = await withCheckedContinuation { continuation in
+                web.takeSnapshot(with: config) { image, _ in
+                    continuation.resume(returning: image)
+                }
+            }
+            let image = try XCTUnwrap(result)
+            let ms = (CACurrentMediaTime() - t) * 1000
+            if nativeOnly { nativeWaitMs.append(ms) } else { doubleWaitMs.append(ms) }
+            let frame = try XCTUnwrap(image.cgImage)
+            widths.append(frame.width)
+            let sample = try XCTUnwrap(frame.cropping(to: CGRect(x: 10, y: frame.height / 2, width: 1, height: 1)))
+            var pixel = [UInt8](repeating: 0, count: 4)
+            try pixel.withUnsafeMutableBytes { bytes in
+                let context = try XCTUnwrap(CGContext(data: bytes.baseAddress, width: 1, height: 1,
+                    bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+                context.draw(sample, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            }
+            XCTAssertGreaterThan(Int(pixel[nativeOnly ? 1 : 0]) - Int(pixel[nativeOnly ? 0 : 1]), 100, "Stale page \(page)")
+            overlay.updateNeighborImage(image, direction: -1)
+            for step in 1...6 {
+                overlay.updatePose(progress: Double(step) / 8, direction: -1, reading: .ltr, kind: .sameSection)
+                try await waitForFrames(1)
+            }
+        }
+        let reverse = XCTAttachment(string: "doubleWaitMs=\(doubleWaitMs) nativeWaitMs=\(nativeWaitMs) widths=\(widths)")
+        reverse.name = "Reverse capture timings"
+        reverse.lifetime = .keepAlways
+        add(reverse)
+    }
+
     @MainActor
     func testChainDuringLiveSettleSnapshotsCenteredDestinationBeforeNextSlide() async throws {
-        let host = MockSlideHost()
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive }) else {
+            throw XCTSkip("Requires a foreground window scene")
+        }
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        let host = MockSlideHost(frame: window.bounds)
         let web = host.slideWebView
-        let window = UIWindow(frame: web.bounds)
         let overlay = SlideTransitionOverlayView(frame: web.bounds)
         let tracker = PassiveSlideTouchTrackerGestureRecognizer()
         let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
-        window.addSubview(web)
-        window.addSubview(overlay)
+        window.rootViewController?.view.addSubview(web)
+        window.rootViewController?.view.addSubview(overlay)
         window.makeKeyAndVisible()
         defer {
             coordinator.teardown()
             window.isHidden = true
         }
+        try await Task.sleep(nanoseconds: 100_000_000)
         let initial = CATransform3DMakeTranslation(7, 2, 0)
         web.layer.sublayerTransform = initial
         coordinator.callAsyncJSOverrideForTesting = { body, _ in
@@ -7240,16 +7382,15 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         host.returnRealDisplayLink = true
         tracker.endSyntheticTouchForTesting(x: 80, y: 200, timeMs: 40, nowUptime: uptime + 0.040)
         XCTAssertGreaterThan(web.layer.sublayerTransform.m41, initial.m41)
-        let snapshot = UIView(frame: web.bounds)
-        web.snapshotViewOverride = { [unowned web] afterUpdates in
-            XCTAssertTrue(afterUpdates)
-            XCTAssertTrue(CATransform3DEqualToTransform(web.layer.sublayerTransform, initial))
-            return snapshot
+        web.snapshotViewOverride = { _ in
+            XCTFail("The outer WebView may still have a shifted composited frame")
+            return nil
         }
         tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 100, startUptime: uptime + 0.100, startEpochMs: 1100)
         sendSlideTouchTarget(coordinator, web, x: 300, y: 200, startEpochMs: 1100)
         tracker.moveSyntheticTouchForTesting(x: 270, y: 200, timeMs: 116, nowUptime: uptime + 0.116)
-        XCTAssertTrue(snapshot.superview === overlay.overSheetView)
+        XCTAssertTrue(CATransform3DEqualToTransform(web.layer.sublayerTransform, initial))
+        XCTAssertNotNil(overlay.overSheetView.attachedFallbackSnapshot)
         XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 5)
     }
 

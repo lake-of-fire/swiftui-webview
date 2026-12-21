@@ -1210,10 +1210,11 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         guard liveUnderSheetWebView === webView else {
             return webView.snapshotView(afterScreenUpdates: false)
         }
-        // The last composited frame can still carry the first drag's parallax.
-        // Capture the restored page before it becomes the next outgoing card.
+        // Parallax belongs to the WKWebView's sublayer transform, outside
+        // the scroll view's own viewport. Snapshot that viewport directly so
+        // the last rendered frame is centered without a render-server flush.
         restoreLiveUnderSheet()
-        let snapshot = webView.snapshotView(afterScreenUpdates: true)
+        let snapshot = webView.scrollView.snapshotView(afterScreenUpdates: false)
         if snapshot == nil {
             // The coordinator may decline to chain without a source image.
             revealLiveWebViewUnderneath(webView, direction: 1)

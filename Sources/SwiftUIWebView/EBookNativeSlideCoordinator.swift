@@ -2788,7 +2788,8 @@ final class EBookNativeSlideCoordinator {
                 return await window.reader.beginSilentSnapshotPeek({
                     page: page,
                     simulatedNavHidden: simulatedNavHidden,
-                    allowDuringCovering: true
+                    allowDuringCovering: true,
+                    nativeCaptureAfterScreenUpdates: true
                 });
                 """,
                 arguments: [
@@ -5422,7 +5423,8 @@ final class EBookNativeSlideCoordinator {
                 }
                 return await window.reader.beginSilentSnapshotPeek({
                     page: page,
-                    simulatedNavHidden: simulatedNavHidden
+                    simulatedNavHidden: simulatedNavHidden,
+                    nativeCaptureAfterScreenUpdates: true
                 });
                 """,
                 arguments: [
