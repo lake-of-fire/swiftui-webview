@@ -252,15 +252,24 @@ public final class EBookMarkReadControlView: UIControl {
         return self
     }
 
-    public override func accessibilityActivate() -> Bool {
-        guard isEnabled, isUserInteractionEnabled else { return false }
-        onTap?()
+    private func activateIfVisible() -> Bool {
+        guard isEnabled, isUserInteractionEnabled, !isHidden, alpha > 0.01, let onTap else { return false }
+        onTap()
         return true
     }
 
+    public override func accessibilityActivate() -> Bool {
+        activateIfVisible()
+    }
+
     @objc private func handleTouchUpInside() {
-        guard isEnabled else { return }
-        onTap?()
+        _ = activateIfVisible()
+    }
+
+    fileprivate func retire() {
+        onTap = nil
+        isUserInteractionEnabled = false
+        isAccessibilityElement = false
     }
 
     func update(
@@ -283,6 +292,9 @@ public final class EBookMarkReadControlView: UIControl {
         }
         if isUserInteractionEnabled != absorbsTouches {
             isUserInteractionEnabled = absorbsTouches
+        }
+        if isAccessibilityElement != absorbsTouches {
+            isAccessibilityElement = absorbsTouches
         }
         let targetTraits: UIAccessibilityTraits = isEnabled ? [.button] : [.button, .notEnabled]
         if accessibilityTraits != targetTraits {
@@ -387,6 +399,10 @@ public struct EBookMarkReadControl: UIViewRepresentable {
             isDarkMode: context.environment.colorScheme == .dark,
             onTap: action
         )
+    }
+
+    public static func dismantleUIView(_ uiView: EBookMarkReadControlView, coordinator: ()) {
+        uiView.retire()
     }
 
     @available(iOS 16.0, *)

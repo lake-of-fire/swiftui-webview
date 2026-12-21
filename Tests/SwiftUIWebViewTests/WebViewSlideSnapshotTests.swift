@@ -8972,6 +8972,64 @@ final class WebViewSlideSnapshotTests: XCTestCase {
     }
 
     @MainActor
+    func testSlideCoveredAndRetiredMarkReadControlRejectsQueuedActivation() {
+        let control = EBookMarkReadControlView(frame: CGRect(x: 0, y: 0, width: 43, height: 43))
+        var count = 0
+        func update(covered: Bool) {
+            control.update(
+                isRead: false, canUnmark: false, navigationHidden: false, isCommandPending: false,
+                animatesNavigationTransition: !covered, navigationTransitionDuration: 0.3,
+                isEnabled: true, absorbsTouches: !covered, accessibilityLabel: "Mark Read",
+                accessibilityValue: "", isDarkMode: false, onTap: { count += 1 }
+            )
+        }
+        update(covered: false)
+        XCTAssertTrue(control.isAccessibilityElement)
+        XCTAssertTrue(control.accessibilityActivate())
+        update(covered: true)
+        XCTAssertFalse(control.isAccessibilityElement)
+        XCTAssertFalse(control.accessibilityActivate())
+        control.sendActions(for: .touchUpInside)
+        XCTAssertEqual(count, 1)
+
+        update(covered: false)
+        control.sendActions(for: .touchUpInside)
+        XCTAssertEqual(count, 2)
+        EBookMarkReadControl.dismantleUIView(control, coordinator: ())
+        XCTAssertFalse(control.isAccessibilityElement)
+        XCTAssertFalse(control.accessibilityActivate())
+        control.sendActions(for: .touchUpInside)
+        XCTAssertEqual(count, 2)
+    }
+
+    @MainActor
+    func testOldReaderCannotRemoveItsReplacementSlideObservers() {
+        let navigator = WebViewNavigator()
+        let original = NSObject()
+        let replacement = NSObject()
+        navigator.observeEBookSlide(
+            owner: original,
+            activityChanged: { _ in XCTFail("Retired reader received activity") },
+            highlightsRevealed: { _ in XCTFail("Retired reader received highlights") }
+        )
+        var activity: [Bool] = []
+        var revealed: [Bool] = []
+        navigator.observeEBookSlide(
+            owner: replacement,
+            activityChanged: { activity.append($0) },
+            highlightsRevealed: { revealed.append($0.toHidden) }
+        )
+        navigator.removeEBookSlideObserver(owner: original)
+        navigator.onEBookSlideTransitionActiveChanged?(true)
+        navigator.onEBookSlideHighlightTransitionRevealed?(.init(fromHidden: false, toHidden: true))
+        XCTAssertEqual(activity, [true])
+        XCTAssertEqual(revealed, [true])
+        navigator.removeEBookSlideObserver(owner: replacement)
+        XCTAssertNil(navigator.onEBookSlideTransitionActiveChanged)
+        XCTAssertNil(navigator.onEBookSlideHighlightTransitionRevealed)
+    }
+
+    @MainActor
     func testIncomingSlideCardHoldsSourceMarkReadNavHiddenAndNotifiesHighlightRevealBeforeCoverLift() async throws {
         guard !UIAccessibility.isReduceMotionEnabled,
               let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })

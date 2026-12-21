@@ -6424,6 +6424,27 @@ public class WebViewNavigator: NSObject, ObservableObject {
     @MainActor public var ebookSlideChromeLabels: EBookSlideChromeLabels?
     @MainActor public var onEBookSlideTransitionActiveChanged: (@MainActor (Bool) -> Void)?
     @MainActor public var onEBookSlideHighlightTransitionRevealed: (@MainActor (EBookSlideHighlightRevealTransition) -> Void)?
+    @MainActor private weak var ebookSlideObserverOwner: AnyObject?
+
+    @MainActor
+    public func observeEBookSlide(
+        owner: AnyObject,
+        activityChanged: @escaping @MainActor (Bool) -> Void,
+        highlightsRevealed: @escaping @MainActor (EBookSlideHighlightRevealTransition) -> Void
+    ) {
+        ebookSlideObserverOwner = owner
+        onEBookSlideTransitionActiveChanged = activityChanged
+        onEBookSlideHighlightTransitionRevealed = highlightsRevealed
+    }
+
+    @MainActor
+    public func removeEBookSlideObserver(owner: AnyObject) {
+        guard ebookSlideObserverOwner === owner else { return }
+        ebookSlideObserverOwner = nil
+        onEBookSlideTransitionActiveChanged = nil
+        onEBookSlideHighlightTransitionRevealed = nil
+    }
+
     @MainActor private var contentRulesBypassGate = WebViewContentRulesBypassGate()
     @MainActor private var pendingRequestLoadGeneration: Int = 0
     @MainActor private var pendingRequestLoadTask: Task<Void, Never>?
