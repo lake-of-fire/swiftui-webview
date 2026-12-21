@@ -183,6 +183,8 @@ public final class EBookMarkReadControlView: UIControl {
     private let host: UIHostingController<EBookMarkReadControlHostRoot>
     private var currentRoot: EBookMarkReadControlHostRoot
     private var onTap: (() -> Void)?
+    var captureTouchPermission: (() -> () -> Bool)?
+    private var touchPermission: (() -> Bool)?
 
     var animatesReadTransitionForTesting: Bool { currentRoot.stateAnimation != nil }
 
@@ -215,6 +217,8 @@ public final class EBookMarkReadControlView: UIControl {
         isAccessibilityElement = true
         accessibilityTraits = [.button]
         addSubview(host.view)
+        addTarget(self, action: #selector(handleTouchDown), for: .touchDown)
+        addTarget(self, action: #selector(clearTouch), for: [.touchCancel, .touchUpOutside])
         addTarget(self, action: #selector(handleTouchUpInside), for: .touchUpInside)
     }
 
@@ -262,11 +266,24 @@ public final class EBookMarkReadControlView: UIControl {
         activateIfVisible()
     }
 
+    @objc private func handleTouchDown() {
+        touchPermission = captureTouchPermission?()
+    }
+
+    @objc private func clearTouch() {
+        touchPermission = nil
+    }
+
     @objc private func handleTouchUpInside() {
+        let permission = touchPermission
+        clearTouch()
+        guard captureTouchPermission == nil || permission?() == true else { return }
         _ = activateIfVisible()
     }
 
     fileprivate func retire() {
+        clearTouch()
+        captureTouchPermission = nil
         onTap = nil
         isUserInteractionEnabled = false
         isAccessibilityElement = false
@@ -348,6 +365,7 @@ public struct EBookMarkReadControl: UIViewRepresentable {
     public let absorbsTouches: Bool
     public let accessibilityLabelText: String
     public let accessibilityValueText: String
+    private let captureTouchPermission: (() -> () -> Bool)?
     public let action: () -> Void
 
     public init(
@@ -361,6 +379,7 @@ public struct EBookMarkReadControl: UIViewRepresentable {
         absorbsTouches: Bool,
         accessibilityLabel: String,
         accessibilityValue: String,
+        captureTouchPermission: (() -> () -> Bool)? = nil,
         action: @escaping () -> Void
     ) {
         self.isRead = isRead
@@ -373,6 +392,7 @@ public struct EBookMarkReadControl: UIViewRepresentable {
         self.absorbsTouches = absorbsTouches
         self.accessibilityLabelText = accessibilityLabel
         self.accessibilityValueText = accessibilityValue
+        self.captureTouchPermission = captureTouchPermission
         self.action = action
     }
 
@@ -385,6 +405,7 @@ public struct EBookMarkReadControl: UIViewRepresentable {
     }
 
     public func updateUIView(_ uiView: EBookMarkReadControlView, context: Context) {
+        uiView.captureTouchPermission = captureTouchPermission
         uiView.update(
             isRead: isRead,
             canUnmark: canUnmark,

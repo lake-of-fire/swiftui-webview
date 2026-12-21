@@ -8995,11 +8995,24 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         update(covered: false)
         control.sendActions(for: .touchUpInside)
         XCTAssertEqual(count, 2)
+        var revision = 1
+        control.captureTouchPermission = {
+            let original = revision
+            return { original == revision }
+        }
+        control.sendActions(for: .touchDown)
+        revision += 1
+        update(covered: false)
+        control.sendActions(for: .touchUpInside)
+        XCTAssertEqual(count, 2, "An identical unread face must not acquire a previous page's touch")
+        control.sendActions(for: .touchDown)
+        control.sendActions(for: .touchUpInside)
+        XCTAssertEqual(count, 3)
         EBookMarkReadControl.dismantleUIView(control, coordinator: ())
         XCTAssertFalse(control.isAccessibilityElement)
         XCTAssertFalse(control.accessibilityActivate())
         control.sendActions(for: .touchUpInside)
-        XCTAssertEqual(count, 2)
+        XCTAssertEqual(count, 3)
     }
 
     @MainActor
