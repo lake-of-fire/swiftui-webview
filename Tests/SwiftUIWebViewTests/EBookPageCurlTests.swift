@@ -368,6 +368,80 @@ final class EBookPageCurlTests: XCTestCase {
     }
 
     @MainActor
+    func testShortWindowCurlKeepsChromeAndRetiresUndoOnTheCorrectSheet() throws {
+        guard MTLCreateSystemDefaultDevice() != nil, !UIAccessibility.isReduceMotionEnabled else {
+            throw XCTSkip("Interactive Metal curl unavailable")
+        }
+        let image = PageCurlFixtures.page(dark: false, index: 0)
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 360, height: 160))
+        overlay.curlEnabled = true
+        let undo = EBookSlideSheetLabels(
+            topPrimaryText: "Chapter 1", bottomPercentText: "45%", showsMarkReadButton: true,
+            markReadIsRead: true, markReadCanUnmark: true, markReadNavHidden: true
+        )
+        let next = EBookSlideSheetLabels(showsMarkReadButton: true)
+        for direction in [1, -1] {
+            let reading: EBookSlideReadingDirection = direction > 0 ? .ltr : .rtl
+            overlay.beginSlide(direction: direction, reading: reading, kind: .sameSection,
+                               currentImage: image, neighborImage: image,
+                               paperColor: EBookSlideRGBA(r: 1, g: 1, b: 1), paperLiftMax: 0, isNearBlackPaper: false)
+            overlay.setChromeLabels(current: direction > 0 ? undo : next, neighbor: direction > 0 ? next : undo,
+                                    direction: direction, kind: .sameSection)
+            let surface = try XCTUnwrap(overlay.curlSurface)
+            XCTAssertTrue(surface.hasRenderedLabels)
+            XCTAssertEqual(overlay.overSheetView.markReadFace?.state, .undoable)
+            var submissions = 0
+            surface.observeSubmission = { _, _ in submissions += 1 }
+            overlay.updatePose(progress: 0.4, direction: direction, reading: reading, kind: .sameSection)
+            overlay.retireMarkReadUndoAppearance()
+            XCTAssertEqual(submissions, 2)
+            XCTAssertEqual(overlay.overSheetView.markReadFace?.state, .read)
+            XCTAssertEqual(overlay.underSheetView.markReadFace?.state, .unread)
+            XCTAssertTrue(surface.hasRenderedLabels)
+            overlay.lockCommittedCover(direction: direction)
+            XCTAssertNil(overlay.curlSurface)
+            XCTAssertNil(surface.superview)
+            let cover = direction > 0 ? overlay.underSheetView : overlay.overSheetView
+            XCTAssertFalse(cover.isHidden)
+            XCTAssertEqual(cover.appliedLabels?.topPrimaryText, direction > 0 ? "" : "Chapter 1")
+            XCTAssertEqual(cover.markReadFace?.state, direction > 0 ? .unread : .read)
+        }
+        overlay.hideSlideLayers()
+        XCTAssertNil(overlay.underSheetView.appliedLabels)
+        XCTAssertNil(overlay.overSheetView.appliedLabels)
+    }
+
+    @MainActor
+    func testReversedCurlCannotSurviveChapterFallbackOrTerminalBounce() throws {
+        guard MTLCreateSystemDefaultDevice() != nil, !UIAccessibility.isReduceMotionEnabled else {
+            throw XCTSkip("Interactive Metal curl unavailable")
+        }
+        let image = PageCurlFixtures.page(dark: true, index: 0)
+        let overlay = SlideTransitionOverlayView(frame: CGRect(origin: .zero, size: image.size))
+        overlay.curlEnabled = true
+        func begin(_ direction: Int, _ kind: EBookSlideKind) {
+            overlay.beginSlide(direction: direction, reading: .rtl, kind: kind, currentImage: image,
+                               neighborImage: image, paperColor: EBookSlideRGBA(r: 0, g: 0, b: 0),
+                               paperLiftMax: 0, isNearBlackPaper: true)
+        }
+        begin(1, .sameSection)
+        let surface = try XCTUnwrap(overlay.curlSurface)
+        for progress in [0.6, 0.2, 0] {
+            overlay.updatePose(progress: progress, direction: 1, reading: .rtl, kind: .sameSection)
+        }
+        XCTAssertTrue(surface.isHidden)
+        XCTAssertFalse(overlay.overSheetView.isHidden)
+        begin(-1, .crossChapter)
+        XCTAssertNil(surface.superview)
+        XCTAssertNil(overlay.curlSurface)
+        XCTAssertNil(overlay.overSheetView.imageView.image)
+        begin(1, .rubberBand)
+        XCTAssertNil(overlay.curlSurface)
+        XCTAssertFalse(overlay.overSheetView.isHidden)
+        XCTAssertTrue(overlay.overSheetView.imageView.image === image)
+    }
+
+    @MainActor
     func testUpdateLabelsRetriesAfterTransientDegenerateLayout() throws {
         guard let renderer = CurlRenderer() else {
             throw XCTSkip("Metal is unavailable in this environment")
