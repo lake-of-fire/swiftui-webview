@@ -30,7 +30,6 @@ public struct EBookMarkReadFaceAppearance: Equatable {
     }
 }
 
-#if os(iOS)
 /// Normalize renderer samples once. Progress may publish Read before the
 /// command reply has established whether the new mark can be undone.
 public enum EBookMarkReadState: Equatable, Sendable {
@@ -52,6 +51,7 @@ public enum EBookMarkReadState: Equatable, Sendable {
     public var acceptsTap: Bool { self == .unread || self == .undoable }
 }
 
+#if os(iOS)
 @MainActor
 public struct EBookMarkReadFace: View {
     public nonisolated static let controlSize: CGFloat = 43
@@ -183,8 +183,9 @@ public final class EBookMarkReadControlView: UIControl {
     private let host: UIHostingController<EBookMarkReadControlHostRoot>
     private var currentRoot: EBookMarkReadControlHostRoot
     private var onTap: (() -> Void)?
-    var captureTouchPermission: (() -> () -> Bool)?
-    private var touchPermission: (() -> Bool)?
+    var captureActivation: (@MainActor () -> (@MainActor () -> Bool)?)?
+    private var touchActivation: (@MainActor () -> Bool)?
+    private var hasTrackedTouch = false
 
     var animatesReadTransitionForTesting: Bool { currentRoot.stateAnimation != nil }
 
@@ -256,34 +257,45 @@ public final class EBookMarkReadControlView: UIControl {
         return self
     }
 
-    private func activateIfVisible() -> Bool {
-        guard isEnabled, isUserInteractionEnabled, !isHidden, alpha > 0.01, let onTap else { return false }
-        onTap()
-        return true
+    private var canActivate: Bool {
+        isEnabled && isUserInteractionEnabled && !isHidden && alpha > 0.01
+    }
+
+    private func captureCurrentActivation() -> (@MainActor () -> Bool)? {
+        if let captureActivation { return captureActivation() }
+        guard let onTap else { return nil }
+        return {
+            onTap()
+            return true
+        }
     }
 
     public override func accessibilityActivate() -> Bool {
-        activateIfVisible()
+        guard canActivate else { return false }
+        return captureCurrentActivation()?() == true
     }
 
     @objc private func handleTouchDown() {
-        touchPermission = captureTouchPermission?()
+        hasTrackedTouch = true
+        touchActivation = captureCurrentActivation()
     }
 
     @objc private func clearTouch() {
-        touchPermission = nil
+        touchActivation = nil
     }
 
     @objc private func handleTouchUpInside() {
-        let permission = touchPermission
+        // Preserve direct sendActions(for:) for legacy clients. A tracked
+        // touch uses only its down-time activation, even after a view update.
+        let activation = !hasTrackedTouch && captureActivation == nil ? captureCurrentActivation() : touchActivation
         clearTouch()
-        guard captureTouchPermission == nil || permission?() == true else { return }
-        _ = activateIfVisible()
+        guard canActivate else { return }
+        _ = activation?()
     }
 
     fileprivate func retire() {
         clearTouch()
-        captureTouchPermission = nil
+        captureActivation = nil
         onTap = nil
         isUserInteractionEnabled = false
         isAccessibilityElement = false
@@ -365,7 +377,7 @@ public struct EBookMarkReadControl: UIViewRepresentable {
     public let absorbsTouches: Bool
     public let accessibilityLabelText: String
     public let accessibilityValueText: String
-    private let captureTouchPermission: (() -> () -> Bool)?
+    private let captureActivation: (@MainActor () -> (@MainActor () -> Bool)?)?
     public let action: () -> Void
 
     public init(
@@ -379,8 +391,8 @@ public struct EBookMarkReadControl: UIViewRepresentable {
         absorbsTouches: Bool,
         accessibilityLabel: String,
         accessibilityValue: String,
-        captureTouchPermission: (() -> () -> Bool)? = nil,
-        action: @escaping () -> Void
+        captureActivation: (@MainActor () -> (@MainActor () -> Bool)?)? = nil,
+        action: @escaping () -> Void = {}
     ) {
         self.isRead = isRead
         self.canUnmark = isRead && canUnmark
@@ -392,7 +404,7 @@ public struct EBookMarkReadControl: UIViewRepresentable {
         self.absorbsTouches = absorbsTouches
         self.accessibilityLabelText = accessibilityLabel
         self.accessibilityValueText = accessibilityValue
-        self.captureTouchPermission = captureTouchPermission
+        self.captureActivation = captureActivation
         self.action = action
     }
 
@@ -405,7 +417,7 @@ public struct EBookMarkReadControl: UIViewRepresentable {
     }
 
     public func updateUIView(_ uiView: EBookMarkReadControlView, context: Context) {
-        uiView.captureTouchPermission = captureTouchPermission
+        uiView.captureActivation = captureActivation
         uiView.update(
             isRead: isRead,
             canUnmark: canUnmark,

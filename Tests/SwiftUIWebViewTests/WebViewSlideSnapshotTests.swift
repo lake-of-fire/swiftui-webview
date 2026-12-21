@@ -8996,9 +8996,13 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         control.sendActions(for: .touchUpInside)
         XCTAssertEqual(count, 2)
         var revision = 1
-        control.captureTouchPermission = {
+        control.captureActivation = {
             let original = revision
-            return { original == revision }
+            return {
+                guard original == revision else { return false }
+                count += 1
+                return true
+            }
         }
         control.sendActions(for: .touchDown)
         revision += 1
@@ -9013,6 +9017,55 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertFalse(control.accessibilityActivate())
         control.sendActions(for: .touchUpInside)
         XCTAssertEqual(count, 3)
+    }
+
+    @MainActor
+    func testEBookMarkReadReleaseKeepsItsOriginalActivationAcrossViewUpdates() {
+        let control = EBookMarkReadControlView(frame: CGRect(x: 0, y: 0, width: 43, height: 43))
+        var actions = [Int]()
+        func updateLegacyAction(_ id: Int) {
+            control.update(
+                isRead: false, canUnmark: false, navigationHidden: false, isCommandPending: false,
+                animatesNavigationTransition: false, navigationTransitionDuration: 0.3,
+                isEnabled: true, absorbsTouches: true, accessibilityLabel: "Mark Read",
+                accessibilityValue: "", isDarkMode: false, onTap: { actions.append(id) }
+            )
+        }
+        func installAction(_ id: Int) {
+            control.captureActivation = {
+                return {
+                    actions.append(id)
+                    return true
+                }
+            }
+        }
+
+        updateLegacyAction(1)
+        control.sendActions(for: .touchDown)
+        installAction(2)
+        control.sendActions(for: .touchUpInside)
+        XCTAssertEqual(actions, [1], "Opting in mid-press cannot replace the legacy action")
+
+        control.sendActions(for: .touchDown)
+        control.captureActivation = nil
+        updateLegacyAction(3)
+        control.sendActions(for: .touchUpInside)
+        control.sendActions(for: .touchUpInside)
+        XCTAssertEqual(actions, [1, 2], "Opting out mid-press cannot replace or replay the captured action")
+        XCTAssertTrue(control.accessibilityActivate())
+        XCTAssertEqual(actions, [1, 2, 3])
+
+        control.captureActivation = { nil }
+        control.sendActions(for: .touchDown)
+        control.captureActivation = nil
+        control.sendActions(for: .touchUpInside)
+        XCTAssertEqual(actions, [1, 2, 3], "A rejected press cannot fall back to a newer legacy action")
+
+        installAction(4)
+        control.sendActions(for: .touchDown)
+        control.sendActions(for: .touchCancel)
+        control.sendActions(for: .touchUpInside)
+        XCTAssertEqual(actions, [1, 2, 3])
     }
 
     @MainActor
@@ -10073,6 +10126,19 @@ final class WebViewSlideSnapshotTests: XCTestCase {
 
     @MainActor
     func testRejectedOverlappedCommitPreventsChainingOffSameTargetPage() async throws {
+        let failures: [(name: String, receipt: [String: Any]?)] = [
+            ("declined turn", ["ok": true, "committed": false, "moved": false, "reason": "paintSuperseded"]),
+            ("busy renderer", ["ok": false, "committed": false, "moved": false, "reason": "busy"]),
+            ("navigation error", ["ok": false, "committed": true, "moved": false, "error": "navigation failed"]),
+            ("missing bridge reply", nil),
+        ]
+        for (name, receipt) in failures {
+            try await exerciseRejectedOverlappedCommit(name: name, receipt: receipt)
+        }
+    }
+
+    @MainActor
+    private func exerciseRejectedOverlappedCommit(name: String, receipt: [String: Any]?) async throws {
         guard !UIAccessibility.isReduceMotionEnabled,
               let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
                 .first(where: { $0.activationState == .foregroundActive }) else {
@@ -10130,13 +10196,18 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         }
 
         var rejectedSequences: [Int] = []
+        var cancelledSequences: [Int] = []
+        let commitReply = AsyncStream<Void>.makeStream()
+        defer { commitReply.continuation.finish() }
         coordinator.callAsyncJSOverrideForTesting = { body, args in
             if body.contains("manabiCommitNativeChainedTurn") {
                 XCTAssertEqual(args["targetPage"] as? Int, 1)
                 if let seq = args["seq"] as? Int { rejectedSequences.append(seq) }
-                return [
-                    "ok": true, "committed": false, "moved": false, "reason": "paintSuperseded",
-                ]
+                for await _ in commitReply.stream { break }
+                return receipt
+            }
+            if body.contains("manabiCompleteNativeSlideTurn(seq, false)"), let seq = args["seq"] as? Int {
+                cancelledSequences.append(seq)
             }
             return ["ok": true]
         }
@@ -10162,19 +10233,36 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertFalse(coordinator.hasCommitPipelineWorkForTesting)
         coordinator.advanceCompositorSettleForTesting(remainingMs: 30)
         XCTAssertTrue(coordinator.hasCommitPipelineWorkForTesting)
+        // Page 1 still matches the old live state, so matching page metrics
+        // cannot authorize follow-up input after the overlapping commit fails.
+        coordinator.handleMessage([
+            "action": "begin", "seq": 90, "sectionIndex": 0, "page": 1, "targetPage": 2, "totalPages": 10,
+            "direction": 1, "reading": "ltr", "kind": "sameSection", "isTouch": false, "progress": 0.2,
+        ], webView: web)
+        commitReply.continuation.finish()
         let deadline = ContinuousClock.now + .seconds(2)
         while coordinator.hasCommitPipelineWorkForTesting && ContinuousClock.now < deadline {
             await Task.yield()
         }
-        XCTAssertFalse(coordinator.hasCommitPipelineWorkForTesting)
-        XCTAssertEqual(rejectedSequences, [reversal])
-        XCTAssertTrue(coordinator.isPendingStateSyncAfterActiveSessionForTesting)
+        XCTAssertFalse(coordinator.hasCommitPipelineWorkForTesting, name)
+        XCTAssertEqual(rejectedSequences, [reversal], name)
+        XCTAssertTrue(coordinator.isPendingStateSyncAfterActiveSessionForTesting, name)
         XCTAssertEqual(coordinator.knownStatePageIndexForTesting, 1)
         XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 1)
-        XCTAssertFalse(
-            coordinator.canStartNativeChainedSlideNow(),
-            "Must not allow chaining off a session whose JS commit was rejected, even when knownState.pageIndex == session.targetPage"
-        )
+        XCTAssertFalse(coordinator.canStartNativeChainedSlideNow(), name)
+        while cancelledSequences.isEmpty && ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+        XCTAssertEqual(cancelledSequences, [90], name)
+        coordinator.advanceCompositorSettleForTesting(remainingMs: -1)
+        XCTAssertNil(coordinator.activeSessionSeqForTesting, name)
+        XCTAssertTrue(coordinator.isPendingForceStateSyncHarvestForTesting, name)
+        if receipt?["ok"] as? Bool == true {
+            XCTAssertEqual(coordinator.knownStatePageIndexForTesting, 1, name)
+        } else {
+            XCTAssertNil(coordinator.knownStatePageIndexForTesting, name)
+            XCTAssertFalse(coordinator.canStartNativeIdleSlideNow(), name)
+        }
     }
 #endif
 }

@@ -4453,7 +4453,7 @@ final class EBookNativeSlideCoordinator {
         scheduleSafetyTimeout(seq: coveringSession.seq, nanoseconds: Self.commitSafetyTimeoutNanoseconds)
     }
 
-    /// Returns `true` when JS rejected a same-section turn (`ok: true, committed: false, moved: false`).
+    /// Returns `true` when a same-section turn failed or JS declined to commit it.
     @discardableResult
     private func applyJSCommitResult(
         _ result: [String: Any]?,
@@ -4486,7 +4486,7 @@ final class EBookNativeSlideCoordinator {
             return false
         }
 
-        if kind == .sameSection, ok, !moved, (result?["committed"] as? Bool) == false {
+        if kind == .sameSection, !ok || (!moved && (result?["committed"] as? Bool) == false) {
             // A rejected turn no longer owns the page. Clear any prior chained
             // highlight transition so cover lift cannot replay a stale reveal,
             // and reconcile through the live state path after the chain ends.
@@ -4499,6 +4499,9 @@ final class EBookNativeSlideCoordinator {
                 invalidation.requestPurge(clearKnownState: true)
                 if pendingChainedCommit?.sectionIndex == currentSection { pendingChainedCommit = nil }
                 drainPendingPurgeIfIdle()
+            } else if !ok, shouldUpdateRingBuffer {
+                // A failed bridge call may have moved the WebView before it lost its reply.
+                invalidation.requestPurge(clearKnownState: true)
             }
             return true
         }
