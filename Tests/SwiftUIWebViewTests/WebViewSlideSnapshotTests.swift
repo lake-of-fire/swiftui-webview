@@ -1277,6 +1277,13 @@ final class WebViewSlideSnapshotTests: XCTestCase {
 #if os(iOS)
 #if DEBUG
     private final class StubZoomScrollView: UIScrollView {
+        var snapshotViewOverride: ((Bool) -> UIView?)?
+
+        override func snapshotView(afterScreenUpdates afterUpdates: Bool) -> UIView? {
+            if let snapshotViewOverride { return snapshotViewOverride(afterUpdates) }
+            return super.snapshotView(afterScreenUpdates: afterUpdates)
+        }
+
         var stubZoomScale: CGFloat = 1.0
         override var zoomScale: CGFloat {
             get { stubZoomScale }
@@ -3930,7 +3937,17 @@ final class WebViewSlideSnapshotTests: XCTestCase {
 
         let page4Snapshot = UIView(frame: web.bounds)
         var snapshotCount = 0
+        // The live WebView can still be shifted by parallax. Only its scroll
+        // viewport is a centered source for the frozen cover.
         host.slideWebView.snapshotViewOverride = { _ in
+            XCTFail("A live chain must not snapshot the shifted outer WebView")
+            return nil
+        }
+        host.slideWebView.setStubZoomScale(1)
+        let viewport = try XCTUnwrap(web.scrollView as? StubZoomScrollView)
+        viewport.frame = web.bounds
+        viewport.snapshotViewOverride = { afterUpdates in
+            XCTAssertFalse(afterUpdates)
             snapshotCount += 1
             return snapshotCount == 1 ? page4Snapshot : nil
         }
@@ -7313,7 +7330,21 @@ final class WebViewSlideSnapshotTests: XCTestCase {
                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
                 context.draw(sample, in: CGRect(x: 0, y: 0, width: 1, height: 1))
             }
-            XCTAssertGreaterThan(Int(pixel[nativeOnly ? 1 : 0]) - Int(pixel[nativeOnly ? 0 : 1]), 100, "Stale page \(page)")
+            let contrast = Int(pixel[nativeOnly ? 1 : 0]) - Int(pixel[nativeOnly ? 0 : 1])
+            if contrast <= 100 {
+                let capture = XCTAttachment(image: image)
+                capture.name = "Reverse page \(page) expected \(color)"
+                capture.lifetime = .keepAlways
+                add(capture)
+                let viewport = try await web.evaluateJavaScript("""
+                    JSON.stringify({marker: document.querySelector('div').getBoundingClientRect(),
+                        width: innerWidth, height: innerHeight, x: scrollX, y: scrollY,
+                        offset: visualViewport.offsetLeft, scale: visualViewport.scale})
+                    """)
+                XCTFail("Reverse page \(page) expected \(color), got \(pixel), size \(frame.width)x\(frame.height), "
+                    + "bounds \(web.bounds), offset \(web.scrollView.contentOffset), "
+                    + "insets \(web.scrollView.adjustedContentInset), viewport \(viewport ?? "unknown")")
+            }
             overlay.updateNeighborImage(image, direction: -1)
             for step in 1...6 {
                 overlay.updatePose(progress: Double(step) / 8, direction: -1, reading: .ltr, kind: .sameSection)
