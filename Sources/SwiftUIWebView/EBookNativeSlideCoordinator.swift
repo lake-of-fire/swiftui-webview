@@ -537,40 +537,10 @@ final class EBookNativeSlideCoordinator {
 #endif
     private var isSlideTransitionActivePublished = false
     private var chromeLabelsAnchor: (chrome: EBookSlideChromeLabels, sectionIndex: Int, pageIndex: Int)?
-    private struct PageReadState {
-        let isRead: Bool
-        let canUnmark: Bool
-
-        init(isRead: Bool, canUnmark: Bool) {
-            self.isRead = isRead
-            self.canUnmark = isRead && canUnmark
-        }
-
-        init?(peek: [String: Any]?, undoSequence: UInt64) {
-            guard let isRead = peek?["pageIsRead"] as? Bool else { return nil }
-            self.init(isRead: isRead, canUnmark: peek?["pageCanUnmark"] as? Bool == true
-                && undoSequence != 0 && (peek?["pageUndoSequence"] as? NSNumber)?.uint64Value == undoSequence)
-        }
-    }
-
-    // Capture the eligibility sequence with its page. A later retirement
-    // must win even if the pixels survive a tracking signature change.
-    private struct PageReadSample {
-        let state: PageReadState
-        let undoSequence: UInt64
-
-        init?(_ payload: [String: Any]) {
-            guard let isRead = payload["currentPageIsRead"] as? Bool else { return nil }
-            undoSequence = (payload["pageUndoSequence"] as? NSNumber)?.uint64Value ?? 0
-            state = PageReadState(isRead: isRead,
-                canUnmark: undoSequence != 0 && payload["currentPageCanUnmark"] as? Bool == true)
-        }
-    }
-
-    private var pageUndoSequence: UInt64 = 0
-    private var pageReadStatesByPage: [Int: PageReadState] = [:]
-    private var pageReadStatesContext: EBookSlideSnapshotContext?
-    private var pageReadStatesTrackingSignature: String = ""
+    private typealias PageReadState = EBookSlideReadCache.PageReadState
+    private typealias PageReadSample = EBookSlideReadCache.PageReadSample
+    private var pageReads = EBookSlideReadCache()
+    private var pageUndoSequence: UInt64 { pageReads.undoSequence }
     private let notificationCenter: NotificationCenter
     nonisolated(unsafe) private var notificationTokens: [NSObjectProtocol] = []
 
@@ -596,13 +566,8 @@ final class EBookNativeSlideCoordinator {
         trackingSignature: String?
     ) {
         guard let context else { return }
-        let normalizedSignature = trackingSignature ?? knownState?.trackingSignature ?? ""
-        if pageReadStatesContext != context || pageReadStatesTrackingSignature != normalizedSignature {
-            pageReadStatesByPage.removeAll(keepingCapacity: true)
-            pageReadStatesContext = context
-            pageReadStatesTrackingSignature = normalizedSignature
-        }
-        pageReadStatesByPage[pageIndex] = state
+        pageReads.record(state, page: pageIndex, context: context,
+                         signature: trackingSignature ?? knownState?.trackingSignature ?? "")
     }
 
     private func cachedPageReadState(
@@ -610,12 +575,8 @@ final class EBookNativeSlideCoordinator {
         context: EBookSlideSnapshotContext?,
         trackingSignature: String?
     ) -> PageReadState? {
-        guard let context, pageReadStatesContext == context else { return nil }
-        let normalizedSignature = trackingSignature ?? knownState?.trackingSignature ?? ""
-        if !normalizedSignature.isEmpty && pageReadStatesTrackingSignature != normalizedSignature {
-            return nil
-        }
-        return pageReadStatesByPage[pageIndex]
+        pageReads.state(for: pageIndex, context: context,
+                        signature: trackingSignature ?? knownState?.trackingSignature ?? "")
     }
 
     private func recordCurrentPageReadState(
@@ -627,24 +588,20 @@ final class EBookNativeSlideCoordinator {
     ) {
         guard let sample else { return }
         // A confirmed read marker survives retirement of its Undo offer.
-        let cached = pageReadStatesContext == context ? pageReadStatesByPage[pageIndex]?.isRead : nil
+        let cached = pageReads.pages(in: context)[pageIndex]?.isRead
         if let previous = previousIsRead ?? cached, previous != sample.state.isRead,
            let removed = ringBuffer.removeEntry(forPage: pageIndex) {
             cancelDisplayPreparationTasks(for: [removed])
         }
-        recordPageReadState(
-            PageReadState(isRead: sample.state.isRead,
-                          canUnmark: sample.state.canUnmark && sample.undoSequence == pageUndoSequence),
-            forPage: pageIndex,
-            context: context,
-            trackingSignature: trackingSignature
-        )
+        let state = PageReadState(isRead: sample.state.isRead,
+                                  canUnmark: sample.state.canUnmark && sample.undoSequence == pageUndoSequence)
+        pageReads.record(state, page: pageIndex, context: context, signature: trackingSignature, confirmed: true)
     }
 
     private func applyTrackingUpdate(_ update: DeferredTrackingUpdate) {
         // Reuse can drop unproven page metadata while leaving the old image
         // available as a fallback. Compare each new sample to its original state.
-        let previous = pageReadStatesContext == update.context ? pageReadStatesByPage : [:]
+        let previous = pageReads.pages(in: update.context)
         retainTrackingSnapshots(update.reuse, context: update.context, trackingSignature: update.signature)
         for (page, sample) in update.samples {
             recordCurrentPageReadState(sample, pageIndex: page, context: update.context,
@@ -661,10 +618,7 @@ final class EBookNativeSlideCoordinator {
         let retained = ringBuffer.retainTrackingSnapshots(
             context: context, from: reuse.from, to: trackingSignature, proofTokens: reuse.tokens
         )
-        if pageReadStatesContext == context, pageReadStatesTrackingSignature == reuse.from {
-            pageReadStatesByPage = pageReadStatesByPage.filter { retained.contains($0.key) }
-            pageReadStatesTrackingSignature = trackingSignature
-        }
+        pageReads.retain(retained, context: context, from: reuse.from, to: trackingSignature)
     }
 
     private func updateNeighborMarkReadLabelIfNeeded(
@@ -1210,9 +1164,7 @@ final class EBookNativeSlideCoordinator {
         harvestTurnCadence = HarvestTurnCadence()
         cancelDisplayPreparationTasks()
         ringBuffer.purgeAll()
-        pageReadStatesByPage.removeAll(keepingCapacity: false)
-        pageReadStatesContext = nil
-        pageReadStatesTrackingSignature = ""
+        pageReads.purgePages()
     }
 
     func teardown() {
@@ -1266,7 +1218,7 @@ final class EBookNativeSlideCoordinator {
         activeSession = nil
         knownState = nil
         chromeLabelsAnchor = nil
-        pageUndoSequence = 0
+        pageReads = EBookSlideReadCache()
         purgeRingBuffer()
         overlayView.resetAndHide()
         setSlideTransitionActivePublished(false)
@@ -1471,6 +1423,23 @@ final class EBookNativeSlideCoordinator {
                     scheduleIdleHarvest()
                 }
             }
+        case "pageUndoOffered":
+            // Highlight hydration withheld stateReady. Accept only metadata for
+            // our exact visible layout, without scheduling or certifying pixels.
+            guard host?.webView === webView, let state = knownState,
+                  let sample = PageReadSample(body), pageReads.acceptsOffer(sample),
+                  body["packageURL"] as? String == state.context.packageURL,
+                  body["presentationSignature"] as? String == state.context.presentationSignature,
+                  (body["sectionIndex"] as? NSNumber)?.intValue == state.context.sectionIndex,
+                  (body["totalPages"] as? NSNumber)?.intValue == state.context.totalPages,
+                  (body["pageIndex"] as? NSNumber)?.intValue == state.pageIndex else { return }
+            stateReadyRevision &+= 1
+            updatePageUndoSequence(sample.undoSequence)
+            recordCurrentPageReadState(sample, pageIndex: state.pageIndex, context: state.context,
+                                       trackingSignature: state.trackingSignature)
+            if invalidation.tracking?.context == state.context {
+                invalidation.tracking?.samples[state.pageIndex] = sample
+            }
         case "pageUndoRetired":
             guard host?.webView === webView, pageUndoSequence != 0,
                   let packageURL = body["packageURL"] as? String, packageURL == knownState?.context.packageURL,
@@ -1504,10 +1473,7 @@ final class EBookNativeSlideCoordinator {
             chromeLabelsAnchor?.chrome.retireMarkReadUndo()
             overlayView.retireMarkReadUndoAppearance()
         }
-        pageUndoSequence = sequence
-        pageReadStatesByPage = pageReadStatesByPage.mapValues {
-            PageReadState(isRead: $0.isRead, canUnmark: false)
-        }
+        pageReads.setUndoSequence(sequence)
     }
 
     private func handleStateReady(_ body: [String: Any], webView: EnhancedWKWebView) {
@@ -1566,7 +1532,7 @@ final class EBookNativeSlideCoordinator {
             invalidation.requiresStateSync = false
             invalidation.tracking = nil
             pendingForceStateSyncHarvest = false
-            let previousIsRead = pageReadStatesContext == context ? pageReadStatesByPage[pageIndex]?.isRead : nil
+            let previousIsRead = pageReads.pages(in: context)[pageIndex]?.isRead
             retainTrackingSnapshots(trackingReuse, context: context, trackingSignature: trackingSignature)
             if let previous = knownState {
                 if previous.context == context {

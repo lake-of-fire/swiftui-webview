@@ -192,10 +192,7 @@ internal final class SlideSheetLayerView: UIView {
             }
             if normalized.showsMarkReadButton {
                 let face = EBookMarkReadFace(
-                    isRead: normalized.markReadIsRead,
-                    canUnmark: normalized.markReadCanUnmark,
-                    navigationHidden: normalized.markReadNavHidden,
-                    isCommandPending: normalized.markReadCommandPending
+                    state: normalized.markReadState, navigationHidden: normalized.markReadNavHidden
                 )
                 let root = SlideMarkReadRoot(face: face)
                 if let markReadHost {

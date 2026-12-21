@@ -1,5 +1,98 @@
 import Foundation
 
+/// Painted cards follow the tracking signature. A live Undo offer is
+/// independent of paint, but only for its verified page, layout and receipt.
+struct EBookSlideReadCache {
+    struct PageReadState {
+        let isRead: Bool
+        let canUnmark: Bool
+
+        init(isRead: Bool, canUnmark: Bool) {
+            self.isRead = isRead
+            self.canUnmark = isRead && canUnmark
+        }
+
+        init?(peek: [String: Any]?, undoSequence: UInt64) {
+            guard let isRead = peek?["pageIsRead"] as? Bool else { return nil }
+            self.init(isRead: isRead, canUnmark: peek?["pageCanUnmark"] as? Bool == true
+                && undoSequence != 0 && (peek?["pageUndoSequence"] as? NSNumber)?.uint64Value == undoSequence)
+        }
+    }
+
+    // Capture the eligibility sequence with its page. A later retirement
+    // must win even if the pixels survive a tracking signature change.
+    struct PageReadSample {
+        let state: PageReadState
+        let undoSequence: UInt64
+
+        init?(_ payload: [String: Any]) {
+            guard let isRead = payload["currentPageIsRead"] as? Bool else { return nil }
+            undoSequence = (payload["pageUndoSequence"] as? NSNumber)?.uint64Value ?? 0
+            state = PageReadState(isRead: isRead,
+                canUnmark: undoSequence != 0 && payload["currentPageCanUnmark"] as? Bool == true)
+        }
+    }
+
+    private(set) var undoSequence: UInt64 = 0
+    private var retiredThrough: UInt64 = 0
+    private var confirmedUndoPage: Int?
+    private var context: EBookSlideSnapshotContext?
+    private var signature = ""
+    private var states: [Int: PageReadState] = [:]
+
+    mutating func purgePages() {
+        states.removeAll()
+        confirmedUndoPage = nil
+        context = nil
+        signature = ""
+    }
+
+    mutating func setUndoSequence(_ sequence: UInt64) {
+        guard sequence != undoSequence else { return }
+        retiredThrough = max(retiredThrough, undoSequence)
+        undoSequence = sequence
+        confirmedUndoPage = nil
+        states = states.mapValues { PageReadState(isRead: $0.isRead, canUnmark: false) }
+    }
+
+    func acceptsOffer(_ sample: PageReadSample) -> Bool {
+        sample.state.canUnmark && sample.undoSequence > retiredThrough && sample.undoSequence >= undoSequence
+    }
+
+    func pages(in context: EBookSlideSnapshotContext) -> [Int: PageReadState] {
+        self.context == context ? states : [:]
+    }
+
+    func state(for page: Int, context: EBookSlideSnapshotContext?, signature: String) -> PageReadState? {
+        guard let context, self.context == context,
+              signature.isEmpty || self.signature == signature || page == confirmedUndoPage else { return nil }
+        return states[page]
+    }
+
+    mutating func retain(_ pages: Set<Int>, context: EBookSlideSnapshotContext, from: String, to: String) {
+        guard self.context == context, signature == from else { return }
+        states = states.filter { pages.contains($0.key) || $0.key == confirmedUndoPage }
+        signature = to
+    }
+
+    mutating func record(_ state: PageReadState, page: Int, context: EBookSlideSnapshotContext,
+                         signature: String, confirmed: Bool = false) {
+        if self.context != context {
+            purgePages()
+            self.context = context
+        } else if self.signature != signature {
+            states = states.filter { $0.key == confirmedUndoPage }
+        }
+        self.signature = signature
+        if confirmed && state.canUnmark && undoSequence != 0 {
+            confirmedUndoPage = page
+        } else if confirmedUndoPage == page && !state.canUnmark {
+            confirmedUndoPage = nil
+        }
+        states[page] = state
+    }
+}
+
 public struct EBookSlideSheetLabels: Equatable, Sendable {
     public let topPrimaryText: String
     public let topSecondaryText: String
@@ -9,7 +102,15 @@ public struct EBookSlideSheetLabels: Equatable, Sendable {
     public let showsMarkReadButton: Bool
     public let markReadIsRead: Bool
     public private(set) var markReadCanUnmark: Bool
-    public let markReadCommandPending: Bool
+    // Cached read and eligibility bits can change while an action is in
+    // flight. Capture the pressed direction once, independently of those bits.
+    fileprivate var pendingMarkReadState: EBookMarkReadState?
+    public var markReadCommandPending: Bool { pendingMarkReadState != nil }
+    var markReadState: EBookMarkReadState {
+        pendingMarkReadState ?? EBookMarkReadState(
+            isRead: markReadIsRead, canUnmark: markReadCanUnmark, commandPending: false
+        )
+    }
     public let markReadNavHidden: Bool
     public let markReadBottomPadding: CGFloat
     public let isDarkMode: Bool
@@ -36,7 +137,9 @@ public struct EBookSlideSheetLabels: Equatable, Sendable {
         self.showsMarkReadButton = showsMarkReadButton
         self.markReadIsRead = markReadIsRead
         self.markReadCanUnmark = markReadIsRead && markReadCanUnmark
-        self.markReadCommandPending = markReadCommandPending
+        self.pendingMarkReadState = markReadCommandPending
+            ? EBookMarkReadState(isRead: markReadIsRead, canUnmark: markReadCanUnmark, commandPending: true)
+            : nil
         self.markReadNavHidden = markReadNavHidden
         self.markReadBottomPadding = markReadBottomPadding.isFinite ? max(0, markReadBottomPadding) : 27
         self.isDarkMode = isDarkMode
@@ -72,7 +175,8 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
     public let hidesMarkReadWhenNavHidden: Bool
     public let currentPageIsRead: Bool
     public private(set) var currentPageCanUnmark: Bool
-    public let currentPageMarkReadCommandPending: Bool
+    private let pendingMarkReadState: EBookMarkReadState?
+    public var currentPageMarkReadCommandPending: Bool { pendingMarkReadState != nil }
     public let liveNavigationHidden: Bool?
     public let markReadBottomPadding: CGFloat
     public let isDarkMode: Bool
@@ -117,7 +221,9 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
         self.hidesMarkReadWhenNavHidden = hidesMarkReadWhenNavHidden
         self.currentPageIsRead = currentPageIsRead
         self.currentPageCanUnmark = currentPageIsRead && currentPageCanUnmark
-        self.currentPageMarkReadCommandPending = currentPageMarkReadCommandPending
+        self.pendingMarkReadState = currentPageMarkReadCommandPending
+            ? EBookMarkReadState(isRead: currentPageIsRead, canUnmark: currentPageCanUnmark, commandPending: true)
+            : nil
         self.liveNavigationHidden = liveNavigationHidden
         self.markReadBottomPadding = markReadBottomPadding.isFinite ? max(0, markReadBottomPadding) : 27
         self.isDarkMode = isDarkMode
@@ -239,7 +345,7 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
         }()
         let topPrimary = usesPhoneTopLayout && showTop ? bookTitleLabel : resolvedPagesLeft
         let topSecondary = usesPhoneTopLayout ? resolvedPagesLeft : ""
-        return EBookSlideSheetLabels(
+        var labels = EBookSlideSheetLabels(
             topPrimaryText: topPrimary,
             topSecondaryText: topSecondary,
             bottomPercentText: resolvedPercent,
@@ -248,10 +354,11 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
             showsMarkReadButton: resolvedMarkRead.visible,
             markReadIsRead: resolvedMarkRead.isRead,
             markReadCanUnmark: canUnmark,
-            markReadCommandPending: isLiveAnchor && currentPageMarkReadCommandPending,
             markReadNavHidden: resolvedMarkReadNavHidden,
             markReadBottomPadding: markReadBottomPadding,
             isDarkMode: isDarkMode
         )
+        if isLiveAnchor { labels.pendingMarkReadState = pendingMarkReadState }
+        return labels
     }
 }

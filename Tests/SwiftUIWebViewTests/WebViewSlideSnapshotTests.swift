@@ -6607,6 +6607,50 @@ final class WebViewSlideSnapshotTests: XCTestCase {
     }
 
     @MainActor
+    func testOutgoingCardKeepsThePressedCommandAcrossPublicationAndUndoRetirement() {
+        let sheet = SlideSheetLayerView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        for undo in [false, true] {
+            let expected: EBookMarkReadState = undo ? .undoing : .marking
+            for hidden in [false, true] {
+                var chrome = EBookSlideChromeLabels(bookTitleLabel: "Book", pagesLeftLabel: "",
+                    showsTopLabels: !hidden, showsPagesLeft: false, allowsTopLabelsWhenNavVisible: true,
+                    usesPhoneTopLayout: true, bottomPercentText: "30%", currentPageNumber: 4,
+                    totalBookPages: 11, topInset: 20, bottomPadding: 73, showsMarkReadButton: true,
+                    currentPageIsRead: undo, currentPageCanUnmark: undo,
+                    currentPageMarkReadCommandPending: true, liveNavigationHidden: hidden)
+
+                // The page sample can report the new read bit before the command
+                // finishes. A reverse turn can also reuse that exact same page.
+                func resolve(chained: Bool = false) -> EBookSlideSheetLabels {
+                    chrome.resolvedLabels(forPage: 3, sourcePage: 3, sectionIndex: 0,
+                        totalSectionPages: 10, hasNextSection: true, navHidden: hidden,
+                        kind: .sameSection, isCurrentSheet: true,
+                        pageIsReadOverride: !undo, pageCanUnmarkOverride: !undo,
+                        isChainedContinuation: chained)
+                }
+                sheet.applyLabels(resolve())
+                XCTAssertEqual(sheet.markReadFace?.state, expected)
+                XCTAssertEqual(sheet.markReadFace?.diameter, hidden ? 37 : 43)
+                sheet.applyLabels(resolve(chained: true))
+                XCTAssertEqual(sheet.markReadFace?.state, undo ? .unread : .undoable)
+
+                // A capability retiring during a drag changes admission, never
+                // the intent of the command already animating on the sheet.
+                var active = chrome.resolvedLabels(forPage: 3, sourcePage: 3, sectionIndex: 0,
+                    totalSectionPages: 10, hasNextSection: true, navHidden: hidden,
+                    kind: .sameSection, isCurrentSheet: true)
+                active.retireMarkReadUndo()
+                chrome.retireMarkReadUndo()
+                XCTAssertFalse(active.markReadCanUnmark)
+                sheet.applyLabels(active)
+                XCTAssertEqual(sheet.markReadFace?.state, expected)
+                sheet.applyLabels(resolve())
+                XCTAssertEqual(sheet.markReadFace?.state, expected)
+            }
+        }
+    }
+
+    @MainActor
     func testRenderedReadCircleStaysCenteredOverHomeIndicator() throws {
         guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
             .first(where: { $0.activationState == .foregroundActive }) else {
@@ -6720,7 +6764,34 @@ final class WebViewSlideSnapshotTests: XCTestCase {
     }
 
     @MainActor
-    private func checkReverseUndo(changedTracking: Bool, retireBeforeCommit: Bool = false, wasUnread: Bool = false) {
+    func testUndoWhileHydratingReachesFirstAndReverseCardsWithoutPromotingStalePixels() {
+        checkReverseUndo(changedTracking: true, hydrationBlocked: true)
+    }
+
+    func testHydrationOfferCannotOutliveItsReceiptOrMoveToAnotherLayout() throws {
+        var cache = EBookSlideReadCache()
+        let context = EBookSlideSnapshotContext(packageURL: "ebook://cache", sectionIndex: 1,
+            totalPages: 8, presentationSignature: "light", viewportSize: CGSize(width: 390, height: 844))
+        let sample = try XCTUnwrap(EBookSlideReadCache.PageReadSample([
+            "currentPageIsRead": true, "currentPageCanUnmark": true, "pageUndoSequence": 8
+        ]))
+        XCTAssertTrue(cache.acceptsOffer(sample))
+        cache.setUndoSequence(8)
+        cache.record(sample.state, page: 3, context: context, signature: "before", confirmed: true)
+        cache.record(.init(isRead: false, canUnmark: false), page: 4, context: context, signature: "after")
+        XCTAssertEqual(cache.state(for: 3, context: context, signature: "after")?.canUnmark, true)
+        XCTAssertNil(cache.state(for: 3, context: context.withSection(sectionIndex: 2, totalPages: 8), signature: "after"))
+        cache.setUndoSequence(0)
+        XCTAssertFalse(cache.acceptsOffer(sample))
+        XCTAssertEqual(cache.state(for: 3, context: context, signature: "after")?.canUnmark, false)
+        cache.setUndoSequence(9)
+        XCTAssertFalse(cache.acceptsOffer(sample))
+        XCTAssertNil(cache.state(for: 3, context: context, signature: "newer"))
+    }
+
+    @MainActor
+    private func checkReverseUndo(changedTracking: Bool, retireBeforeCommit: Bool = false,
+                                  wasUnread: Bool = false, hydrationBlocked: Bool = false) {
         let host = MockSlideHost()
         host.slideChromeLabels = EBookSlideChromeLabels(bookTitleLabel: "Book", pagesLeftLabel: "",
             showsTopLabels: false, showsPagesLeft: false, allowsTopLabelsWhenNavVisible: true,
@@ -6753,9 +6824,25 @@ final class WebViewSlideSnapshotTests: XCTestCase {
                 "totalPages": 10, "isTouch": false, "progress": 0.2,
             ], webView: host.webView)
         }
+        if hydrationBlocked {
+            var offer = state
+            offer["action"] = "pageUndoOffered"
+            offer["pageUndoSequence"] = 10
+            offer["currentPageCanUnmark"] = true
+            // A stale context must not even advance the accepted receipt.
+            for (key, value) in [("sectionIndex", 2 as Any), ("pageIndex", 4), ("totalPages", 11),
+                                 ("packageURL", "ebook://other"), ("presentationSignature", "dark")] {
+                var stale = offer
+                stale[key] = value
+                stale["pageUndoSequence"] = 11
+                coordinator.handleMessage(stale, webView: host.webView)
+            }
+            coordinator.handleMessage(offer, webView: host.webView)
+            XCTAssertEqual(coordinator.knownStateTrackingSignatureForTesting, "sig-1")
+        }
         begin(77, from: 3, to: 4)
         XCTAssertEqual(overlay.overSheetView.markReadFace?.isRead, !wasUnread)
-        if !wasUnread { XCTAssertEqual(overlay.overSheetView.markReadFace?.diameter, 23) }
+        if !wasUnread { XCTAssertEqual(overlay.overSheetView.markReadFace?.diameter, hydrationBlocked ? 43 : 23) }
         state["currentPageIsRead"] = true
         state["currentPageCanUnmark"] = true
         state["pageUndoSequence"] = 10
@@ -6764,7 +6851,9 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             state["trackingSignature"] = signature
             state["trackingReuse"] = ["from": "sig-1", "tokens": wasUnread ? [4] : [3, 4]]
         }
-        coordinator.handleMessage(state, webView: host.webView)
+        if !hydrationBlocked {
+            coordinator.handleMessage(state, webView: host.webView)
+        }
         if retireBeforeCommit {
             coordinator.handleMessage(["action": "pageUndoRetired", "packageURL": context.packageURL,
                                        "pageUndoSequence": 10], webView: host.webView)

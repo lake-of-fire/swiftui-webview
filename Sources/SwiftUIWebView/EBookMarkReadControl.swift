@@ -62,7 +62,12 @@ public struct EBookMarkReadFace: View {
     @Environment(\.colorScheme) private var colorScheme
 
     public init(isRead: Bool, canUnmark: Bool = false, navigationHidden: Bool, isCommandPending: Bool = false) {
-        self.state = EBookMarkReadState(isRead: isRead, canUnmark: canUnmark, commandPending: isCommandPending)
+        self.init(state: EBookMarkReadState(isRead: isRead, canUnmark: canUnmark, commandPending: isCommandPending),
+                  navigationHidden: navigationHidden)
+    }
+
+    init(state: EBookMarkReadState, navigationHidden: Bool) {
+        self.state = state
         self.navigationHidden = navigationHidden
     }
 
