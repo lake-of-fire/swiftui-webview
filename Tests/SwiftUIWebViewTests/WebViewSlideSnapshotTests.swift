@@ -6774,6 +6774,11 @@ final class WebViewSlideSnapshotTests: XCTestCase {
     }
 
     @MainActor
+    func testUndoRetiredBeforeHydratingTurnCommitsKeepsCompactReadOnReverse() {
+        checkReverseUndo(changedTracking: true, retirement: .beforeCommit, hydrationBlocked: true)
+    }
+
+    @MainActor
     func testHydratingOfferDropsTheUnreadImageBeforeAdvance() {
         checkReverseUndo(changedTracking: true, wasUnread: true, hydrationBlocked: true)
     }
@@ -6787,8 +6792,12 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         ]))
         XCTAssertTrue(cache.acceptsOffer(sample))
         cache.setUndoSequence(8)
-        cache.record(sample.state, page: 3, context: context, signature: "before", confirmed: true)
-        cache.record(.init(isRead: false, canUnmark: false), page: 4, context: context, signature: "after")
+        cache.record(sample.state, page: 3, context: context, signature: "before", source: .offerBeforePaint)
+        cache.record(.init(isRead: false, canUnmark: false), page: 4, context: context, signature: "before")
+        cache.commitTrackingSignature("after", context: context)
+        XCTAssertNil(cache.state(for: 4, context: context, signature: "after"))
+        cache.retain([4], context: context, from: "before", to: "after")
+        XCTAssertEqual(cache.state(for: 4, context: context, signature: "after")?.isRead, false)
         XCTAssertEqual(cache.state(for: 3, context: context, signature: "after")?.canUnmark, true)
         XCTAssertNil(cache.state(for: 3, context: context.withSection(sectionIndex: 2, totalPages: 8), signature: "after"))
         cache.setUndoSequence(0)

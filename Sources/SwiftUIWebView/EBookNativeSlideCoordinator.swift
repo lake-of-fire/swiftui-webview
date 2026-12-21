@@ -584,28 +584,31 @@ final class EBookNativeSlideCoordinator {
         pageIndex: Int,
         context: EBookSlideSnapshotContext,
         trackingSignature: String,
-        previousIsRead: Bool? = nil
+        previousIsRead: Bool? = nil,
+        source: EBookSlideReadCache.Source = .publication
     ) {
         guard let sample else { return }
         // A confirmed read marker survives retirement of its Undo offer.
-        let cached = pageReads.pages(in: context)[pageIndex]?.isRead
+        let cached = pageReads.lastReadBit(for: pageIndex, context: context)
         if let previous = previousIsRead ?? cached, previous != sample.state.isRead,
            let removed = ringBuffer.removeEntry(forPage: pageIndex) {
             cancelDisplayPreparationTasks(for: [removed])
         }
         let state = PageReadState(isRead: sample.state.isRead,
                                   canUnmark: sample.state.canUnmark && sample.undoSequence == pageUndoSequence)
-        pageReads.record(state, page: pageIndex, context: context, signature: trackingSignature, confirmed: true)
+        pageReads.record(state, page: pageIndex, context: context, signature: trackingSignature,
+                         source: source)
     }
 
     private func applyTrackingUpdate(_ update: DeferredTrackingUpdate) {
         // Reuse can drop unproven page metadata while leaving the old image
         // available as a fallback. Compare each new sample to its original state.
-        let previous = pageReads.pages(in: update.context)
+        let previous = pageReads
         retainTrackingSnapshots(update.reuse, context: update.context, trackingSignature: update.signature)
         for (page, sample) in update.samples {
             recordCurrentPageReadState(sample, pageIndex: page, context: update.context,
-                                       trackingSignature: update.signature, previousIsRead: previous[page]?.isRead)
+                                       trackingSignature: update.signature,
+                                       previousIsRead: previous.lastReadBit(for: page, context: update.context))
         }
     }
 
@@ -1436,7 +1439,7 @@ final class EBookNativeSlideCoordinator {
             stateReadyRevision &+= 1
             updatePageUndoSequence(sample.undoSequence)
             recordCurrentPageReadState(sample, pageIndex: state.pageIndex, context: state.context,
-                                       trackingSignature: state.trackingSignature)
+                                       trackingSignature: state.trackingSignature, source: .offerBeforePaint)
             if invalidation.tracking?.context == state.context {
                 invalidation.tracking?.samples[state.pageIndex] = sample
             }
@@ -1532,7 +1535,7 @@ final class EBookNativeSlideCoordinator {
             invalidation.requiresStateSync = false
             invalidation.tracking = nil
             pendingForceStateSyncHarvest = false
-            let previousIsRead = pageReads.pages(in: context)[pageIndex]?.isRead
+            let previousIsRead = pageReads.lastReadBit(for: pageIndex, context: context)
             retainTrackingSnapshots(trackingReuse, context: context, trackingSignature: trackingSignature)
             if let previous = knownState {
                 if previous.context == context {
@@ -4546,9 +4549,8 @@ final class EBookNativeSlideCoordinator {
             // An offer can arrive while hydration withholds stateReady. Carry
             // the confirmed read bit into the committed signature now, so
             // retiring Undo before a reverse drag leaves the compact Read face.
-            if let ctx = commitContext, let previous = knownState?.trackingSignature,
-               let reportedTrackingSignature, previous != reportedTrackingSignature {
-                pageReads.retain([], context: ctx, from: previous, to: reportedTrackingSignature)
+            if let ctx = commitContext, let reportedTrackingSignature {
+                pageReads.commitTrackingSignature(reportedTrackingSignature, context: ctx)
             }
             let landedPage = reportedPage ?? expectedTargetPage
             if moved, let ctx = commitContext {

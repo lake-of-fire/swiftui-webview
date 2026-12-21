@@ -35,14 +35,23 @@ struct EBookSlideReadCache {
 
     private(set) var undoSequence: UInt64 = 0
     private var retiredThrough: UInt64 = 0
-    private var confirmedUndoPage: Int?
+    enum Source { case snapshot, publication, offerBeforePaint }
+
+    // An offer may precede the paint signature of its Mark. Keep this single
+    // observation separate so a late tracking proof can still reuse other pages.
+    private struct ConfirmedRead {
+        let page: Int
+        let sequence: UInt64
+        var signature: String?
+    }
+    private var confirmedRead: ConfirmedRead?
     private var context: EBookSlideSnapshotContext?
     private var signature = ""
     private var states: [Int: PageReadState] = [:]
 
     mutating func purgePages() {
         states.removeAll()
-        confirmedUndoPage = nil
+        confirmedRead = nil
         context = nil
         signature = ""
     }
@@ -51,7 +60,7 @@ struct EBookSlideReadCache {
         guard sequence != undoSequence else { return }
         retiredThrough = max(retiredThrough, undoSequence)
         undoSequence = sequence
-        confirmedUndoPage = nil
+        if sequence != 0 { confirmedRead = nil }
         states = states.mapValues { PageReadState(isRead: $0.isRead, canUnmark: false) }
     }
 
@@ -59,35 +68,52 @@ struct EBookSlideReadCache {
         sample.state.canUnmark && sample.undoSequence > retiredThrough && sample.undoSequence >= undoSequence
     }
 
-    func pages(in context: EBookSlideSnapshotContext) -> [Int: PageReadState] {
-        self.context == context ? states : [:]
+    func lastReadBit(for page: Int, context: EBookSlideSnapshotContext) -> Bool? {
+        guard self.context == context else { return nil }
+        return confirmedRead?.page == page ? true : states[page]?.isRead
     }
 
     func state(for page: Int, context: EBookSlideSnapshotContext?, signature: String) -> PageReadState? {
-        guard let context, self.context == context,
-              signature.isEmpty || self.signature == signature || page == confirmedUndoPage else { return nil }
+        guard let context, self.context == context else { return nil }
+        if let read = confirmedRead, read.page == page,
+           read.sequence == undoSequence || read.signature == nil || read.signature == signature {
+            return PageReadState(isRead: true, canUnmark: read.sequence == undoSequence)
+        }
+        guard signature.isEmpty || self.signature == signature else { return nil }
         return states[page]
+    }
+
+    mutating func commitTrackingSignature(_ signature: String, context: EBookSlideSnapshotContext) {
+        guard self.context == context, let read = confirmedRead else { return }
+        if read.signature == nil || read.sequence == undoSequence {
+            confirmedRead?.signature = signature
+        } else if read.signature != signature {
+            confirmedRead = nil
+        }
     }
 
     mutating func retain(_ pages: Set<Int>, context: EBookSlideSnapshotContext, from: String, to: String) {
         guard self.context == context, signature == from else { return }
-        states = states.filter { pages.contains($0.key) || $0.key == confirmedUndoPage }
+        states = states.filter { pages.contains($0.key) }
         signature = to
+        commitTrackingSignature(to, context: context)
     }
 
     mutating func record(_ state: PageReadState, page: Int, context: EBookSlideSnapshotContext,
-                         signature: String, confirmed: Bool = false) {
+                         signature: String, source: Source = .snapshot) {
         if self.context != context {
             purgePages()
             self.context = context
         } else if self.signature != signature {
-            states = states.filter { $0.key == confirmedUndoPage }
+            states.removeAll(keepingCapacity: true)
+            commitTrackingSignature(signature, context: context)
         }
         self.signature = signature
-        if confirmed && state.canUnmark && undoSequence != 0 {
-            confirmedUndoPage = page
-        } else if confirmedUndoPage == page && !state.canUnmark {
-            confirmedUndoPage = nil
+        if source != .snapshot && state.canUnmark && undoSequence != 0 {
+            confirmedRead = ConfirmedRead(page: page, sequence: undoSequence,
+                                          signature: source == .offerBeforePaint ? nil : signature)
+        } else if confirmedRead?.page == page && !state.canUnmark {
+            confirmedRead = nil
         }
         states[page] = state
     }
