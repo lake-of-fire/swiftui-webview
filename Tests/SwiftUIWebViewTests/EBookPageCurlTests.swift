@@ -367,6 +367,55 @@ final class EBookPageCurlTests: XCTestCase {
         XCTAssertNil(overlay.curlSurface, "Collapsing overlay height must end the active curl surface")
     }
 
+    // Copy the control from each submission before presentation recycles the drawable.
+    // The page fixture has no green here. Measure the fill, allowing for different
+    // display scales, antialiasing and SF Symbol versions.
+    @MainActor
+    private func markReadCoverage(
+        on surface: EBookCurlSurface, control: CGRect, during draw: () -> Void
+    ) throws -> [Double] {
+        let layer = try XCTUnwrap(surface.layer as? CAMetalLayer)
+        guard !control.isEmpty, surface.bounds.contains(control) else {
+            XCTFail("Mark Read must lie inside the curl surface")
+            return []
+        }
+        layer.framebufferOnly = false
+        let size = surface.bounds.size
+        var captures = [(MTLCommandBuffer, MTLTexture)]()
+        surface.observeSubmission = { drawable, command in
+            let source = drawable.texture
+            let region = control.applying(CGAffineTransform(
+                scaleX: CGFloat(source.width) / size.width, y: CGFloat(source.height) / size.height
+            )).integral
+            let width = Int(region.width), height = Int(region.height)
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false
+            )
+            descriptor.storageMode = .shared
+            guard let copy = source.device.makeTexture(descriptor: descriptor),
+                  let blit = command.makeBlitCommandEncoder() else { return XCTFail("Could not capture curl artwork") }
+            blit.copy(from: source, sourceSlice: 0, sourceLevel: 0,
+                      sourceOrigin: MTLOriginMake(Int(region.minX), Int(region.minY), 0),
+                      sourceSize: MTLSizeMake(width, height, 1), to: copy,
+                      destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOriginMake(0, 0, 0))
+            blit.endEncoding()
+            captures.append((command, copy))
+        }
+        draw()
+        surface.observeSubmission = nil
+        return captures.map { command, texture in
+            command.waitUntilCompleted()
+            XCTAssertEqual(command.status, .completed, command.error?.localizedDescription ?? "")
+            var pixels = [SIMD4<UInt8>](repeating: .zero, count: texture.width * texture.height)
+            pixels.withUnsafeMutableBytes {
+                texture.getBytes($0.baseAddress!, bytesPerRow: texture.width * 4,
+                                 from: MTLRegionMake2D(0, 0, texture.width, texture.height), mipmapLevel: 0)
+            }
+            let green = pixels.filter { Int($0.y) > Int(max($0.x, $0.z)) + 16 }
+            return Double(green.count) / Double(pixels.count)
+        }
+    }
+
     @MainActor
     func testShortWindowCurlKeepsChromeAndRetiresUndoOnTheCorrectSheet() throws {
         guard MTLCreateSystemDefaultDevice() != nil, !UIAccessibility.isReduceMotionEnabled else {
@@ -374,6 +423,14 @@ final class EBookPageCurlTests: XCTestCase {
         }
         let image = PageCurlFixtures.page(dark: false, index: 0)
         let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 360, height: 160))
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: overlay.frame)
+        let host = UIViewController()
+        window.rootViewController = host
+        host.view.addSubview(overlay)
+        window.isHidden = false
+        defer { window.isHidden = true }
         overlay.curlEnabled = true
         let undo = EBookSlideSheetLabels(
             topPrimaryText: "Chapter 1", bottomPercentText: "45%", showsMarkReadButton: true,
@@ -390,11 +447,16 @@ final class EBookPageCurlTests: XCTestCase {
             let surface = try XCTUnwrap(overlay.curlSurface)
             XCTAssertTrue(surface.hasRenderedLabels)
             XCTAssertEqual(overlay.overSheetView.markReadFace?.state, .undoable)
-            var submissions = 0
-            surface.observeSubmission = { _, _ in submissions += 1 }
-            overlay.updatePose(progress: 0.4, direction: direction, reading: reading, kind: .sameSection)
-            overlay.retireMarkReadUndoAppearance()
-            XCTAssertEqual(submissions, 2)
+            let coverage = try markReadCoverage(on: surface, control: overlay.overSheetView.markReadContainerView.frame) {
+                // Keep the control on the flat front of the sheet for both turn directions.
+                overlay.updatePose(progress: direction > 0 ? 0.15 : 0.85, direction: direction,
+                                   reading: reading, kind: .sameSection)
+                overlay.retireMarkReadUndoAppearance()
+            }
+            XCTAssertEqual(coverage.count, 2)
+            let before = try XCTUnwrap(coverage.first), after = try XCTUnwrap(coverage.last)
+            XCTAssertGreaterThan(after, 0.08, "The compact Read check must still be visible")
+            XCTAssertGreaterThan(before, after * 1.5, "Retiring Undo must shrink the rendered green disc")
             XCTAssertEqual(overlay.overSheetView.markReadFace?.state, .read)
             XCTAssertEqual(overlay.underSheetView.markReadFace?.state, .unread)
             XCTAssertTrue(surface.hasRenderedLabels)
