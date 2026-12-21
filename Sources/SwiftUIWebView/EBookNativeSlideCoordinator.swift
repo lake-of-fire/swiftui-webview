@@ -4930,12 +4930,15 @@ final class EBookNativeSlideCoordinator {
 
     private func handleSafetyTimeout(seq: Int) {
         guard activeSession?.seq == seq else { return }
+#if os(iOS)
+        // Only UIKit touch captures can hold a committed turn for neighbor paint.
         if activeSession?.awaitingCommittedPaint == true {
             pendingTouchNeighborSnapshotTask?.cancel()
             pendingTouchNeighborSnapshotTask = nil
             finishNeighborPaintCapture(seq: seq)
             return
         }
+#endif
         clearCommitPipelineState()
         cancelSessionAndNotifyJS(seq: seq, notifyJS: seq > 0)
     }
