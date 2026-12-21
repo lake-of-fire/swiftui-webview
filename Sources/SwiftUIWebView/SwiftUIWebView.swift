@@ -6146,14 +6146,14 @@ public class WebViewNavigator: NSObject, ObservableObject {
     @MainActor
     public func ebookBottomTapAdmission(startedAt uptime: TimeInterval) -> (@MainActor () -> Bool)? {
         guard let view = webView as? EnhancedWKWebView,
-              let window = view.window,
+              let surface = EBookPageTurnSurface(view),
               let coordinator = view.persistedMessageHandlerOwner,
               coordinator.navigator === self,
               let document = coordinator.captureDocumentCallbackContext(for: view),
               coordinator.ebookTurn.touchGate.allows(startedAt: uptime) else { return nil }
-        return { [weak self, weak view, weak window, weak coordinator] in
-            guard let self, let view, let window, let coordinator else { return false }
-            return self.webView === view && view.window === window && view.persistedMessageHandlerOwner === coordinator
+        return { [weak self, weak view, weak coordinator] in
+            guard let self, let view, let coordinator else { return false }
+            return self.webView === view && surface.matches(view) && view.persistedMessageHandlerOwner === coordinator
                 && coordinator.navigator === self && coordinator.ownsDocumentCallbackContext(document)
                 && coordinator.ebookTurn.touchGate.allows(startedAt: uptime)
         }
