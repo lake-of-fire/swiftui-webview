@@ -4,6 +4,16 @@ import XCTest
 @testable import SwiftUIWebView
 
 final class WebViewNavigationScrollDocumentTests: XCTestCase {
+    func testIncomingPageMovesFromTheExposedEdgeInBothDirections() {
+        for target in [CGFloat(-1), CGFloat(1)] {
+            let start = EBookPageTurnMotion.incomingTranslation(offset: 0, target: target, width: 400)
+            let middle = EBookPageTurnMotion.incomingTranslation(offset: target / 2, target: target, width: 400)
+            XCTAssertEqual(start, -target * 140, accuracy: 0.001)
+            XCTAssertEqual(middle, start / 2, accuracy: 0.001)
+            XCTAssertEqual(EBookPageTurnMotion.incomingTranslation(offset: target, target: target, width: 400), 0)
+        }
+    }
+
     func testBottomTapMustStartAfterLastSlideAndOutsideActiveSlide() {
         var gate = EBookPageTurnTouchGate()
         XCTAssertTrue(gate.allows(startedAt: 10))

@@ -34,6 +34,23 @@ struct EBookPageTurnTouchGate {
     }
 }
 
+/// Foliate commits on release. Until then the real destination is unavailable.
+/// Apply parallax only to the committed view, without changing its model layer.
+enum EBookPageTurnMotion {
+    static func incomingTranslation(offset: CGFloat, target: CGFloat, width: CGFloat) -> CGFloat {
+        (offset - target) * width * 0.35
+    }
+
+    static func translation(from: CGFloat, to: CGFloat, duration: TimeInterval) -> CABasicAnimation {
+        let motion = CABasicAnimation(keyPath: "transform.translation.x")
+        motion.fromValue = from
+        motion.toValue = to
+        motion.duration = duration
+        motion.timingFunction = CAMediaTimingFunction(controlPoints: 1.0 / 3, 1, 2.0 / 3, 1)
+        return motion
+    }
+}
+
 /// One outgoing sheet, scoped to the presenting WebView's committed document.
 /// The live destination stays in WebKit. This layer cannot navigate, intercept
 /// hits, capture other windows or publish preview progress and lookup targets.
@@ -56,6 +73,10 @@ final class EBookPageTurnPresentation: NSObject {
         var displacement: CGFloat = 0
         var released = false
         var settling = false
+#if os(iOS)
+        weak var incomingLayer: CALayer?
+        let incomingKey = "manabi.ebook.incoming." + UUID().uuidString
+#endif
         let clip = CALayer()
         let paper = CALayer()
         let sheet = CALayer()
@@ -84,6 +105,9 @@ final class EBookPageTurnPresentation: NSObject {
         deadline = nil
         animation?.cancel()
         animation = nil
+#if os(iOS)
+        if let turn = active { turn.incomingLayer?.removeAnimation(forKey: turn.incomingKey) }
+#endif
         active?.clip.removeFromSuperlayer()
         active = nil
         host = nil
@@ -237,6 +261,33 @@ final class EBookPageTurnPresentation: NSObject {
         let origin = turn.displacement
         let target: CGFloat = commit ? (origin < 0 ? -1 : 1) : 0
         let duration = 0.10 + 0.16 * Double(abs(target - origin))
+#if os(iOS)
+        if commit, !turn.sheet.isHidden, let incoming = host?.scrollView.layer {
+            // Run both layers on the same compositor clock. The scroll view
+            // is a sibling of the clip, so the two motions do not compound.
+            let width = turn.size.width
+            let arrival = EBookPageTurnMotion.translation(
+                from: EBookPageTurnMotion.incomingTranslation(offset: origin, target: target, width: width),
+                to: 0, duration: duration)
+            arrival.isAdditive = true
+            let departure = EBookPageTurnMotion.translation(
+                from: origin * width, to: target * width, duration: duration)
+            turn.incomingLayer = incoming
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            CATransaction.setCompletionBlock { [weak self, weak turn] in
+                Task { @MainActor in
+                    guard let self, let turn, self.active === turn else { return }
+                    self.retire()
+                }
+            }
+            turn.sheet.setAffineTransform(CGAffineTransform(translationX: target * width, y: 0))
+            turn.sheet.add(departure, forKey: "manabi.ebook.departure")
+            incoming.add(arrival, forKey: turn.incomingKey)
+            CATransaction.commit()
+            return
+        }
+#endif
         let start = CACurrentMediaTime()
         animation = Task { @MainActor [weak self, weak turn] in
             while !Task.isCancelled {
