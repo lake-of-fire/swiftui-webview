@@ -9027,7 +9027,8 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         control.sendActions(for: .touchUpInside)
         XCTAssertEqual(count, 2)
         var revision = 1
-        control.captureActivation = {
+        control.captureActivation = { startedAt in
+            XCTAssertEqual(startedAt, 123)
             let original = revision
             return {
                 guard original == revision else { return false }
@@ -9035,12 +9036,12 @@ final class WebViewSlideSnapshotTests: XCTestCase {
                 return true
             }
         }
-        control.sendActions(for: .touchDown)
+        control.admitTouch(startedAt: 123)
         revision += 1
         update(covered: false)
         control.sendActions(for: .touchUpInside)
         XCTAssertEqual(count, 2, "An identical unread face must not acquire a previous page's touch")
-        control.sendActions(for: .touchDown)
+        control.admitTouch(startedAt: 123)
         control.sendActions(for: .touchUpInside)
         XCTAssertEqual(count, 3)
         EBookMarkReadControl.dismantleUIView(control, coordinator: ())
@@ -9048,6 +9049,22 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertFalse(control.accessibilityActivate())
         control.sendActions(for: .touchUpInside)
         XCTAssertEqual(count, 3)
+    }
+
+    @MainActor
+    func testEBookMarkReadIgnoresDelayedTouchFromBeforeSettlement() {
+        let control = EBookMarkReadControlView(frame: CGRect(x: 0, y: 0, width: 43, height: 43))
+        var taps = 0
+        control.captureActivation = { startedAt in
+            guard startedAt > 20 else { return nil }
+            return { taps += 1; return true }
+        }
+        XCTAssertFalse(control.admitTouch(startedAt: 19))
+        control.sendActions(for: .touchUpInside)
+        XCTAssertEqual(taps, 0)
+        XCTAssertTrue(control.admitTouch(startedAt: 21))
+        control.sendActions(for: .touchUpInside)
+        XCTAssertEqual(taps, 1)
     }
 
     @MainActor
@@ -9063,7 +9080,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             )
         }
         func installAction(_ id: Int) {
-            control.captureActivation = {
+            control.captureActivation = { _ in
                 return {
                     actions.append(id)
                     return true
@@ -9072,12 +9089,12 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         }
 
         updateLegacyAction(1)
-        control.sendActions(for: .touchDown)
+        control.admitTouch(startedAt: 123)
         installAction(2)
         control.sendActions(for: .touchUpInside)
         XCTAssertEqual(actions, [1], "Opting in mid-press cannot replace the legacy action")
 
-        control.sendActions(for: .touchDown)
+        control.admitTouch(startedAt: 123)
         control.captureActivation = nil
         updateLegacyAction(3)
         control.sendActions(for: .touchUpInside)
@@ -9086,14 +9103,14 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertTrue(control.accessibilityActivate())
         XCTAssertEqual(actions, [1, 2, 3])
 
-        control.captureActivation = { nil }
-        control.sendActions(for: .touchDown)
+        control.captureActivation = { _ in nil }
+        control.admitTouch(startedAt: 123)
         control.captureActivation = nil
         control.sendActions(for: .touchUpInside)
         XCTAssertEqual(actions, [1, 2, 3], "A rejected press cannot fall back to a newer legacy action")
 
         installAction(4)
-        control.sendActions(for: .touchDown)
+        control.admitTouch(startedAt: 123)
         control.sendActions(for: .touchCancel)
         control.sendActions(for: .touchUpInside)
         XCTAssertEqual(actions, [1, 2, 3])

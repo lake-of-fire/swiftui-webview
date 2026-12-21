@@ -183,7 +183,7 @@ public final class EBookMarkReadControlView: UIControl {
     private let host: UIHostingController<EBookMarkReadControlHostRoot>
     private var currentRoot: EBookMarkReadControlHostRoot
     private var onTap: (() -> Void)?
-    var captureActivation: (@MainActor () -> (@MainActor () -> Bool)?)?
+    var captureActivation: (@MainActor (TimeInterval) -> (@MainActor () -> Bool)?)?
     private var touchActivation: (@MainActor () -> Bool)?
     private var hasTrackedTouch = false
 
@@ -218,7 +218,6 @@ public final class EBookMarkReadControlView: UIControl {
         isAccessibilityElement = true
         accessibilityTraits = [.button]
         addSubview(host.view)
-        addTarget(self, action: #selector(handleTouchDown), for: .touchDown)
         addTarget(self, action: #selector(clearTouch), for: [.touchCancel, .touchUpOutside])
         addTarget(self, action: #selector(handleTouchUpInside), for: .touchUpInside)
     }
@@ -261,8 +260,10 @@ public final class EBookMarkReadControlView: UIControl {
         isEnabled && isUserInteractionEnabled && !isHidden && alpha > 0.01
     }
 
-    private func captureCurrentActivation() -> (@MainActor () -> Bool)? {
-        if let captureActivation { return captureActivation() }
+    private func captureCurrentActivation(
+        startedAt uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> (@MainActor () -> Bool)? {
+        if let captureActivation { return captureActivation(uptime) }
         guard let onTap else { return nil }
         return {
             onTap()
@@ -275,9 +276,15 @@ public final class EBookMarkReadControlView: UIControl {
         return captureCurrentActivation()?() == true
     }
 
-    @objc private func handleTouchDown() {
+    public override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+        admitTouch(startedAt: touch.timestamp)
+    }
+
+    @discardableResult
+    func admitTouch(startedAt uptime: TimeInterval) -> Bool {
         hasTrackedTouch = true
-        touchActivation = captureCurrentActivation()
+        touchActivation = captureCurrentActivation(startedAt: uptime)
+        return touchActivation != nil
     }
 
     @objc private func clearTouch() {
@@ -377,7 +384,7 @@ public struct EBookMarkReadControl: UIViewRepresentable {
     public let absorbsTouches: Bool
     public let accessibilityLabelText: String
     public let accessibilityValueText: String
-    private let captureActivation: (@MainActor () -> (@MainActor () -> Bool)?)?
+    private let captureActivation: (@MainActor (TimeInterval) -> (@MainActor () -> Bool)?)?
     public let action: () -> Void
 
     public init(
@@ -391,7 +398,7 @@ public struct EBookMarkReadControl: UIViewRepresentable {
         absorbsTouches: Bool,
         accessibilityLabel: String,
         accessibilityValue: String,
-        captureActivation: (@MainActor () -> (@MainActor () -> Bool)?)? = nil,
+        captureActivation: (@MainActor (TimeInterval) -> (@MainActor () -> Bool)?)? = nil,
         action: @escaping () -> Void = {}
     ) {
         self.isRead = isRead
