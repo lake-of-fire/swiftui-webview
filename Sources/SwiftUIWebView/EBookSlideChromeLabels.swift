@@ -36,7 +36,7 @@ public struct EBookSlideSheetLabels: Equatable, Sendable {
         self.showsMarkReadButton = showsMarkReadButton
         self.markReadIsRead = markReadIsRead
         self.markReadCanUnmark = markReadIsRead && markReadCanUnmark
-        self.markReadCommandPending = markReadIsRead && markReadCommandPending
+        self.markReadCommandPending = markReadCommandPending
         self.markReadNavHidden = markReadNavHidden
         self.markReadBottomPadding = markReadBottomPadding.isFinite ? max(0, markReadBottomPadding) : 27
         self.isDarkMode = isDarkMode
@@ -117,7 +117,7 @@ public struct EBookSlideChromeLabels: Equatable, Sendable {
         self.hidesMarkReadWhenNavHidden = hidesMarkReadWhenNavHidden
         self.currentPageIsRead = currentPageIsRead
         self.currentPageCanUnmark = currentPageIsRead && currentPageCanUnmark
-        self.currentPageMarkReadCommandPending = currentPageIsRead && currentPageMarkReadCommandPending
+        self.currentPageMarkReadCommandPending = currentPageMarkReadCommandPending
         self.liveNavigationHidden = liveNavigationHidden
         self.markReadBottomPadding = markReadBottomPadding.isFinite ? max(0, markReadBottomPadding) : 27
         self.isDarkMode = isDarkMode

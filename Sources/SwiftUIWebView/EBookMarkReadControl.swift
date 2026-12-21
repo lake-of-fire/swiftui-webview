@@ -31,28 +31,63 @@ public struct EBookMarkReadFaceAppearance: Equatable {
 }
 
 #if os(iOS)
+/// Normalize renderer samples once. Progress may publish Read before the
+/// command reply has established whether the new mark can be undone.
+public enum EBookMarkReadState: Equatable, Sendable {
+    case unread, marking, undoable, undoing, read
+
+    public init(isRead: Bool, canUnmark: Bool, commandPending: Bool) {
+        if commandPending {
+            self = isRead && canUnmark ? .undoing : .marking
+        } else if isRead {
+            self = canUnmark ? .undoable : .read
+        } else {
+            self = .unread
+        }
+    }
+
+    public var canUnmark: Bool { self == .undoable || self == .undoing }
+    public var isRead: Bool { self == .read || canUnmark }
+    public var isPending: Bool { self == .marking || self == .undoing }
+    public var acceptsTap: Bool { self == .unread || self == .undoable }
+}
+
 @MainActor
 public struct EBookMarkReadFace: View {
     public nonisolated static let controlSize: CGFloat = 43
-    public let isRead: Bool
-    public let canUnmark: Bool
+    let state: EBookMarkReadState
+    public var isRead: Bool { state.isRead }
+    public var canUnmark: Bool { state.canUnmark }
     public let navigationHidden: Bool
     @Environment(\.colorScheme) private var colorScheme
 
-    let isCommandPending: Bool
+    var isCommandPending: Bool { state.isPending }
 
     public init(isRead: Bool, canUnmark: Bool = false, navigationHidden: Bool, isCommandPending: Bool = false) {
-        self.isCommandPending = isCommandPending
-        self.isRead = isRead
-        self.canUnmark = isRead && canUnmark
+        self.state = EBookMarkReadState(isRead: isRead, canUnmark: canUnmark, commandPending: isCommandPending)
         self.navigationHidden = navigationHidden
     }
 
+    fileprivate var isCompactRead: Bool {
+        state == .read
+    }
+
+    var renderedNavigationHidden: Bool {
+        navigationHidden && !isCompactRead
+    }
+
+    private var showsConfirmedRead: Bool {
+        state.isRead
+    }
+
+    var readFillOpacity: Double {
+        if showsConfirmedRead { return 1 }
+        return isCommandPending ? 0.34 : 0
+    }
+
     public var diameter: CGFloat {
-        // A native progress update may paint Read before the Mark reply
-        // confirms Undo. Keep the size without granting the action early.
-        if isRead { return canUnmark || isCommandPending ? Self.controlSize : Self.controlSize - 20 }
-        return navigationHidden ? Self.controlSize - 6 : Self.controlSize
+        if isCompactRead { return Self.controlSize - 20 }
+        return renderedNavigationHidden ? Self.controlSize - 6 : Self.controlSize
     }
 
     public var body: some View {
@@ -61,31 +96,39 @@ public struct EBookMarkReadFace: View {
                 if #available(iOS 26, *) { return true }
                 return false
             }(),
-            isRead: isRead, isPressed: false, isNavigationHidden: navigationHidden
+            isRead: showsConfirmedRead, isPressed: false, isNavigationHidden: renderedNavigationHidden
         )
-        let icon = Image(systemName: "checkmark")
-            .font(.system(size: 21, weight: isRead ? .semibold : .medium))
-            .foregroundStyle(isRead ? Color.white : appearance.unreadCheckmarkColor)
-            .frame(width: Self.controlSize, height: Self.controlSize)
-        Group {
-            if #available(iOS 26, *), !isRead {
-                icon.glassEffect(.regular, in: Circle())
+        let readColor = Color(red: 0.188, green: 0.553, blue: 0.376)
+        ZStack {
+            if #available(iOS 26, *) {
+                Color.clear
+                    .glassEffect(.regular, in: Circle())
+                    .opacity(showsConfirmedRead ? 0 : 1)
             } else {
-                icon.background {
-                    Circle()
-                        .fill(isRead ? Color(red: 0.188, green: 0.553, blue: 0.376) : Color.clear)
-                        .overlay {
-                            Circle().stroke(Color.white.opacity(!isRead && colorScheme == .dark
-                                ? (navigationHidden ? 0.15 : 0.075) : 0), lineWidth: 1)
-                        }
-                }
-                .shadow(
-                    color: .black.opacity(appearance.showsCustomDropShadow ? (navigationHidden ? 0.109 : 0.141) : 0),
-                    radius: appearance.showsCustomDropShadow ? (navigationHidden ? 4.6 : 8.8) : 0,
-                    y: appearance.showsCustomDropShadow ? (navigationHidden ? 2.55 : 3.3) : 0
-                )
+                Circle()
+                    .stroke(
+                        Color.white.opacity(!showsConfirmedRead && colorScheme == .dark
+                            ? (renderedNavigationHidden ? 0.15 : 0.075) : 0),
+                        lineWidth: 1
+                    )
             }
+
+            Circle().fill(readColor).opacity(readFillOpacity)
+            Image(systemName: "checkmark")
+                .font(.system(size: 21, weight: .medium))
+                .foregroundStyle(appearance.unreadCheckmarkColor)
+                .opacity(showsConfirmedRead ? 0 : 1)
+            Image(systemName: "checkmark")
+                .font(.system(size: 21, weight: .semibold))
+                .foregroundStyle(.white)
+                .opacity(showsConfirmedRead ? 1 : 0)
         }
+        .frame(width: Self.controlSize, height: Self.controlSize)
+        .shadow(
+            color: .black.opacity(appearance.showsCustomDropShadow ? (renderedNavigationHidden ? 0.109 : 0.141) : 0),
+            radius: appearance.showsCustomDropShadow ? (renderedNavigationHidden ? 4.6 : 8.8) : 0,
+            y: appearance.showsCustomDropShadow ? (renderedNavigationHidden ? 2.55 : 3.3) : 0
+        )
         .scaleEffect(diameter / Self.controlSize)
         .frame(width: Self.controlSize, height: Self.controlSize)
     }
@@ -100,23 +143,30 @@ private struct EBookMarkReadControlHostRoot: View {
     let animatesNavigationTransition: Bool
     let navigationTransitionDuration: Double
 
-    var body: some View {
-        let effectiveNavigationHidden = isRead ? false : navigationHidden
+    var face: EBookMarkReadFace {
         EBookMarkReadFace(
             isRead: isRead,
             canUnmark: canUnmark,
-            navigationHidden: effectiveNavigationHidden,
+            navigationHidden: navigationHidden,
             isCommandPending: isCommandPending
         )
-        .animation(.default, value: isCommandPending)
-        .animation(
-            animatesNavigationTransition
-                ? .easeOut(duration: navigationTransitionDuration)
-                : nil,
-            value: effectiveNavigationHidden
-        )
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .ignoresSafeArea()
+    }
+
+    var body: some View {
+        // Reused slide sheets must paint the incoming page at its final
+        // size and tint on the first frame. Animate only the live control.
+        let control = face
+        control
+            .animation(.easeOut(duration: 0.20), value: control.readFillOpacity)
+            .animation(.easeOut(duration: 0.20), value: control.isCompactRead)
+            .animation(
+                animatesNavigationTransition
+                    ? .easeOut(duration: navigationTransitionDuration)
+                    : nil,
+                value: navigationHidden
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .ignoresSafeArea()
     }
 }
 
@@ -129,7 +179,7 @@ public final class EBookMarkReadControlView: UIControl {
     private var onTap: (() -> Void)?
 
     internal var renderedNavigationHiddenForTesting: Bool {
-        currentRoot.isRead ? false : currentRoot.navigationHidden
+        currentRoot.face.renderedNavigationHidden
     }
 
     public override init(frame: CGRect) {

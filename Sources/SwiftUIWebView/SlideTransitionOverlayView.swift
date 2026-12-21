@@ -200,9 +200,7 @@ internal final class SlideSheetLayerView: UIView {
                 let root = SlideMarkReadRoot(face: face)
                 if let markReadHost {
                     let current = markReadHost.rootView.face
-                    if current.isRead != face.isRead || current.canUnmark != face.canUnmark
-                        || current.navigationHidden != face.navigationHidden
-                        || current.isCommandPending != face.isCommandPending {
+                    if current.state != face.state || current.navigationHidden != face.navigationHidden {
                         markReadHost.rootView = root
                     }
                 } else {
@@ -657,7 +655,8 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
 
     private var spinnerHostSheet: SlideSheetLayerView?
     private var slideLayersActive = false
-    private var isUnderSheetTransparentForLiveWebView = false
+    private weak var liveUnderSheetWebView: EnhancedWKWebView?
+    private var originalLiveSublayerTransform = CATransform3DIdentity
     private var currentPaperLiftMax: Double = 0
     private var explicitContainerCornerRadii: EBookSlideCornerRadii?
     private var resolvedSheetCornerRadii: EBookSlideCornerRadii = .zero
@@ -836,7 +835,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         let fallbackUIView = currentFallbackView as? UIView
         currentPaperLiftMax = paperLiftMax
         slideLayersActive = true
-        isUnderSheetTransparentForLiveWebView = false
+        restoreLiveUnderSheet()
         isHidden = false
         curtainImageView.isHidden = true
         spinnerView.stopAnimating()
@@ -988,7 +987,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         let source = direction > 0 ? overSheetView : underSheetView
         let destination = direction > 0 ? underSheetView : overSheetView
         guard let window, bounds.width > 0, slideLayersActive,
-              !isUnderSheetTransparentForLiveWebView,
+              liveUnderSheetWebView == nil,
               durationMs > 0, start < 1 else { return false }
         switch kind {
         case .sameSection:
@@ -1104,9 +1103,8 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
             )
             if direction > 0 {
                 overSheetView.transform = CGAffineTransform(translationX: pose.currentX, y: 0)
-                underSheetView.transform = isUnderSheetTransparentForLiveWebView
-                    ? .identity
-                    : CGAffineTransform(translationX: pose.neighborX, y: 0)
+                underSheetView.transform = CGAffineTransform(translationX: pose.neighborX, y: 0)
+                offsetLiveUnderSheet(by: pose.neighborX)
                 overSheetView.setOverlayAlphas(lift: CGFloat(pose.currentLift), shade: CGFloat(pose.currentShade))
                 underSheetView.setOverlayAlphas(lift: CGFloat(pose.neighborLift), shade: CGFloat(pose.neighborShade))
                 let shouldHideUnder = pose.progress <= 0
@@ -1159,7 +1157,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
     func updateNeighborImage(_ image: UIImage, direction: Int) {
         guard slideLayersActive else { return }
         if direction > 0 {
-            isUnderSheetTransparentForLiveWebView = false
+            restoreLiveUnderSheet()
             underSheetView.updateImage(image)
         } else {
             overSheetView.updateImage(image)
@@ -1169,13 +1167,37 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         }
     }
 
-    func revealLiveWebViewUnderneath(direction: Int) {
+    func revealLiveWebViewUnderneath(_ webView: EnhancedWKWebView, direction: Int) {
         guard slideLayersActive, direction > 0 else { return }
-        isUnderSheetTransparentForLiveWebView = true
+        if liveUnderSheetWebView !== webView {
+            restoreLiveUnderSheet()
+            liveUnderSheetWebView = webView
+            originalLiveSublayerTransform = webView.layer.sublayerTransform
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        underSheetView.transform = .identity
+        offsetLiveUnderSheet(by: underSheetView.transform.tx)
         underSheetView.setTransparentForLiveWebView(true)
+        CATransaction.commit()
+    }
+
+    private func offsetLiveUnderSheet(by offset: CGFloat) {
+        // Move the page and its native labels together while keeping the
+        // WebView frame and the gesture's coordinate space stable.
+        guard let layer = liveUnderSheetWebView?.layer else { return }
+        var transform = originalLiveSublayerTransform
+        transform.m41 += offset
+        if !CATransform3DEqualToTransform(layer.sublayerTransform, transform) {
+            layer.sublayerTransform = transform
+        }
+    }
+
+    private func restoreLiveUnderSheet() {
+        guard liveUnderSheetWebView != nil else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        offsetLiveUnderSheet(by: 0)
+        liveUnderSheetWebView = nil
         CATransaction.commit()
     }
 
@@ -1195,6 +1217,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         edgeShadowView.setOpacityFactor(0)
         edgeShadowView.alpha = 0
         edgeShadowView.isHidden = true
+        offsetLiveUnderSheet(by: 0)
         if direction > 0 {
             overSheetView.isHidden = true
             overSheetView.transform = .identity
@@ -1219,7 +1242,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         endCurl()
 #endif
         slideLayersActive = false
-        isUnderSheetTransparentForLiveWebView = false
+        restoreLiveUnderSheet()
         currentPaperLiftMax = 0
         spinnerView.stopAnimating()
         spinnerView.removeFromSuperview()

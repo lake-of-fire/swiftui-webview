@@ -3419,6 +3419,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
     @MainActor
     func testSlideTransitionOverlayRevealLiveWebViewUnderneathMakesUnderSheetTransparent() {
         let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let webView = MockSlideHost().webView
         let img = makeTestImage()
         overlay.beginSlide(
             direction: 1,
@@ -3432,19 +3433,23 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         )
         XCTAssertFalse(overlay.underSheetView.paperView.isHidden)
 
+        overlay.updatePose(progress: 0.5, direction: 1, reading: .rtl, kind: .sameSection)
+
         // Backward direction must not reveal live WebView underneath.
-        overlay.revealLiveWebViewUnderneath(direction: -1)
+        overlay.revealLiveWebViewUnderneath(webView, direction: -1)
         XCTAssertFalse(overlay.underSheetView.paperView.isHidden)
 
         // Forward direction makes underSheetView transparent so live WebView shows underneath.
-        overlay.revealLiveWebViewUnderneath(direction: 1)
+        overlay.revealLiveWebViewUnderneath(webView, direction: 1)
         XCTAssertTrue(overlay.underSheetView.paperView.isHidden)
         XCTAssertTrue(overlay.underSheetView.imageView.isHidden)
+        XCTAssertEqual(webView.layer.sublayerTransform.m41, -68.25, accuracy: 0.01)
 
         // Updating image or starting a new slide restores opaque paperView.
         overlay.updateNeighborImage(img, direction: 1)
         XCTAssertFalse(overlay.underSheetView.paperView.isHidden)
         XCTAssertFalse(overlay.underSheetView.imageView.isHidden)
+        XCTAssertEqual(webView.layer.sublayerTransform.m41, 0, accuracy: 0.01)
     }
 #endif
 
@@ -4551,6 +4556,8 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertEqual(jumpCalls, 3, "startLiveUnderneathJump must retry navigationInFlight until JS is idle")
         XCTAssertLessThan(overlay.overSheetView.transform.tx, -50)
         XCTAssertTrue(overlay.underSheetView.paperView.isHidden, "Successful retry must reveal the live WebView underneath")
+        XCTAssertGreaterThan(overlay.underSheetView.transform.tx, 0)
+        XCTAssertEqual(host.webView.layer.sublayerTransform.m41, overlay.underSheetView.transform.tx, accuracy: 0.01)
         XCTAssertEqual(overlay.underSheetView.markReadFace?.navigationHidden, false)
         XCTAssertTrue(coordinator.activeSessionOwnsLiveUnderneathJumpForTesting)
     }
@@ -6522,34 +6529,57 @@ final class WebViewSlideSnapshotTests: XCTestCase {
     }
 
     @MainActor
-    func testEarlyReadPublicationKeepsFullSizeWithoutGrantingUndo() {
+    func testMarkReadFeedbackKeepsUnreadSizeUntilUndoExpires() {
         for hidden in [false, true] {
-            let pending = EBookMarkReadFace(isRead: true, navigationHidden: hidden, isCommandPending: true)
-            XCTAssertFalse(pending.canUnmark)
-            XCTAssertEqual(pending.diameter, 43)
-            XCTAssertEqual(EBookMarkReadFace(isRead: true, canUnmark: true, navigationHidden: hidden).diameter, 43)
-            XCTAssertEqual(EBookMarkReadFace(isRead: true, navigationHidden: hidden).diameter, 23)
+            let unread = EBookMarkReadFace(isRead: false, navigationHidden: hidden)
+            let pending = EBookMarkReadFace(isRead: false, navigationHidden: hidden, isCommandPending: true)
+            let earlyRead = EBookMarkReadFace(isRead: true, navigationHidden: hidden, isCommandPending: true)
+            let undo = EBookMarkReadFace(isRead: true, canUnmark: true, navigationHidden: hidden)
+            let expired = EBookMarkReadFace(isRead: true, navigationHidden: hidden)
+
+            for face in [unread, pending, earlyRead, undo] {
+                XCTAssertEqual(face.diameter, hidden ? 37 : 43)
+                XCTAssertEqual(face.renderedNavigationHidden, hidden)
+            }
+            XCTAssertFalse(pending.isRead)
+            XCTAssertFalse(earlyRead.canUnmark)
+            XCTAssertEqual(earlyRead.state, .marking)
+            XCTAssertTrue(unread.state.acceptsTap)
+            XCTAssertFalse(pending.state.acceptsTap)
+            XCTAssertTrue(undo.state.acceptsTap)
+            XCTAssertFalse(expired.state.acceptsTap)
+            XCTAssertEqual(EBookMarkReadState(isRead: true, canUnmark: true, commandPending: true), .undoing)
+            XCTAssertFalse(EBookMarkReadState.undoing.acceptsTap)
+            XCTAssertGreaterThan(pending.readFillOpacity, unread.readFillOpacity)
+            XCTAssertLessThan(pending.readFillOpacity, undo.readFillOpacity)
+            XCTAssertEqual(earlyRead.readFillOpacity, pending.readFillOpacity)
+            XCTAssertEqual(expired.readFillOpacity, undo.readFillOpacity)
+            XCTAssertEqual(expired.diameter, 23)
+            XCTAssertFalse(expired.renderedNavigationHidden)
         }
     }
 
     @MainActor
-    func testPendingMarkSizeBelongsOnlyToTheFirstOutgoingCard() {
+    func testPendingMarkTintBelongsOnlyToTheFirstOutgoingCard() {
         let sheet = SlideSheetLayerView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
         for hidden in [true, false] {
             let chrome = EBookSlideChromeLabels(bookTitleLabel: "Book", pagesLeftLabel: "",
                 showsTopLabels: !hidden, showsPagesLeft: false, allowsTopLabelsWhenNavVisible: true,
                 usesPhoneTopLayout: true, bottomPercentText: "30%", currentPageNumber: 4,
                 totalBookPages: 11, topInset: 20, bottomPadding: 73, showsMarkReadButton: true,
-                currentPageIsRead: true, currentPageMarkReadCommandPending: true)
-            for (page, current, chained, expected) in [(3, true, false, 43), (3, true, true, 23),
-                                                        (3, true, false, 43), (4, false, false, 23)] {
+                currentPageMarkReadCommandPending: true)
+            for (page, current, chained, pending) in [(3, true, false, true), (3, true, true, false),
+                                                       (3, true, false, true), (4, false, false, false)] {
                 let labels = chrome.resolvedLabels(forPage: page, sourcePage: 3, sectionIndex: 0,
                     totalSectionPages: 10, hasNextSection: true, navHidden: hidden,
-                    kind: .sameSection, isCurrentSheet: current, pageIsReadOverride: true,
+                    kind: .sameSection, isCurrentSheet: current, pageIsReadOverride: false,
                     isChainedContinuation: chained)
                 sheet.applyLabels(labels)
+                XCTAssertFalse(labels.markReadIsRead)
                 XCTAssertFalse(labels.markReadCanUnmark)
-                XCTAssertEqual(sheet.markReadFace?.diameter, CGFloat(expected))
+                XCTAssertEqual(labels.markReadCommandPending, pending)
+                XCTAssertEqual(sheet.markReadFace?.diameter, hidden ? 37 : 43)
+                XCTAssertEqual((sheet.markReadFace?.readFillOpacity ?? 0) > 0, pending)
             }
         }
     }
@@ -6730,7 +6760,8 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         begin(78, from: 4, to: 3)
         XCTAssertEqual(coordinator.activeSessionSeqForTesting, 78)
         XCTAssertEqual(overlay.overSheetView.markReadFace?.isRead, true)
-        XCTAssertEqual(overlay.overSheetView.markReadFace?.diameter, retireBeforeCommit ? 23 : 43)
+        let undoDiameter: CGFloat = overlay.overSheetView.markReadFace?.navigationHidden == true ? 37 : 43
+        XCTAssertEqual(overlay.overSheetView.markReadFace?.diameter, retireBeforeCommit ? 23 : undoDiameter)
         if retireBeforeCommit { return }
 
         coordinator.handleMessage(["action": "pageUndoRetired", "packageURL": context.packageURL,
@@ -6886,7 +6917,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         overlay.updateNeighborChromeLabels(incomingUndo, direction: 1)
         overlay.layoutIfNeeded()
         XCTAssertTrue(incomingUndo.markReadCanUnmark)
-        XCTAssertEqual(overlay.underSheetView.markReadFace?.diameter, 43)
+        XCTAssertEqual(overlay.underSheetView.markReadFace?.diameter, 37)
 
         // Both the original read face and the newly marked neighbor stay
         // centered in the same 43pt control as the live SwiftUI overlay.
@@ -7099,40 +7130,58 @@ final class WebViewSlideSnapshotTests: XCTestCase {
     }
 
     @MainActor
-    func testOverlayRevealLiveWebViewPinsUnderSheetAndUpdateNeighborImageResumesParallax() {
+    func testForwardPaperLiveAndCachedDestinationsUseTheSameParallax() {
         let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
+        let webView = MockSlideHost().webView
         overlay.layoutIfNeeded()
         let currentImage = makeTestImage(color: .systemRed)
         let neighborImage = makeTestImage(color: .systemGreen)
+        let initialTransform = CATransform3DMakeTranslation(7, 2, 0)
+        webView.layer.sublayerTransform = initialTransform
 
-        overlay.beginSlide(
-            direction: 1,
-            reading: .ltr,
-            kind: .sameSection,
-            currentImage: currentImage,
-            neighborImage: nil,
-            paperColor: EBookSlideRGBA(r: 1, g: 1, b: 1, a: 1),
-            paperLiftMax: 0.125,
-            isNearBlackPaper: false
-        )
+        func beginSlide(neighborImage: UIImage? = nil) {
+            overlay.beginSlide(
+                direction: 1,
+                reading: .ltr,
+                kind: .sameSection,
+                currentImage: currentImage,
+                neighborImage: neighborImage,
+                paperColor: .init(r: 1, g: 1, b: 1),
+                paperLiftMax: 0.125,
+                isNearBlackPaper: false
+            )
+            overlay.updatePose(progress: 0.5, direction: 1, reading: .ltr, kind: .sameSection)
+        }
 
-        // Before revealLiveWebViewUnderneath, underSheetView uses normal parallax.
-        overlay.updatePose(progress: 0.5, direction: 1, reading: .ltr, kind: .sameSection)
-        XCTAssertEqual(overlay.underSheetView.transform.tx, 70, accuracy: 0.5)
+        beginSlide()
+        XCTAssertEqual(overlay.underSheetView.transform.tx, 70, accuracy: 0.01)
+        XCTAssertFalse(overlay.underSheetView.paperView.isHidden)
+        XCTAssertNil(overlay.underSheetView.imageView.image)
 
-        // Revealing live WebView pins underSheetView at identity across subsequent updatePose calls.
-        overlay.revealLiveWebViewUnderneath(direction: 1)
-        XCTAssertEqual(overlay.underSheetView.transform, .identity)
+        overlay.revealLiveWebViewUnderneath(webView, direction: 1)
+        XCTAssertTrue(overlay.underSheetView.paperView.isHidden)
+        XCTAssertEqual(overlay.underSheetView.transform.tx, 70, accuracy: 0.01)
+        XCTAssertEqual(webView.layer.sublayerTransform.m41, 77, accuracy: 0.01)
         overlay.updatePose(progress: 0.75, direction: 1, reading: .ltr, kind: .sameSection)
+        XCTAssertEqual(overlay.underSheetView.transform.tx, 35, accuracy: 0.01)
+        XCTAssertEqual(webView.layer.sublayerTransform.m41, 42, accuracy: 0.01)
+        XCTAssertEqual(webView.transform, .identity)
+
+        // A new flick can replace a still-moving live destination with a cached card.
+        beginSlide(neighborImage: neighborImage)
+        XCTAssertTrue(CATransform3DEqualToTransform(webView.layer.sublayerTransform, initialTransform))
+        XCTAssertEqual(overlay.underSheetView.transform.tx, 70, accuracy: 0.01)
+        XCTAssertTrue(overlay.underSheetView.imageView.image === neighborImage)
+
+        overlay.revealLiveWebViewUnderneath(webView, direction: 1)
+        overlay.lockCommittedCover(direction: 1)
+        XCTAssertTrue(CATransform3DEqualToTransform(webView.layer.sublayerTransform, initialTransform))
         XCTAssertEqual(overlay.underSheetView.transform, .identity)
 
-        // Replacing the neighbor sheet with an opaque image restores normal parallax on updatePose.
-        overlay.updateNeighborImage(neighborImage, direction: 1)
-        overlay.updatePose(progress: 0.5, direction: 1, reading: .ltr, kind: .sameSection)
-        XCTAssertEqual(overlay.underSheetView.transform.tx, 70, accuracy: 0.5)
-
-        // hideSlideLayers resets state cleanly.
-        overlay.hideSlideLayers()
+        beginSlide()
+        overlay.revealLiveWebViewUnderneath(webView, direction: 1)
+        overlay.resetAndHide()
+        XCTAssertTrue(CATransform3DEqualToTransform(webView.layer.sublayerTransform, initialTransform))
         XCTAssertTrue(overlay.isHidden)
     }
 
@@ -8644,7 +8693,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
                       "Expected lower edge of shrunk unread Mark Read button to hit UIControl, got \(String(describing: hitUnreadHidden))")
         XCTAssertEqual((hitUnreadHidden as? EBookMarkReadControlView)?.renderedNavigationHiddenForTesting, true)
 
-        // 3. Read (green) state: rendered face ignores navigationHidden completely, while undo still taps.
+        // 3. Undo follows the same navigation-hidden size as the unread face.
         hosting.rootView = HostOverlay(
             webView: webView,
             isRead: true,
@@ -8658,16 +8707,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         guard let hitRead = window.hitTest(controlCenter, with: nil) as? EBookMarkReadControlView else {
             return XCTFail("Expected Undo to hit EBookMarkReadControlView")
         }
-        XCTAssertEqual(hitRead.renderedNavigationHiddenForTesting, false,
-                       "Marked-read green face must not vary with navigationHidden")
-        XCTAssertEqual(
-            EBookMarkReadFace(isRead: true, canUnmark: true, navigationHidden: false).diameter,
-            EBookMarkReadFace(isRead: true, canUnmark: true, navigationHidden: true).diameter
-        )
-        XCTAssertEqual(
-            EBookMarkReadFace(isRead: true, canUnmark: false, navigationHidden: false).diameter,
-            EBookMarkReadFace(isRead: true, canUnmark: false, navigationHidden: true).diameter
-        )
+        XCTAssertTrue(hitRead.renderedNavigationHiddenForTesting)
         assertStablePressSize(hitRead)
         hitRead.sendActions(for: .touchUpInside)
         XCTAssertEqual(tapCount, 3)

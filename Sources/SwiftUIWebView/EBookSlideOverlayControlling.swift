@@ -36,7 +36,7 @@ internal protocol EBookSlideOverlayControlling: AnyObject {
         kind: EBookSlideKind
     )
     func updateNeighborImage(_ image: WebViewSnapshotPlatformImage, direction: Int)
-    func revealLiveWebViewUnderneath(direction: Int)
+    func revealLiveWebViewUnderneath(_ webView: EnhancedWKWebView, direction: Int)
     func lockCommittedCover(direction: Int)
     func hideSlideLayers()
     func resetAndHide()
@@ -44,7 +44,7 @@ internal protocol EBookSlideOverlayControlling: AnyObject {
 
 extension EBookSlideOverlayControlling {
     func retireMarkReadUndoAppearance() {}
-    func revealLiveWebViewUnderneath(direction _: Int) {}
+    func revealLiveWebViewUnderneath(_: EnhancedWKWebView, direction _: Int) {}
     func setChromeLabels(
         current _: EBookSlideSheetLabels?,
         neighbor _: EBookSlideSheetLabels?,

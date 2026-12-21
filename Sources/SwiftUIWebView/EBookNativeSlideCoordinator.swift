@@ -2673,7 +2673,7 @@ final class EBookNativeSlideCoordinator {
                     self.updateNeighborMarkReadLabelIfNeeded(state: pageState, forSession: currentSession)
                 }
             }
-            self.overlayView.revealLiveWebViewUnderneath(direction: 1)
+            self.overlayView.revealLiveWebViewUnderneath(webView, direction: 1)
             Self.trace("liveJump OK seq=\(seq) p=\(targetPage) ms=\(jumpMs) attempts=\(attempts) canSkip=\(jumpResult?["traceCanSkip"] ?? "-") domMs=\(jumpResult?["traceDomMs"] ?? "-") rafMs=\(jumpResult?["traceRafMs"] ?? "-")")
         }
     }
