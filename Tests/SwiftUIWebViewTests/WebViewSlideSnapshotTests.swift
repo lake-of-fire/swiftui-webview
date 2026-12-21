@@ -7234,17 +7234,30 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         }
         web.loadHTMLString("""
             <meta name="viewport" content="width=device-width,initial-scale=1">
-            <body style="writing-mode:vertical-rl;font:22px/1.7 system-ui">
+            <style>
+                html, body { width: 100%; height: 100%; margin: 0; overflow: hidden }
+                /* Keep vertical overflow inside the book. A vertical root
+                   scrolls WKWebView's viewport when the page number reflows. */
+                main { position: absolute; inset: 0; overflow: hidden; writing-mode: vertical-rl;
+                       font: 22px/1.7 system-ui }
+            </style>
+            <body>
             <div style="position:fixed;inset:0 auto 0 0;width:20px;background:red;z-index:1"></div>
             <div style="position:fixed;inset:0 0 0 auto;width:20px;background:blue;z-index:1"></div>
-            <b id="page">1</b>\(String(repeating: "図書館で<ruby>本<rt>ほん</rt></ruby>を読む。", count: 80))
+            <main><b id="page">1</b>\(String(repeating: "図書館で<ruby>本<rt>ほん</rt></ruby>を読む。", count: 80))</main>
             </body>
             """, baseURL: nil)
         let start = CACurrentMediaTime()
         while web.isLoading && CACurrentMediaTime() - start < 5 {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
-        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertFalse(web.isLoading)
+        let fitsViewport = try await web.callAsyncJavaScript("""
+            await document.fonts.ready
+            await new Promise(resolve => requestAnimationFrame(resolve))
+            return document.documentElement.scrollWidth === innerWidth && scrollX === 0
+            """, arguments: [:], in: nil, contentWorld: .page)
+        XCTAssertEqual(fitsViewport as? Bool, true)
         func waitForFrames(_ count: Int) async throws {
             let target = probe.ticks.count + count
             let deadline = CACurrentMediaTime() + 1
@@ -7292,6 +7305,17 @@ final class WebViewSlideSnapshotTests: XCTestCase {
 
         // Backwards misses paint a real WKSnapshot rather than a live page.
         // Interleave one native paint barrier with the older double wait.
+        func sampleEdge(_ frame: CGImage, x: Int) throws -> [UInt8] {
+            let sample = try XCTUnwrap(frame.cropping(to: CGRect(x: x, y: frame.height / 2, width: 1, height: 1)))
+            var pixel = [UInt8](repeating: 0, count: 4)
+            try pixel.withUnsafeMutableBytes { bytes in
+                let context = try XCTUnwrap(CGContext(data: bytes.baseAddress, width: 1, height: 1,
+                    bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+                context.draw(sample, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            }
+            return pixel
+        }
         var doubleWaitMs: [Double] = []
         var nativeWaitMs: [Double] = []
         var widths: [Int] = []
@@ -7322,16 +7346,11 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             if nativeOnly { nativeWaitMs.append(ms) } else { doubleWaitMs.append(ms) }
             let frame = try XCTUnwrap(image.cgImage)
             widths.append(frame.width)
-            let sample = try XCTUnwrap(frame.cropping(to: CGRect(x: 10, y: frame.height / 2, width: 1, height: 1)))
-            var pixel = [UInt8](repeating: 0, count: 4)
-            try pixel.withUnsafeMutableBytes { bytes in
-                let context = try XCTUnwrap(CGContext(data: bytes.baseAddress, width: 1, height: 1,
-                    bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
-                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
-                context.draw(sample, in: CGRect(x: 0, y: 0, width: 1, height: 1))
-            }
-            let contrast = Int(pixel[nativeOnly ? 1 : 0]) - Int(pixel[nativeOnly ? 0 : 1])
-            if contrast <= 100 {
+            let left = try sampleEdge(frame, x: 10)
+            let right = try sampleEdge(frame, x: frame.width - 11)
+            let contrast = Int(left[nativeOnly ? 1 : 0]) - Int(left[nativeOnly ? 0 : 1])
+            let blueContrast = Int(right[2]) - Int(max(right[0], right[1]))
+            if contrast <= 100 || blueContrast <= 100 {
                 let capture = XCTAttachment(image: image)
                 capture.name = "Reverse page \(page) expected \(color)"
                 capture.lifetime = .keepAlways
@@ -7341,7 +7360,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
                         width: innerWidth, height: innerHeight, x: scrollX, y: scrollY,
                         offset: visualViewport.offsetLeft, scale: visualViewport.scale})
                     """)
-                XCTFail("Reverse page \(page) expected \(color), got \(pixel), size \(frame.width)x\(frame.height), "
+                XCTFail("Reverse page \(page) expected \(color)/blue, got \(left)/\(right), size \(frame.width)x\(frame.height), "
                     + "bounds \(web.bounds), offset \(web.scrollView.contentOffset), "
                     + "insets \(web.scrollView.adjustedContentInset), viewport \(viewport ?? "unknown")")
             }
