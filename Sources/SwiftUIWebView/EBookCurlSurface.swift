@@ -83,13 +83,23 @@ final class EBookCurlSurface: UIView {
             lastRenderedLabelsSignature = canCache ? signature : nil
             return
         }
-        guard bounds.width > 0, bounds.height > 0 else { return }
+        guard bounds.width > 0, bounds.height > 0,
+              views.allSatisfy({ !$0.bounds.isEmpty }) else { return }
+        // The slide face is hosted SwiftUI. Resolve a changed Mark/Undo state
+        // before freezing it, even if the stationary sheet has no layout pass due.
+        if !sheet.markReadContainerView.isHidden {
+            sheet.markReadHost?.view.layoutIfNeeded()
+        }
         let width = min(bounds.width, ceil(views.map { $0.bounds.width }.max() ?? 0) + 2)
         let x = (bounds.width - width) * 0.5
-        let height = ceil(max(top.map { $0.frame.maxY }.max() ?? 0,
+        let stripHeight = ceil(max(top.map { $0.frame.maxY }.max() ?? 0,
                               bottom.map { bounds.height - $0.frame.minY }.max() ?? 0)) + 1
-        guard width > 0, height > 0, height * 2 <= bounds.height else { return }
-        let image = UIGraphicsImageRenderer(size: CGSize(width: width, height: 2 * height)).image { context in
+        // In a short landscape or split window, the strips can overlap.
+        // Packing the entire height makes the shader’s two halves contiguous.
+        let height = min(stripHeight, bounds.height / 2)
+        let format = UIGraphicsImageRendererFormat()
+        if signature.scale > 0 { format.scale = signature.scale }
+        let image = UIGraphicsImageRenderer(size: CGSize(width: width, height: 2 * height), format: format).image { context in
             for view in views {
                 let shift = view.frame.midY > bounds.midY ? bounds.height - 2 * height : 0
                 context.cgContext.saveGState()
