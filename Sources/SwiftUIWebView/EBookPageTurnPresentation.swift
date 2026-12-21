@@ -51,6 +51,23 @@ enum EBookPageTurnMotion {
     }
 }
 
+@MainActor
+struct EBookPageTurnSurface {
+    private weak var window: NSObject?
+    let size: CGSize
+
+    init?(_ view: WKWebView) {
+        guard let window = view.window else { return nil }
+        self.window = window
+        size = view.bounds.size
+    }
+
+    func matches(_ view: WKWebView) -> Bool {
+        guard let window else { return false }
+        return view.window === window && view.bounds.size == size
+    }
+}
+
 /// One outgoing sheet, scoped to the presenting WebView's committed document.
 /// The live destination stays in WebKit. This layer cannot navigate, intercept
 /// hits, capture other windows or publish preview progress and lookup targets.
@@ -67,7 +84,8 @@ final class EBookPageTurnPresentation: NSObject {
     @MainActor
     private final class Turn {
         let id: String
-        let size: CGSize
+        let surface: EBookPageTurnSurface
+        var size: CGSize { surface.size }
         let grabY: CGFloat
         var y: CGFloat
         var displacement: CGFloat = 0
@@ -83,9 +101,9 @@ final class EBookPageTurnPresentation: NSObject {
 #if DEBUG && os(iOS)
         var curl: EBookCurlSurface?
 #endif
-        init(id: String, size: CGSize, y: CGFloat) {
+        init(id: String, surface: EBookPageTurnSurface, y: CGFloat) {
             self.id = id
-            self.size = size
+            self.surface = surface
             grabY = y
             self.y = y
         }
@@ -95,6 +113,11 @@ final class EBookPageTurnPresentation: NSObject {
     private var active: Turn?
     private var deadline: Task<Void, Never>?
     private var animation: Task<Void, Never>?
+
+    func retireIfSurfaceChanged(in view: WKWebView) {
+        guard let active, host === view, !active.surface.matches(view) else { return }
+        retire()
+    }
 
     func retire() {
         if active != nil {
@@ -121,7 +144,7 @@ final class EBookPageTurnPresentation: NSObject {
         let fingerY = CGFloat(max(0, min(1, y))) * view.bounds.height
         if phase == "begin" {
             retire()
-            guard EBookPageTurnStyle.current() == .slide, view.window != nil,
+            guard EBookPageTurnStyle.current() == .slide, let surface = EBookPageTurnSurface(view),
                   view.bounds.width > 1, view.bounds.height > 1 else { return }
 #if os(iOS)
             guard !UIAccessibility.isReduceMotionEnabled,
@@ -130,7 +153,7 @@ final class EBookPageTurnPresentation: NSObject {
             guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
                   !NSApplication.shared.isHidden, view.window?.isMiniaturized == false else { return }
 #endif
-            let turn = Turn(id: id, size: view.bounds.size, y: fingerY)
+            let turn = Turn(id: id, surface: surface, y: fingerY)
             host = view
             active = turn
             touchGate.begin()
@@ -153,7 +176,7 @@ final class EBookPageTurnPresentation: NSObject {
             return
         }
         guard let turn = active, host === view, turn.id == id else { return }
-        if phase == "retire" || view.window == nil || view.bounds.size != turn.size {
+        if phase == "retire" || !turn.surface.matches(view) {
             retire()
             return
         }
@@ -193,8 +216,7 @@ final class EBookPageTurnPresentation: NSObject {
         config.snapshotWidth = NSNumber(value: Double(view.bounds.width * scale))
         view.takeSnapshot(with: config) { [weak self, weak view, weak turn] image, _ in
             guard let self, let turn, self.active === turn, !turn.settling,
-                  let view, self.host === view, view.window != nil, view.bounds.size == turn.size,
-                  let image else { return }
+                  let view, self.host === view, turn.surface.matches(view), let image else { return }
 #if os(iOS)
             let parent = view.layer
             let paperColor = view.underPageBackgroundColor ?? UIColor.systemBackground
@@ -292,7 +314,7 @@ final class EBookPageTurnPresentation: NSObject {
         animation = Task { @MainActor [weak self, weak turn] in
             while !Task.isCancelled {
                 guard let self, let turn, self.active === turn else { return }
-                guard let host = self.host, host.window != nil, host.bounds.size == turn.size else {
+                guard let host = self.host, turn.surface.matches(host) else {
                     self.retire()
                     return
                 }

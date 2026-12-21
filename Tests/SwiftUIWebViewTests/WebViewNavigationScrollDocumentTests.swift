@@ -1,9 +1,48 @@
 import CoreGraphics
 import JavaScriptCore
+import WebKit
 import XCTest
+#if os(iOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 @testable import SwiftUIWebView
 
 final class WebViewNavigationScrollDocumentTests: XCTestCase {
+    @MainActor
+    func testPageTurnSurfaceRequiresItsOriginalWindowAndSize() throws {
+        let frame = CGRect(x: 0, y: 0, width: 400, height: 500)
+        let webView = WKWebView(frame: frame)
+        XCTAssertNil(EBookPageTurnSurface(webView))
+#if os(iOS)
+        let firstWindow = UIWindow(frame: frame)
+        let secondWindow = UIWindow(frame: frame)
+        firstWindow.addSubview(webView)
+#else
+        let firstWindow = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        let secondWindow = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        firstWindow.contentView?.addSubview(webView)
+#endif
+        try withExtendedLifetime(firstWindow) {
+            let origin = try XCTUnwrap(EBookPageTurnSurface(webView))
+            XCTAssertTrue(origin.matches(webView))
+            webView.frame.size.width -= 1
+            XCTAssertFalse(origin.matches(webView))
+            webView.frame = frame
+            XCTAssertTrue(origin.matches(webView))
+            webView.removeFromSuperview()
+            XCTAssertFalse(origin.matches(webView))
+#if os(iOS)
+            secondWindow.addSubview(webView)
+#else
+            secondWindow.contentView?.addSubview(webView)
+#endif
+            XCTAssertFalse(origin.matches(webView))
+            XCTAssertTrue(EBookPageTurnSurface(webView)?.matches(webView) == true)
+        }
+    }
+
     func testIncomingPageMovesFromTheExposedEdgeInBothDirections() {
         for target in [CGFloat(-1), CGFloat(1)] {
             let start = EBookPageTurnMotion.incomingTranslation(offset: 0, target: target, width: 400)
