@@ -4087,9 +4087,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         window.addSubview(web)
         window.makeKeyAndVisible()
         let overlay = SlideTransitionOverlayView(frame: web.bounds)
-#if DEBUG
         overlay.curlEnabled = false
-#endif
         let tracker = PassiveSlideTouchTrackerGestureRecognizer()
         let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
         defer {
@@ -6018,9 +6016,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         window.makeKeyAndVisible()
         let tracker = PassiveSlideTouchTrackerGestureRecognizer()
         let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
-#if DEBUG
         overlay.curlEnabled = false
-#endif
         let probe = FrameProbe()
         let link = CADisplayLink(target: probe, selector: #selector(FrameProbe.tick(_:)))
         link.preferredFramesPerSecond = scene.screen.maximumFramesPerSecond

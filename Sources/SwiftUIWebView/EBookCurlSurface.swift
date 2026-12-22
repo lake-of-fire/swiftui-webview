@@ -1,4 +1,4 @@
-#if DEBUG && os(iOS)
+#if os(iOS)
 import UIKit
 import Metal
 import OSLog
@@ -97,6 +97,7 @@ final class EBookCurlSurface: UIView {
         // In a short landscape or split window, the strips can overlap.
         // Packing the entire height makes the shader’s two halves contiguous.
         let height = min(stripHeight, bounds.height / 2)
+        guard width > 0, height > 0 else { return }
         let format = UIGraphicsImageRendererFormat()
         if signature.scale > 0 { format.scale = signature.scale }
         let image = UIGraphicsImageRenderer(size: CGSize(width: width, height: 2 * height), format: format).image { context in

@@ -1,4 +1,4 @@
-#if DEBUG && os(iOS)
+#if os(iOS)
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import Metal
@@ -224,6 +224,61 @@ final class PageCurlReferenceTests: XCTestCase {
                 add(attachment)
             }
         }
+    }
+
+    func testPageCurlPreferenceFallsBackToLegacyKeyAndPrefersNewKey() throws {
+        let suiteName = "PageCurlPreferenceTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertFalse(EBookPageCurlPreference.isEnabled(in: defaults))
+
+        defaults.set(true, forKey: EBookPageCurlPreference.legacyKey)
+        XCTAssertTrue(EBookPageCurlPreference.isEnabled(in: defaults))
+
+        defaults.set(false, forKey: EBookPageCurlPreference.key)
+        XCTAssertFalse(EBookPageCurlPreference.isEnabled(in: defaults))
+
+        defaults.set(true, forKey: EBookPageCurlPreference.key)
+        XCTAssertTrue(EBookPageCurlPreference.isEnabled(in: defaults))
+    }
+
+    @MainActor
+    func testOverlayTogglingCurlDisabledAndReleaseIfIdleCleanUpResources() {
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 240, height: 360))
+        overlay.curlEnabled = true
+        let image = PageCurlFixtures.page(dark: false, index: 0)
+        overlay.beginSlide(
+            direction: 1,
+            reading: .ltr,
+            kind: .sameSection,
+            currentImage: image,
+            neighborImage: PageCurlFixtures.page(dark: false, index: 1),
+            paperColor: .init(r: 1, g: 1, b: 1, a: 1, isDisplayP3: false),
+            paperLiftMax: 0,
+            isNearBlackPaper: false
+        )
+        overlay.updatePose(progress: 0.35, direction: 1, reading: .ltr, kind: .sameSection)
+
+        if !UIAccessibility.isReduceMotionEnabled && MTLCreateSystemDefaultDevice() != nil {
+            XCTAssertNotNil(overlay.curlRenderer)
+            XCTAssertNotNil(overlay.curlSurface)
+        }
+
+        overlay.curlEnabled = false
+        XCTAssertNil(overlay.curlSurface)
+        XCTAssertNil(overlay.curlRenderer)
+        XCTAssertFalse(overlay.overSheetView.isHidden)
+        XCTAssertFalse(overlay.underSheetView.isHidden)
+        XCTAssertNotEqual(overlay.overSheetView.transform.tx, 0)
+
+        overlay.curlEnabled = true
+        _ = overlay.prepareCurlRenderer()
+        if !UIAccessibility.isReduceMotionEnabled && MTLCreateSystemDefaultDevice() != nil {
+            XCTAssertNotNil(overlay.curlRenderer)
+        }
+        overlay.releaseCurlResourcesIfIdle()
+        XCTAssertNil(overlay.curlRenderer)
     }
 }
 #endif

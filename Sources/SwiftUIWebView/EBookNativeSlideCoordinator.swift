@@ -934,23 +934,31 @@ final class EBookNativeSlideCoordinator {
             overlay.onResolvedCornerRadiiChange = { [weak self] radii in
                 self?.syncSheetCornerRadiiToWebView(radii)
             }
-        }
-#if DEBUG
-        if let overlay = overlayView as? SlideTransitionOverlayView {
             overlay.curlTouch = touchTracker
             notificationTokens.append(notificationCenter.addObserver(
                 forName: UserDefaults.didChangeNotification, object: UserDefaults.standard, queue: .main
             ) { [weak self, weak overlay] _ in
-                Task { @MainActor in
+                MainActor.assumeIsolated {
                     guard let self, let overlay, overlay.curlEnabled != EBookPageCurlPreference.isEnabled else { return }
                     overlay.curlEnabled = EBookPageCurlPreference.isEnabled
-                    if let state = self.knownState {
+                    if overlay.curlEnabled, let state = self.knownState {
+                        self.prepareCurlWindow(around: state.pageIndex, context: state.context)
+                    }
+                }
+            })
+            notificationTokens.append(notificationCenter.addObserver(
+                forName: UIAccessibility.reduceMotionStatusDidChangeNotification, object: nil, queue: .main
+            ) { [weak self, weak overlay] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let overlay else { return }
+                    if UIAccessibility.isReduceMotionEnabled {
+                        overlay.releaseCurlResourcesIfIdle()
+                    } else if overlay.curlEnabled, let state = self.knownState {
                         self.prepareCurlWindow(around: state.pageIndex, context: state.context)
                     }
                 }
             })
         }
-#endif
 
         touchTracker.webContentView = { [weak host] in
             guard let host, !host.isWebViewUnloaded else { return nil }
@@ -991,6 +999,7 @@ final class EBookNativeSlideCoordinator {
         let activation = UIApplication.didBecomeActiveNotification
         observe(UIApplication.didReceiveMemoryWarningNotification) { coordinator in
             coordinator.cancelDisplayPreparationTasks()
+            (coordinator.overlayView as? SlideTransitionOverlayView)?.releaseCurlResourcesIfIdle()
             coordinator.invalidateAndPurge(reason: "memoryWarning", rescheduleHarvest: false)
         }
 #elseif os(macOS)
@@ -1123,7 +1132,7 @@ final class EBookNativeSlideCoordinator {
     }
 
     private func cancelDisplayPreparationTasks() {
-#if DEBUG && os(iOS)
+#if os(iOS)
         (overlayView as? SlideTransitionOverlayView)?.curlRenderer?.textures.discard()
 #endif
         for task in displayPreparationTasks.values {
@@ -1134,7 +1143,7 @@ final class EBookNativeSlideCoordinator {
     }
 
     private func cancelDisplayPreparationTasks(for entryIDs: [UInt64]) {
-#if DEBUG && os(iOS)
+#if os(iOS)
         (overlayView as? SlideTransitionOverlayView)?.curlRenderer?.textures.discard(entryIDs)
 #endif
         for entryID in entryIDs {
@@ -1241,7 +1250,7 @@ final class EBookNativeSlideCoordinator {
         }
     }
 
-#if DEBUG && os(iOS)
+#if os(iOS)
     private func prepareCurlWindow(around page: Int, context: EBookSlideSnapshotContext) {
         guard let renderer = (overlayView as? SlideTransitionOverlayView)?.prepareCurlRenderer() else { return }
         // Forward curls use the current sheet, backward curls the previous.
@@ -1257,10 +1266,8 @@ final class EBookNativeSlideCoordinator {
         around anchorPage: Int,
         context: EBookSlideSnapshotContext
     ) {
-#if DEBUG && os(iOS)
-        prepareCurlWindow(around: anchorPage, context: context)
-#endif
 #if os(iOS)
+        prepareCurlWindow(around: anchorPage, context: context)
         let radius = EBookSlideSnapshotRingBuffer<WebViewSnapshotPlatformImage>.displayPreparationRadius
         let nearEntries = ringBuffer.entriesWithin(radius: radius, of: anchorPage, context: context)
         for entry in nearEntries {
@@ -5352,12 +5359,10 @@ final class EBookNativeSlideCoordinator {
                 expectedEntryID: entryID
             ) == true {
                 self?.preparedDisplayEntryIDs.insert(entryID)
-#if DEBUG
                 if let self, let state = self.knownState, key.context == state.context,
                    abs(key.pageIndex - state.pageIndex) <= 1 {
                     self.prepareCurlWindow(around: state.pageIndex, context: state.context)
                 }
-#endif
             }
         }
 #endif
