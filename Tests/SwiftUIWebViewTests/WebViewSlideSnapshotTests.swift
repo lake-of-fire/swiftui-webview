@@ -122,6 +122,26 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertNil(buffer.next)
     }
 
+    func testHarvestCurtainRequiresCurrentVisitAndMarkerEvenWhenSlideCacheMatches() {
+        let context = makeContext(totalPages: 12)
+        var buffer = EBookSlideSnapshotRingBuffer<String>()
+        for hidden in [true, false] {
+            func key(_ paint: String?) -> EBookSlideSnapshotCacheKey {
+                .init(context: context, pageIndex: 4, capturedNavHidden: hidden,
+                      trackingSignature: "stable", readProofToken: nil, stationaryPaint: paint)
+            }
+            XCTAssertTrue(buffer.store("preview", for: key(nil), anchorPage: hidden ? 3 : 5))
+            XCTAssertNotNil(buffer.matchingEntry(forPage: 4, context: context,
+                requiredNavHidden: hidden, requiredTrackingSignature: "stable"))
+            XCTAssertNil(buffer.stationaryImage(for: key("1:0")))
+            XCTAssertNil(buffer.stationaryImage(for: key(nil)))
+            XCTAssertTrue(buffer.store("settled", for: key("1:0"), anchorPage: 4))
+            XCTAssertEqual(buffer.stationaryImage(for: key("1:0")), "settled")
+            XCTAssertNil(buffer.stationaryImage(for: key("1:1")), "Mark updated during capture")
+            XCTAssertNil(buffer.stationaryImage(for: key("3:0")), "Back on the page after a round trip")
+        }
+    }
+
     func testRingBufferTrackingSignatureTriggersSoftReharvestWithoutPurgingLayoutFallback() {
         var buffer = EBookSlideSnapshotRingBuffer<String>()
         let ctx = makeContext(totalPages: 6)
@@ -688,6 +708,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             "loading",
             "pendingNavTransition",
             "navTransitionInFlight",
+            "paintInFlight",
             "pendingTrackingRefresh",
             "hydrationInFlight",
             "unsettledMetrics",
@@ -6041,7 +6062,11 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             if !isActive { coverReleasedAt = CACurrentMediaTime() }
         }
         coordinator.callAsyncJSOverrideForTesting = { body, args in
-            if body.contains("canRunSilentSnapshotHarvest") { return state }
+            if body.contains("canRunSilentSnapshotHarvest") {
+                var preflight = state
+                preflight["stationaryPaint"] = "\(committedSequences.count):0"
+                return preflight
+            }
             if body.contains("beginSilentSnapshotPeek"), let page = args["page"] as? Int {
                 if passStart == nil {
                     passStart = CACurrentMediaTime()
@@ -6546,7 +6571,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
     }
 
     @MainActor
-    func testMarkReadFeedbackKeepsUnreadSizeUntilUndoExpires() {
+    func testMarkReadFeedbackStaysFullSizeUntilUndoExpires() {
         for hidden in [false, true] {
             let unread = EBookMarkReadFace(isRead: false, navigationHidden: hidden)
             let pending = EBookMarkReadFace(isRead: false, navigationHidden: hidden, isCommandPending: true)
@@ -6554,9 +6579,11 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             let undo = EBookMarkReadFace(isRead: true, canUnmark: true, navigationHidden: hidden)
             let expired = EBookMarkReadFace(isRead: true, navigationHidden: hidden)
 
-            for face in [unread, pending, earlyRead, undo] {
-                XCTAssertEqual(face.diameter, hidden ? 37 : 43)
-                XCTAssertEqual(face.renderedNavigationHidden, hidden)
+            XCTAssertEqual(unread.diameter, hidden ? 37 : 43)
+            XCTAssertEqual(unread.renderedNavigationHidden, hidden)
+            for face in [pending, earlyRead, undo] {
+                XCTAssertEqual(face.diameter, 43)
+                XCTAssertFalse(face.renderedNavigationHidden)
             }
             XCTAssertFalse(pending.isRead)
             XCTAssertFalse(earlyRead.canUnmark)
@@ -6572,7 +6599,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(pending.readFillOpacity, 0.85)
             XCTAssertFalse(undoing.showsGreenCheck)
             XCTAssertLessThan(undoing.readFillOpacity, pending.readFillOpacity)
-            XCTAssertEqual(undoing.diameter, unread.diameter)
+            XCTAssertEqual(undoing.diameter, 43)
             XCTAssertLessThan(pending.readFillOpacity, undo.readFillOpacity)
             XCTAssertEqual(earlyRead.readFillOpacity, pending.readFillOpacity)
             XCTAssertEqual(expired.readFillOpacity, undo.readFillOpacity)
@@ -6600,7 +6627,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
                 XCTAssertFalse(labels.markReadIsRead)
                 XCTAssertFalse(labels.markReadCanUnmark)
                 XCTAssertEqual(labels.markReadCommandPending, pending)
-                XCTAssertEqual(sheet.markReadFace?.diameter, hidden ? 37 : 43)
+                XCTAssertEqual(sheet.markReadFace?.diameter, hidden && !pending ? 37 : 43)
                 XCTAssertEqual((sheet.markReadFace?.readFillOpacity ?? 0) > 0, pending)
             }
         }
@@ -6630,7 +6657,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
                 }
                 sheet.applyLabels(resolve())
                 XCTAssertEqual(sheet.markReadFace?.state, expected)
-                XCTAssertEqual(sheet.markReadFace?.diameter, hidden ? 37 : 43)
+                XCTAssertEqual(sheet.markReadFace?.diameter, 43)
                 sheet.applyLabels(resolve(chained: true))
                 XCTAssertEqual(sheet.markReadFace?.state, undo ? .unread : .undoable)
 
@@ -6899,8 +6926,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         begin(78, from: 4, to: 3)
         XCTAssertEqual(coordinator.activeSessionSeqForTesting, 78)
         XCTAssertEqual(overlay.overSheetView.markReadFace?.isRead, true)
-        let undoDiameter: CGFloat = overlay.overSheetView.markReadFace?.navigationHidden == true ? 37 : 43
-        XCTAssertEqual(overlay.overSheetView.markReadFace?.diameter, retirement == .duringReverse ? undoDiameter : 23)
+        XCTAssertEqual(overlay.overSheetView.markReadFace?.diameter, retirement == .duringReverse ? 43 : 23)
         guard retirement == .duringReverse else { return }
 
         coordinator.handleMessage(["action": "pageUndoRetired", "packageURL": context.packageURL,
@@ -7055,7 +7081,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         overlay.updateNeighborChromeLabels(incomingUndo, direction: 1)
         overlay.layoutIfNeeded()
         XCTAssertTrue(incomingUndo.markReadCanUnmark)
-        XCTAssertEqual(overlay.underSheetView.markReadFace?.diameter, 37)
+        XCTAssertEqual(overlay.underSheetView.markReadFace?.diameter, 43)
 
         // Both the original read face and the newly marked neighbor stay
         // centered in the same 43pt control as the live SwiftUI overlay.
@@ -8310,6 +8336,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             "sectionIndex": 0, "pageIndex": 2, "totalPages": 10, "liveNavHidden": false,
             "presentationSignature": "light", "trackingSignature": "sig-1",
             "themeBackground": "#ffffff", "reading": "ltr", "hasPrevSection": true, "hasNextSection": true,
+            "stationaryPaint": "2:1", "currentPageIsRead": true,
         ]
         var sawBeginSilentPeek = false
         var events: [String] = []
@@ -8338,7 +8365,8 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             return ["ok": true]
         }
 
-        // Pre-seed page 2 (current) so idle harvest skips takeSnapshot and enters speculative peek for neighbors.
+        // The page we just landed on is a previously harvested neighbor.
+        // Its tracking key matches but its paint predates this visit.
         let img = makeTestImage(color: .systemIndigo)
         coordinator.storeSnapshotForTesting(img, for: .init(context: ctx, pageIndex: 2, capturedNavHidden: false, trackingSignature: "sig-1"), anchorPage: 2)
         coordinator.storeSnapshotForTesting(img, for: .init(context: ctx, pageIndex: 3, capturedNavHidden: true, trackingSignature: "sig-1"), anchorPage: 2)
@@ -8350,6 +8378,9 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         }
         XCTAssertTrue(sawBeginSilentPeek, "Idle harvest should have entered speculative peek for missing neighbor")
         XCTAssertTrue(coordinator.isPeekActiveForTesting)
+        let curtain = try XCTUnwrap(overlay.curtainImage)
+        XCTAssertEqual(curtain.size.width, host.webView.bounds.width, accuracy: 1,
+                       "Speculative 20pt fixture image flashed over the settled page")
 
         // Interrupt directly via handleBegin (no preceding handleTouchesBegan).
         coordinator.handleMessage([
@@ -9158,7 +9189,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         guard let hitRead = window.hitTest(controlCenter, with: nil) as? EBookMarkReadControlView else {
             return XCTFail("Expected Undo to hit EBookMarkReadControlView")
         }
-        XCTAssertTrue(hitRead.renderedNavigationHiddenForTesting)
+        XCTAssertFalse(hitRead.renderedNavigationHiddenForTesting)
         assertStablePressSize(hitRead)
         hitRead.sendActions(for: .touchUpInside)
         XCTAssertEqual(tapCount, 3)
@@ -9474,6 +9505,16 @@ final class WebViewSlideSnapshotTests: XCTestCase {
 
     @MainActor
     func testRapidFiveSwipeBurstCoalescesIntermediateCommitsAndPreservesCancelRollback() async throws {
+        try await exerciseRapidFiveSwipeBurst(heldDrags: false)
+    }
+
+    @MainActor
+    func testRapidMovingContactsChainBeforeReleaseEvenWithDelayedTouchTargets() async throws {
+        try await exerciseRapidFiveSwipeBurst(heldDrags: true)
+    }
+
+    @MainActor
+    private func exerciseRapidFiveSwipeBurst(heldDrags: Bool) async throws {
         guard !UIAccessibility.isReduceMotionEnabled,
               let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
                 .first(where: { $0.activationState == .foregroundActive }) else {
@@ -9534,11 +9575,20 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             let startUptime = t0 + offsetMs / 1000.0
             let startEpoch = baseEpochMs + offsetMs
             tracker.beginSyntheticTouchForTesting(x: 300, y: 420, timeMs: offsetMs, startUptime: startUptime, startEpochMs: startEpoch)
+            if heldDrags && !step.isMultiple(of: 2) {
+                tracker.moveSyntheticTouchForTesting(x: 265, y: 420, timeMs: offsetMs + 9, nowUptime: startUptime + 0.009)
+            }
             sendSlideTouchTarget(coordinator, web, x: 300, y: 420, startEpochMs: startEpoch + 3)
-            if step == 0 {
+            if heldDrags || step == 0 {
                 tracker.moveSyntheticTouchForTesting(x: 200, y: 420, timeMs: offsetMs + 14, nowUptime: startUptime + 0.014)
             }
-            tracker.endSyntheticTouchForTesting(x: 100, y: 420, timeMs: offsetMs + 28, nowUptime: startUptime + 0.028)
+            if heldDrags {
+                tracker.moveSyntheticTouchForTesting(x: 155, y: 420, timeMs: offsetMs + 35, nowUptime: startUptime + 0.035)
+                XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 3 + step,
+                               "Drag \(step + 1) must take over before lift-off")
+            }
+            let durationMs = heldDrags ? 55.0 : 28.0
+            tracker.endSyntheticTouchForTesting(x: 100, y: 420, timeMs: offsetMs + durationMs, nowUptime: startUptime + durationMs / 1000)
             XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 3 + step,
                            "Swipe \(step + 1) of 5 must respond immediately without dropping")
         }
@@ -9570,8 +9620,15 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 6)
         // Swipe back 6 -> 5 (defers 6)
         tracker.beginSyntheticTouchForTesting(x: 90, y: 420, timeMs: 65, startUptime: tBack + 0.065, startEpochMs: backEpoch + 65)
+        if heldDrags {
+            tracker.moveSyntheticTouchForTesting(x: 125, y: 420, timeMs: 75, nowUptime: tBack + 0.075)
+        }
         sendSlideTouchTarget(coordinator, web, x: 90, y: 420, startEpochMs: backEpoch + 67)
-        tracker.endSyntheticTouchForTesting(x: 290, y: 420, timeMs: 93, nowUptime: tBack + 0.093)
+        if heldDrags {
+            tracker.moveSyntheticTouchForTesting(x: 210, y: 420, timeMs: 98, nowUptime: tBack + 0.098)
+            XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 5)
+        }
+        tracker.endSyntheticTouchForTesting(x: 290, y: 420, timeMs: heldDrags ? 120 : 93, nowUptime: tBack + (heldDrags ? 0.120 : 0.093))
         XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 5)
         // Drag 5 -> 4 slightly and cancel back to 5
         tracker.beginSyntheticTouchForTesting(x: 90, y: 420, timeMs: 130, startUptime: tBack + 0.130, startEpochMs: backEpoch + 130)

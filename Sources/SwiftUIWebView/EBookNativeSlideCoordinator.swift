@@ -347,6 +347,7 @@ final class EBookNativeSlideCoordinator {
              "loading",
              "pendingNavTransition",
              "navTransitionInFlight",
+             "paintInFlight",
              "pendingTrackingRefresh",
              "hydrationInFlight",
              "unsettledMetrics",
@@ -5304,13 +5305,15 @@ final class EBookNativeSlideCoordinator {
         updatePageUndoSequence((preflight["pageUndoSequence"] as? NSNumber)?.uint64Value ?? 0)
         recordCurrentPageReadState(PageReadSample(preflight), pageIndex: currentPage, context: context, trackingSignature: trackingSignature)
 
-        // Step A: Capture stationary `current` if missing or stale for liveNavHidden/trackingSignature.
-        var currentImage = ringBuffer.matchingEntry(
-            forPage: currentPage,
-            context: context,
-            requiredNavHidden: liveNavHidden,
-            requiredTrackingSignature: trackingSignature
-        )?.image
+        // A turn may have landed on a speculative neighbor with exactly the
+        // same tracking signature. Never alternate that image with live pixels
+        // between batches. Reuse one verified capture throughout this visit.
+        let currentKey = EBookSlideSnapshotCacheKey(
+            context: context, pageIndex: currentPage, capturedNavHidden: liveNavHidden,
+            trackingSignature: trackingSignature, readProofToken: nil,
+            stationaryPaint: preflight["stationaryPaint"] as? String
+        )
+        var currentImage = ringBuffer.stationaryImage(for: currentKey)
 
         let harvestPassStart = CACurrentMediaTime()
         if currentImage == nil {
@@ -5337,7 +5340,10 @@ final class EBookNativeSlideCoordinator {
                   (verify["totalPages"] as? NSNumber)?.intValue == totalPages,
                   (verify["liveNavHidden"] as? Bool) == liveNavHidden,
                   (verify["presentationSignature"] as? String) == presentationSignature,
-                  (verify["trackingSignature"] as? String) == trackingSignature else {
+                  (verify["trackingSignature"] as? String) == trackingSignature,
+                  (verify["stationaryPaint"] as? String) == currentKey.stationaryPaint,
+                  (verify["currentPageIsRead"] as? Bool) == (preflight["currentPageIsRead"] as? Bool),
+                  preflightRevision == stateReadyRevision else {
                 Self.trace("harvestCurrent VERIFY_MISMATCH p=\(currentPage) snapMs=\(curSnapMs)")
                 if harvestGate.isCurrent(token), activeSession == nil, knownState?.enabled == true {
                     scheduleIdleHarvest()
@@ -5346,15 +5352,8 @@ final class EBookNativeSlideCoordinator {
             }
             Self.trace("harvestCurrent OK p=\(currentPage) snapMs=\(curSnapMs)")
             guard harvestGate.isCurrent(token) else { return }
-            let verifiedTrackingSignature = (verify["trackingSignature"] as? String) ?? trackingSignature
-            let key = EBookSlideSnapshotCacheKey(
-                context: context,
-                pageIndex: currentPage,
-                capturedNavHidden: liveNavHidden,
-                trackingSignature: verifiedTrackingSignature
-            )
-            if let entryID = storeInRingBuffer(captured, for: key, anchorPage: currentPage, maxNeighbors: maxNeighbors) {
-                scheduleBackgroundDisplayPreparation(for: captured, key: key, entryID: entryID)
+            if let entryID = storeInRingBuffer(captured, for: currentKey, anchorPage: currentPage, maxNeighbors: maxNeighbors) {
+                scheduleBackgroundDisplayPreparation(for: captured, key: currentKey, entryID: entryID)
             }
             currentImage = captured
         }

@@ -72,6 +72,9 @@ public struct EBookSlideSnapshotCacheKey: Equatable, Hashable, Sendable {
     public let capturedNavHidden: Bool
     public let trackingSignature: String
     let readProofToken: Int?
+    // Only a verified capture of the settled live page can cover background
+    // work. A neighbor can match layout and tracking yet contain preview paint.
+    let stationaryPaint: String?
 
     public init(
         context: EBookSlideSnapshotContext,
@@ -90,8 +93,10 @@ public struct EBookSlideSnapshotCacheKey: Equatable, Hashable, Sendable {
         pageIndex: Int,
         capturedNavHidden: Bool,
         trackingSignature: String,
-        readProofToken: Int?
+        readProofToken: Int?,
+        stationaryPaint: String? = nil
     ) {
+        self.stationaryPaint = stationaryPaint
         self.context = context
         self.pageIndex = pageIndex
         self.capturedNavHidden = capturedNavHidden
@@ -396,6 +401,12 @@ public struct EBookSlideSnapshotRingBuffer<Image> {
             }
         }
         return result
+    }
+
+    func stationaryImage(for key: EBookSlideSnapshotCacheKey) -> Image? {
+        guard key.stationaryPaint != nil, let entry = entriesByPage[key.pageIndex],
+              entry.key == key else { return nil }
+        return entry.image
     }
 
     public func matchingEntry(

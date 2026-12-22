@@ -76,7 +76,9 @@ public struct EBookMarkReadFace: View {
     }
 
     var renderedNavigationHidden: Bool {
-        navigationHidden && !isCompactRead
+        // Navigation scales only the unread affordance. Pending and
+        // reversible actions must keep the same footprint across a card handoff.
+        navigationHidden && state == .unread
     }
 
     // Pending feedback is visual only. The read bit and Undo eligibility
@@ -174,7 +176,7 @@ private struct EBookMarkReadControlHostRoot: View {
                 animatesNavigationTransition
                     ? .easeOut(duration: navigationTransitionDuration)
                     : nil,
-                value: navigationHidden
+                value: control.renderedNavigationHidden
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .ignoresSafeArea()
