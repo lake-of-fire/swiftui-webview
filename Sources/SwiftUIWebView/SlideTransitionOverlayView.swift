@@ -805,14 +805,29 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
     let edgeShadowView = SlideEdgeShadowView()
     internal var spinnerAppearanceDelay: TimeInterval = SlideSheetLayerView.defaultLoadingSpinnerDelay
 
-#if DEBUG
     weak var curlTouch: PassiveSlideTouchTrackerGestureRecognizer?
     private(set) var curlSurface: EBookCurlSurface?
     private var visibleCurlPose: (progress: Double, direction: Int, reading: EBookSlideReadingDirection, kind: EBookSlideKind)?
     private(set) var curlRenderer: CurlRenderer?
     var curlEnabled = EBookPageCurlPreference.isEnabled {
         didSet {
-            if !curlEnabled { curlRenderer = nil }
+            if !curlEnabled {
+                let pose = visibleCurlPose
+                endCurl()
+                curlRenderer = nil
+                if let pose {
+                    overSheetView.isHidden = false
+                    underSheetView.isHidden = false
+                    updatePose(progress: pose.progress, direction: pose.direction, reading: pose.reading, kind: pose.kind)
+                }
+            }
+        }
+    }
+
+    func releaseCurlResourcesIfIdle() {
+        curlRenderer?.textures.discard()
+        if curlSurface == nil {
+            curlRenderer = nil
         }
     }
 
@@ -864,7 +879,6 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         underSheetView.isHidden = amount <= 0
         return true
     }
-#endif
 
     private weak var lastDestinationSheet: SlideSheetLayerView?
     private var slideLayersActive = false
@@ -986,7 +1000,6 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         overSheetView.center = CGPoint(x: bounds.midX, y: bounds.midY)
         refreshSheetCornerRadii(force: true)
         layoutEdgeShadowBounds()
-#if DEBUG
         if let curlSurface, curlSurface.frame != bounds {
             if bounds.width <= 1 || bounds.height <= 1 {
                 let hadVisiblePose = visibleCurlPose != nil
@@ -1002,7 +1015,6 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
                 refreshCurl()
             }
         }
-#endif
     }
 
     func showCurtain(_ image: UIImage) {
@@ -1043,6 +1055,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         restoreLiveUnderSheet()
         isHidden = false
         curtainImageView.isHidden = true
+        endCurl()
 
         // Ensure z-order: underSheetView < edgeShadowView < overSheetView < curtainImageView
         // Only mutate subview order when needed to avoid invalidating CoreAnimation layer trees on every swipe.
@@ -1134,8 +1147,6 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
             setNeedsLayout()
             layoutIfNeeded()
         }
-#if DEBUG
-        endCurl()
         if kind != .rubberBand, let image = overSheetView.imageView.image,
            let renderer = prepareCurlRenderer() {
             let touch = curlTouch
@@ -1159,7 +1170,6 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
                 curlSurface = surface
             }
         }
-#endif
     }
 
     func setChromeLabels(
@@ -1178,10 +1188,8 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
             underSheetView.applyLabels(current)
             overSheetView.applyLabels(neighbor)
         }
-#if DEBUG
         curlSurface?.updateLabels(from: overSheetView)
         refreshCurl()
-#endif
     }
 
     func updateNeighborChromeLabels(
@@ -1193,10 +1201,8 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
             underSheetView.applyLabels(neighbor)
         } else {
             overSheetView.applyLabels(neighbor)
-#if DEBUG
             curlSurface?.updateLabels(from: overSheetView)
             refreshCurl()
-#endif
         }
     }
 
@@ -1207,10 +1213,8 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
             labels.retireMarkReadUndo()
             sheet.applyLabels(labels)
         }
-#if DEBUG
         curlSurface?.updateLabels(from: overSheetView)
         refreshCurl()
-#endif
     }
 
     // The compositor can move a frozen page against another snapshot or
@@ -1236,9 +1240,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         case .rubberBand:
             return false
         }
-#if DEBUG
         guard curlSurface == nil else { return false }
-#endif
         let count = max(2, Int(ceil(durationMs * 0.12)))
         let poses = (0...count).map { index in
             let progress = EBookSlideGeometry.settleProgress(
@@ -1307,12 +1309,10 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         guard width > 0, bounds.height > 0 else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-#if DEBUG
         if applyCurl(progress: progress, direction: direction, reading: reading, kind: kind) {
             CATransaction.commit()
             return
         }
-#endif
         if kind == .rubberBand {
             let offsetX = EBookSlideGeometry.edgeRubberBandOffset(
                 value: progress,
@@ -1399,9 +1399,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
             underSheetView.updateImage(image)
         } else {
             overSheetView.updateImage(image)
-#if DEBUG
             refreshCurl(replacing: image)
-#endif
         }
     }
 
@@ -1463,9 +1461,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
 
     func lockCommittedCover(direction: Int) {
         clearCachedSettle()
-#if DEBUG
         endCurl()
-#endif
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         edgeShadowView.setOpacityFactor(0)
@@ -1494,9 +1490,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
 
     func hideSlideLayers() {
         clearCachedSettle()
-#if DEBUG
         endCurl()
-#endif
         slideLayersActive = false
         lastDestinationSheet = nil
         restoreLiveUnderSheet()

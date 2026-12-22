@@ -38,11 +38,9 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
     static let lateTouchTargetWindowSeconds: CFTimeInterval = 0.35
 
     private var trackedTouchID: ObjectIdentifier?
-#if DEBUG
     // Bind vertical samples to the accepted contact. A later gesture must
     // never steer the outgoing turn while its spring is still settling.
     weak var curlTarget: EBookCurlSurface?
-#endif
     private var suppressUntilAllTouchesEnd = false
     private(set) var startX: CGFloat = 0
     private(set) var latestX: CGFloat = 0
@@ -263,9 +261,7 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         startEpochMs: Double
     ) {
         trackedTouchID = id
-#if DEBUG
         curlTarget = nil
-#endif
         startX = x
         latestX = x
         startY = y
@@ -305,9 +301,7 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         maxAbsDeltaY = max(maxAbsDeltaY, abs(y - startY))
         evaluateHorizontalClaimLatch(dx: x - startX, dy: y - startY, nowUptime: nowUptime)
         recordSample(x: x, timeMs: timeMs)
-#if DEBUG
         curlTarget?.currentY = y
-#endif
         onTouchMoved?(x, timeMs)
     }
 
@@ -357,10 +351,8 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         trackedTouchID = nil
         maxAbsDeltaX = 0
         maxAbsDeltaY = 0
-#if DEBUG
         curlTarget?.currentY = y
         curlTarget = nil
-#endif
         onTouchEnded?(x, timeMs, cancelled)
     }
 

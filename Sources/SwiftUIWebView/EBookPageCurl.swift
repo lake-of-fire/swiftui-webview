@@ -1,11 +1,22 @@
-#if DEBUG && os(iOS)
+#if os(iOS)
 import UIKit
 import MetalKit
 import OSLog
 
 public enum EBookPageCurlPreference {
-    public static let key = "debug.ebookPageCurl"
-    static var isEnabled: Bool { UserDefaults.standard.bool(forKey: key) }
+    public static let key = "ebookPageCurlEnabled"
+    public static let legacyKey = "debug.ebookPageCurl"
+
+    public static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        if defaults.object(forKey: key) != nil {
+            return defaults.bool(forKey: key)
+        }
+        return defaults.bool(forKey: legacyKey)
+    }
+
+    public static var isEnabled: Bool {
+        isEnabled(in: .standard)
+    }
 }
 
 enum CurlMetrics {
