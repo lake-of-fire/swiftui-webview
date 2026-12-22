@@ -10563,5 +10563,189 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             XCTAssertFalse(coordinator.canStartNativeIdleSlideNow(), name)
         }
     }
+
+    @MainActor
+    func testLiveUnderneathSublayerShiftMatchesShiftedDomTouchTargetAndChainsEdgeStripDrag() async throws {
+        XCTAssertTrue(EBookNativeSlideCoordinator.isTransientHarvestPreflightFailure(reason: "pendingPageTrackingRefresh"))
+
+        for reading in [EBookSlideReadingDirection.rtl, .ltr] {
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+            window.rootViewController = UIViewController()
+            let host = MockSlideHost(frame: window.bounds)
+            host.enablesImmediateNativeIdleTouchSlide = true
+            let web = host.webView
+            let overlay = SlideTransitionOverlayView(frame: window.bounds)
+            window.rootViewController?.view.addSubview(web)
+            window.rootViewController?.view.addSubview(overlay)
+            window.makeKeyAndVisible()
+            overlay.curlEnabled = false
+
+            let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+            web.addGestureRecognizer(tracker)
+            let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
+            defer {
+                coordinator.teardown()
+                web.removeGestureRecognizer(tracker)
+                window.isHidden = true
+            }
+
+            let ctx = EBookSlideSnapshotContext(
+                packageURL: "ebook://sublayer-shift-\(reading.rawValue)",
+                sectionIndex: 0,
+                totalPages: 10,
+                presentationSignature: "light",
+                viewportSize: web.bounds.size
+            )
+            coordinator.handleMessage([
+                "action": "stateReady",
+                "enabled": true,
+                "packageURL": ctx.packageURL,
+                "sectionIndex": 0,
+                "pageIndex": 1,
+                "totalPages": 10,
+                "liveNavHidden": true,
+                "presentationSignature": "light",
+                "trackingSignature": "sig-1",
+                "themeBackground": "#ffffff",
+                "reading": reading.rawValue,
+                "hasPrevSection": false,
+                "hasNextSection": true,
+            ], webView: web)
+            // Cache page 1 only so the forward swipe to page 2 triggers startLiveUnderneathJump.
+            coordinator.storeSnapshotForTesting(
+                makeTestImage(),
+                for: .init(context: ctx, pageIndex: 1, capturedNavHidden: true, trackingSignature: "sig-1"),
+                anchorPage: 1
+            )
+            coordinator.callAsyncJSOverrideForTesting = { body, args in
+                if body.contains("beginLiveSlideMissJump") {
+                    return ["ok": true, "page": args["page"] ?? 2, "totalPages": 10]
+                }
+                return ["ok": true, "committed": true, "moved": true, "sectionIndex": 0, "pageIndex": 2, "totalPages": 10]
+            }
+
+            // Drag 1: forward swipe p1 -> p2 with cache miss triggers live-underneath reveal.
+            let t0 = CACurrentMediaTime()
+            let epoch0 = Date().timeIntervalSince1970 * 1000.0
+            let forwardStartX: CGFloat = reading == .rtl ? 120 : 280
+            let forwardMoveX: CGFloat = reading == .rtl ? 220 : 180
+            let forwardEndX: CGFloat = reading == .rtl ? 280 : 120
+            tracker.beginSyntheticTouchForTesting(x: forwardStartX, y: 300, timeMs: 0, startUptime: t0, startEpochMs: epoch0)
+            sendSlideTouchTarget(coordinator, web, x: Double(forwardStartX), y: 300, startEpochMs: epoch0 + 2)
+            tracker.moveSyntheticTouchForTesting(x: forwardMoveX, y: 300, timeMs: 12, nowUptime: t0 + 0.012)
+            let deadline = ContinuousClock.now + .seconds(2)
+            while abs(web.layer.sublayerTransform.m41) < 10 && ContinuousClock.now < deadline {
+                await Task.yield()
+            }
+            let shiftX = web.layer.sublayerTransform.m41
+            XCTAssertGreaterThan(abs(shiftX), 10, "Live-underneath forward slide must apply sublayerTransform.m41 (\(reading.rawValue))")
+            tracker.endSyntheticTouchForTesting(x: forwardEndX, y: 300, timeMs: 24, nowUptime: t0 + 0.024)
+            let turn1Seq = try XCTUnwrap(coordinator.activeSessionSeqForTesting)
+            XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 2)
+
+            // Case A: While Turn 1 is settling with sublayerTransform.m41 != 0, a touch landing inside
+            // the shifted WKContentView reports shifted DOM coordinates (x - m41) and MUST match & chain!
+            let innerTouchX: CGFloat = 195
+            let shiftedDomX = Double(innerTouchX - shiftX)
+            let epoch1 = epoch0 + 60
+            tracker.beginSyntheticTouchForTesting(x: innerTouchX, y: 300, timeMs: 60, startUptime: t0 + 0.060, startEpochMs: epoch1)
+            XCTAssertFalse(tracker.activeTouchMissedShiftedSublayer)
+            sendSlideTouchTarget(coordinator, web, x: shiftedDomX, y: 300, startEpochMs: epoch1 + 2)
+            let innerMoveX: CGFloat = reading == .rtl ? innerTouchX + 60 : innerTouchX - 60
+            tracker.moveSyntheticTouchForTesting(x: innerMoveX, y: 300, timeMs: 74, nowUptime: t0 + 0.074)
+            XCTAssertNotEqual(coordinator.activeSessionSeqForTesting, turn1Seq, "Shifted DOM touchTarget must chain forward slide (\(reading.rawValue))")
+            XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 3, "Shifted DOM touchTarget must advance to page 3 (\(reading.rawValue))")
+            tracker.endSyntheticTouchForTesting(x: reading == .rtl ? innerTouchX + 110 : innerTouchX - 110, y: 300, timeMs: 88, nowUptime: t0 + 0.088)
+        }
+
+        // Case B: Touch landing in the exposed edge strip shifted off WKContentView's bounds
+        // (where WebKit never fires pointerdown) must still chain on horizontal drag while settling.
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        window.rootViewController = UIViewController()
+        let host = MockSlideHost(frame: window.bounds)
+        host.enablesImmediateNativeIdleTouchSlide = true
+        let web = host.webView
+        let overlay = SlideTransitionOverlayView(frame: window.bounds)
+        window.rootViewController?.view.addSubview(web)
+        window.rootViewController?.view.addSubview(overlay)
+        window.makeKeyAndVisible()
+        overlay.curlEnabled = false
+
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        web.addGestureRecognizer(tracker)
+        let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
+        defer {
+            coordinator.teardown()
+            web.removeGestureRecognizer(tracker)
+            window.isHidden = true
+        }
+        let ctx = EBookSlideSnapshotContext(
+            packageURL: "ebook://edge-strip-chain",
+            sectionIndex: 0,
+            totalPages: 10,
+            presentationSignature: "light",
+            viewportSize: web.bounds.size
+        )
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": true,
+            "packageURL": ctx.packageURL,
+            "sectionIndex": 0,
+            "pageIndex": 1,
+            "totalPages": 10,
+            "liveNavHidden": true,
+            "presentationSignature": "light",
+            "trackingSignature": "sig-1",
+            "themeBackground": "#ffffff",
+            "reading": "rtl",
+            "hasPrevSection": false,
+            "hasNextSection": true,
+        ], webView: web)
+        coordinator.storeSnapshotForTesting(
+            makeTestImage(),
+            for: .init(context: ctx, pageIndex: 1, capturedNavHidden: true, trackingSignature: "sig-1"),
+            anchorPage: 1
+        )
+        coordinator.callAsyncJSOverrideForTesting = { body, args in
+            if body.contains("beginLiveSlideMissJump") {
+                return ["ok": true, "page": args["page"] ?? 2, "totalPages": 10]
+            }
+            return ["ok": true, "committed": true, "moved": true, "sectionIndex": 0, "pageIndex": 2, "totalPages": 10]
+        }
+
+        let t0 = CACurrentMediaTime()
+        let epoch0 = Date().timeIntervalSince1970 * 1000.0
+        tracker.beginSyntheticTouchForTesting(x: 120, y: 300, timeMs: 0, startUptime: t0, startEpochMs: epoch0)
+        sendSlideTouchTarget(coordinator, web, x: 120, y: 300, startEpochMs: epoch0 + 2)
+        tracker.moveSyntheticTouchForTesting(x: 200, y: 300, timeMs: 12, nowUptime: t0 + 0.012)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while abs(web.layer.sublayerTransform.m41) < 10 && ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+        let shiftX = web.layer.sublayerTransform.m41
+        XCTAssertLessThan(shiftX, -10)
+        tracker.endSyntheticTouchForTesting(x: 260, y: 300, timeMs: 24, nowUptime: t0 + 0.024)
+        let turn1Seq = try XCTUnwrap(coordinator.activeSessionSeqForTesting)
+
+        // Touch in the rightmost exposed strip (e.g. x = 385, domX = 385 - shiftX > 390):
+        // no WebKit touchTarget arrives, yet horizontal drag must chain to page 3.
+        let edgeX: CGFloat = 385
+        XCTAssertGreaterThan(edgeX - shiftX, web.bounds.width)
+        let epoch1 = epoch0 + 60
+        tracker.beginSyntheticTouchForTesting(x: edgeX, y: 300, timeMs: 60, startUptime: t0 + 0.060, startEpochMs: epoch1)
+        XCTAssertTrue(tracker.activeTouchMissedShiftedSublayer)
+        // First verify vertical movement does NOT chain.
+        tracker.moveSyntheticTouchForTesting(x: edgeX, y: 340, timeMs: 70, nowUptime: t0 + 0.070)
+        XCTAssertEqual(coordinator.activeSessionSeqForTesting, turn1Seq)
+        tracker.endSyntheticTouchForTesting(x: edgeX, y: 360, timeMs: 80, nowUptime: t0 + 0.080)
+
+        // Now verify a horizontal forward drag from the same edge strip chains immediately without DOM touchTarget.
+        let epoch2 = epoch0 + 100
+        tracker.beginSyntheticTouchForTesting(x: edgeX, y: 300, timeMs: 100, startUptime: t0 + 0.100, startEpochMs: epoch2)
+        XCTAssertTrue(tracker.activeTouchMissedShiftedSublayer)
+        tracker.moveSyntheticTouchForTesting(x: edgeX - 60, y: 300, timeMs: 112, nowUptime: t0 + 0.112)
+        XCTAssertNotEqual(coordinator.activeSessionSeqForTesting, turn1Seq, "Edge-strip horizontal drag must chain even without WebKit touchTarget")
+        tracker.endSyntheticTouchForTesting(x: edgeX - 110, y: 300, timeMs: 124, nowUptime: t0 + 0.124)
+    }
 #endif
 }

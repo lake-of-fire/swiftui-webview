@@ -349,6 +349,7 @@ final class EBookNativeSlideCoordinator {
              "navTransitionInFlight",
              "paintInFlight",
              "pendingTrackingRefresh",
+             "pendingPageTrackingRefresh",
              "hydrationInFlight",
              "unsettledMetrics",
              "noDocument":
@@ -2891,6 +2892,9 @@ final class EBookNativeSlideCoordinator {
     private func handleTouchesBegan() {
         currentTouchOwnedByNativeChain = false
         currentTouchBeganWhileSlideDisabled = (knownState?.enabled != true)
+        if activeSession?.isLiveUnderneathRevealed == true {
+            touchTracker?.authorizeOffscreenShiftedSublayerTouchForChaining()
+        }
         if let pending = pendingClearJSDeferredSwipe, pending.suppressActivePointer {
             // Downgrade any unsent clear for a previous touch so it still clears JS's stale
             // deferred flick (bounded by maxTouchStartEpochMs) without suppressing this new touch.

@@ -62,6 +62,7 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
 
     private var touchTarget: TouchTarget?
     private var touchTargetInvalidated = false
+    private(set) var activeTouchMissedShiftedSublayer = false
     private(set) var samples: [RawSample] = []
     private(set) var lastEndedTouch: EndedTouchSnapshot?
 
@@ -199,7 +200,27 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
     func invalidateTouchTarget() {
         touchTarget = nil
         touchTargetInvalidated = true
+        activeTouchMissedShiftedSublayer = false
         lastEndedTouch?.touchTargetInvalidated = true
+    }
+
+    // While a live-underneath forward slide shifts WebKit's sublayers via
+    // `layer.sublayerTransform`, a finger touching the exposed edge strip misses
+    // WKContentView hit-testing so WebKit never emits `pointerdown`. Authorize
+    // that off-sublayer contact for chained slide drags while preserving all
+    // horizontal-latch, multi-touch, lookup, and selection guards.
+    func authorizeOffscreenShiftedSublayerTouchForChaining() {
+        guard hasActiveTouch, activeTouchMissedShiftedSublayer,
+              !touchTargetInvalidated, touchTarget == nil,
+              touchStartEpochMs > 0 else { return }
+        if !contactStarts.isEmpty {
+            contactStarts[contactStarts.count - 1].reportedEpochMs = touchStartEpochMs
+        }
+        touchTarget = TouchTarget(
+            startEpochMs: touchStartEpochMs,
+            allowLeft: true,
+            allowRight: true
+        )
     }
 
     func eligibleTouchStartEpochMs(for dx: CGFloat) -> Double? {
@@ -230,6 +251,9 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         id: ObjectIdentifier,
         x: CGFloat,
         y: CGFloat,
+        domX: CGFloat? = nil,
+        domY: CGFloat? = nil,
+        missedShiftedSublayer: Bool = false,
         timeMs: Double,
         startUptime: CFTimeInterval,
         startEpochMs: Double
@@ -251,6 +275,7 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         horizontalClaimDirection = nil
         touchTarget = nil
         touchTargetInvalidated = false
+        activeTouchMissedShiftedSublayer = missedShiftedSublayer
         // Two ±80 ms windows can overlap across several rapid contacts.
         // Keep identities that could match either actionable contact.
         if let previous = contactStarts.last {
@@ -259,7 +284,7 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
                 abs($0.epochMs - previous.epochMs) > span && abs($0.epochMs - startEpochMs) > span
             }
         }
-        contactStarts.append(ContactStart(epochMs: startEpochMs, x: x, y: y))
+        contactStarts.append(ContactStart(epochMs: startEpochMs, x: domX ?? x, y: domY ?? y))
         samples = [RawSample(x: x, timeMs: timeMs)]
         onTouchesBegan?()
     }
@@ -296,6 +321,7 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
             horizontalClaimDirection = nil
             touchTarget = nil
             touchTargetInvalidated = true
+            activeTouchMissedShiftedSublayer = false
         }
         latestX = x
         latestY = y
@@ -334,6 +360,19 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         onTouchEnded?(x, timeMs, cancelled)
     }
 
+    private static func domContactGeometry(
+        for location: CGPoint,
+        in view: UIView
+    ) -> (domX: CGFloat, domY: CGFloat, missedShiftedSublayer: Bool) {
+        let offsetX = view.layer.sublayerTransform.m41
+        let offsetY = view.layer.sublayerTransform.m42
+        let hasSublayerShift = abs(offsetX) > 0.5 || abs(offsetY) > 0.5
+        let domX = location.x - offsetX
+        let domY = location.y - offsetY
+        let missed = hasSublayerShift && !view.bounds.contains(CGPoint(x: domX, y: domY))
+        return (domX, domY, missed)
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         super.touchesBegan(touches, with: event)
         let activeCount = event.allTouches?.filter {
@@ -359,10 +398,14 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         }
         guard !suppressUntilAllTouchesEnd, trackedTouchID == nil, let touch = touches.first, let view else { return }
         let location = touch.location(in: view)
+        let domGeometry = Self.domContactGeometry(for: location, in: view)
         beginTrackedTouch(
             id: ObjectIdentifier(touch),
             x: location.x,
             y: location.y,
+            domX: domGeometry.domX,
+            domY: domGeometry.domY,
+            missedShiftedSublayer: domGeometry.missedShiftedSublayer,
             timeMs: touch.timestamp * 1000.0,
             startUptime: touch.timestamp,
             startEpochMs: Date().timeIntervalSince1970 * 1000.0
@@ -381,10 +424,14 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         guard !suppressUntilAllTouchesEnd, trackedTouchID == nil, let view else { return }
         guard remaining.count == 1, let touch = remaining.first else { return }
         let location = touch.location(in: view)
+        let domGeometry = Self.domContactGeometry(for: location, in: view)
         beginTrackedTouch(
             id: ObjectIdentifier(touch),
             x: location.x,
             y: location.y,
+            domX: domGeometry.domX,
+            domY: domGeometry.domY,
+            missedShiftedSublayer: domGeometry.missedShiftedSublayer,
             timeMs: touch.timestamp * 1000.0,
             startUptime: touch.timestamp,
             startEpochMs: 0
@@ -436,6 +483,7 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         // one-shot target match. An interrupted touch must never be replayed.
         touchTarget = nil
         touchTargetInvalidated = true
+        activeTouchMissedShiftedSublayer = false
         if hadActiveTouch || lastEndedTouch?.horizontalClaimDirection == nil
             || lastEndedTouch?.touchTargetInvalidated == true
             || (lastEndedTouch?.consumedForBegin == true && lastEndedTouch?.hadTouchTargetResolution == true) {
@@ -482,10 +530,14 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         startEpochMs: Double = Date().timeIntervalSince1970 * 1000.0
     ) {
         suppressUntilAllTouchesEnd = false
+        let domGeometry = view.map { Self.domContactGeometry(for: CGPoint(x: x, y: y), in: $0) }
         beginTrackedTouch(
             id: ObjectIdentifier(self),
             x: x,
             y: y,
+            domX: domGeometry?.domX,
+            domY: domGeometry?.domY,
+            missedShiftedSublayer: domGeometry?.missedShiftedSublayer ?? false,
             timeMs: timeMs,
             startUptime: startUptime,
             startEpochMs: startEpochMs
