@@ -826,6 +826,10 @@ final class EBookNativeSlideCoordinator {
         }
 #endif
 
+        touchTracker.webContentView = { [weak host] in
+            guard let host, !host.isWebViewUnloaded else { return nil }
+            return host.webView
+        }
         touchTracker.onTouchesBegan = { [weak self] in
             self?.handleTouchesBegan()
         }
@@ -1946,7 +1950,19 @@ final class EBookNativeSlideCoordinator {
             return false
 #endif
         }()
-        let needsOnDemandNeighbor: Bool = !touchOwned
+        // A forward command (including Mark & Advance) can use the same live
+        // destination as a finger drag. The source already covers WebKit, so
+        // avoid capturing both pages serially before starting the animation.
+        #if os(iOS)
+        let canRevealLiveDestination = !touchOwned && !isTouchHint && direction > 0
+            && initialProgress <= 0.01 && kind == .sameSection && neighborImage == nil
+            && (currentMatchesExactTracking || currentFallbackView != nil)
+            && !harvestGate.isPeekActive && pendingPeekRestoreTask == nil
+            && !Self.isReduceMotionEnabled
+        #else
+        let canRevealLiveDestination = false
+        #endif
+        let needsOnDemandNeighbor: Bool = !touchOwned && !canRevealLiveDestination
             && initialProgress <= 0.01
             && kind == .sameSection
             && !neighborResolution.isExactMatch
@@ -2162,7 +2178,7 @@ final class EBookNativeSlideCoordinator {
         // - For forward same-section turns, jump the live WKWebView in ~1 frame behind the opaque
         //   outgoing sheet and reveal it underneath (0 blank-cover hold, works for rapid flicks).
         // - For backward turns (incoming sheet slides on top), capture the neighbor snapshot.
-        if touchOwned,
+        if touchOwned || canRevealLiveDestination,
            kind == .sameSection,
            neighborNeedsLiveRefresh,
            (currentImage != nil || currentFallbackView != nil),
@@ -3087,8 +3103,11 @@ final class EBookNativeSlideCoordinator {
             }
             return webView.snapshotView(afterScreenUpdates: false)
         }()
+        // A paper-backed destination may have rejected a stale image. Do
+        // not resurrect that same image as the next drag's outgoing sheet.
         let fallbackEntry = context.flatMap {
-            ringBuffer.matchingEntry(forPage: basePage, context: $0)
+            ringBuffer.matchingEntry(forPage: basePage, context: $0,
+                                     requiredTrackingSignature: matchingKnownState?.trackingSignature)
         }
         let candidateCurrentImage = cachedOutgoingImage ?? (outgoingFallbackView == nil
             ? outgoingSession.destinationImage ?? fallbackEntry?.image : nil)
@@ -3301,7 +3320,9 @@ final class EBookNativeSlideCoordinator {
             context: context,
             requiredTrackingSignature: trackingSignature
         )
-        let neighborImage = neighborFallbackImage ?? neighborResolution.image
+        // An interrupted idle peek cannot refresh stale highlights mid-drag.
+        let safeToDisplay = !restoringInterruptedHarvest || neighborResolution.matchesTracking
+        let neighborImage = neighborFallbackImage ?? (safeToDisplay ? neighborResolution.image : nil)
         // Chaining mid-drag can use the cached paint directly, just as a flick
         // does. A stale tracking signature still requires a fresh capture.
         let canReuseChainedPaint = isChainedContinuation && outgoingWasNativeChained
@@ -3381,7 +3402,7 @@ final class EBookNativeSlideCoordinator {
         // settle) and let beginSettle animate smoothly on the compositor until the user
         // stops and commits the final landing page.
         let skipSpeculativePeekForChainedFlick = restoringInterruptedHarvest
-            || (isChainedContinuation && outgoingWasNativeChained && direction > 0 && neighborImage == nil)
+            || (isChainedContinuation && outgoingWasNativeChained && neighborImage == nil)
             || (isInitialFlick
                 && isChainedContinuation
                 && (outgoingWasNativeChained || (currentImage == nil && currentFallbackView == nil)))
@@ -3517,14 +3538,11 @@ final class EBookNativeSlideCoordinator {
         )
         let currentMatchesExactTracking = currentResolution.isExactMatch
         let currentImage = currentResolution.image
-        // During idle peek restoration only an exact pair can move. Never
-        // sample the live view or start another peek from a speculative page.
+        // The page being collected is often exactly the page being requested.
+        // Start from the verified source immediately, using the usual paper
+        // fallback on a miss. The commit still waits for the DOM to return.
         if restoringInterruptedHarvest {
-            guard currentMatchesExactTracking, kind == .sameSection,
-                  ringBuffer.matchingEntry(
-                    forPage: targetPage, context: context, requiredNavHidden: state.liveNavHidden,
-                    requiredTrackingSignature: state.trackingSignature
-                  ) != nil else { return false }
+            guard currentMatchesExactTracking, kind == .sameSection else { return false }
         }
         let currentFallbackView = currentResolution.fallbackView
         guard currentImage != nil || currentFallbackView != nil else {
@@ -3637,6 +3655,7 @@ final class EBookNativeSlideCoordinator {
     }
 
     private func handleTouchEnded(x: CGFloat, timeMs: Double, cancelled: Bool) {
+        Self.trace("release cancelled=\(cancelled) owned=\(currentTouchOwnedByNativeChain) confirmed=\(touchTracker?.lastEndedTouch?.eligibleTargetEpochMs != nil) session=\(activeSession?.seq ?? 0)")
         defer {
             if currentTouchOwnedByNativeChain {
                 lastNativeChainedTouchEndUptime = CACurrentMediaTime()

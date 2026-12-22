@@ -2,6 +2,7 @@
 import CoreFoundation
 import QuartzCore
 import UIKit
+import WebKit
 
 @MainActor
 final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGestureRecognizerDelegate {
@@ -68,6 +69,9 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
 
     var hasActiveTouch: Bool { trackedTouchID != nil }
 
+    // The recognizer lives on the shared container, but only the WebView's
+    // sublayers move. Resolve the current surface for each new contact.
+    var webContentView: (@MainActor () -> WKWebView?)?
     var onTouchesBegan: (@MainActor () -> Void)?
     var onTouchMoved: (@MainActor (_ x: CGFloat, _ timeMs: Double) -> Void)?
     var onTouchEnded: (@MainActor (_ x: CGFloat, _ timeMs: Double, _ cancelled: Bool) -> Void)?
@@ -360,17 +364,26 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         onTouchEnded?(x, timeMs, cancelled)
     }
 
-    private static func domContactGeometry(
+    private func domContactGeometry(
         for location: CGPoint,
         in view: UIView
     ) -> (domX: CGFloat, domY: CGFloat, missedShiftedSublayer: Bool) {
-        let offsetX = view.layer.sublayerTransform.m41
-        let offsetY = view.layer.sublayerTransform.m42
+        let webView = webContentView?()
+        let surface: UIView = webView ?? view
+        let point = surface.convert(location, from: view)
+        let offsetX = surface.layer.sublayerTransform.m41
+        let offsetY = surface.layer.sublayerTransform.m42
         let hasSublayerShift = abs(offsetX) > 0.5 || abs(offsetY) > 0.5
-        let domX = location.x - offsetX
-        let domY = location.y - offsetY
-        let missed = hasSublayerShift && !view.bounds.contains(CGPoint(x: domX, y: domY))
-        return (domX, domY, missed)
+        let domX = point.x - offsetX
+        let domY = point.y - offsetY
+        let missed = hasSublayerShift && surface.bounds.contains(point)
+            && !surface.bounds.contains(CGPoint(x: domX, y: domY))
+        // WebKit reports the touch in the page viewport. The fixed EPUB
+        // shell sits at the scroll view's inset content origin. Capture it
+        // at finger-down, before a chrome change or a peek can move it.
+        // Keep hit testing and the physical drag samples in view points.
+        let origin = webView?.scrollView.contentOffset ?? .zero
+        return (domX + origin.x, domY + origin.y, missed)
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
@@ -398,7 +411,7 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         }
         guard !suppressUntilAllTouchesEnd, trackedTouchID == nil, let touch = touches.first, let view else { return }
         let location = touch.location(in: view)
-        let domGeometry = Self.domContactGeometry(for: location, in: view)
+        let domGeometry = domContactGeometry(for: location, in: view)
         beginTrackedTouch(
             id: ObjectIdentifier(touch),
             x: location.x,
@@ -424,7 +437,7 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         guard !suppressUntilAllTouchesEnd, trackedTouchID == nil, let view else { return }
         guard remaining.count == 1, let touch = remaining.first else { return }
         let location = touch.location(in: view)
-        let domGeometry = Self.domContactGeometry(for: location, in: view)
+        let domGeometry = domContactGeometry(for: location, in: view)
         beginTrackedTouch(
             id: ObjectIdentifier(touch),
             x: location.x,
@@ -530,7 +543,7 @@ final class PassiveSlideTouchTrackerGestureRecognizer: UIGestureRecognizer, UIGe
         startEpochMs: Double = Date().timeIntervalSince1970 * 1000.0
     ) {
         suppressUntilAllTouchesEnd = false
-        let domGeometry = view.map { Self.domContactGeometry(for: CGPoint(x: x, y: y), in: $0) }
+        let domGeometry = view.map { domContactGeometry(for: CGPoint(x: x, y: y), in: $0) }
         beginTrackedTouch(
             id: ObjectIdentifier(self),
             x: x,
