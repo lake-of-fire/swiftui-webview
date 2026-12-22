@@ -10888,5 +10888,181 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 1)
         tracker.endSyntheticTouchForTesting(x: edgeX - 110, y: 300, timeMs: 124, nowUptime: t0 + 0.124)
     }
+
+    @MainActor
+    func testConsecutiveIdleChainedForwardDragsUseLiveUnderneathJumpInsteadOfBlankPaper() async throws {
+        guard !UIAccessibility.isReduceMotionEnabled,
+              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive }) else {
+            throw XCTSkip("Requires an animated foreground window")
+        }
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        let host = MockSlideHost(frame: window.bounds)
+        host.returnRealDisplayLink = true
+        host.enablesImmediateNativeIdleTouchSlide = true
+        let web = host.webView
+        let overlay = SlideTransitionOverlayView(frame: window.bounds)
+        window.rootViewController?.view.addSubview(web)
+        window.rootViewController?.view.addSubview(overlay)
+        window.makeKeyAndVisible()
+        overlay.curlEnabled = false
+
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
+        defer {
+            coordinator.teardown()
+            window.isHidden = true
+        }
+
+        let ctx = makeContext(packageURL: "ebook://chained-live-jumps", sectionIndex: 0,
+                              totalPages: 10, presentationSignature: "light", viewportSize: web.bounds.size)
+        coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(
+            context: ctx, pageIndex: 1, capturedNavHidden: true, trackingSignature: "sig-0"
+        ), anchorPage: 1)
+
+        var events: [String] = []
+        coordinator.callAsyncJSOverrideForTesting = { body, args in
+            if body.contains("beginLiveSlideMissJump"), let page = args["page"] as? Int {
+                events.append("liveJump:\(page)")
+                return ["ok": true, "page": page, "totalPages": 10]
+            }
+            if body.contains("manabiCommitNativeChainedTurn"), let page = args["targetPage"] as? Int {
+                events.append("chainedCommit:\(page)")
+                return ["ok": true, "moved": true, "sectionIndex": 0, "pageIndex": page, "totalPages": 10,
+                        "liveNavHidden": true, "trackingSignature": "sig-0", "hasPrevSection": true, "hasNextSection": true]
+            }
+            return ["ok": true]
+        }
+        coordinator.handleMessage([
+            "action": "stateReady", "enabled": true, "sectionIndex": 0, "pageIndex": 1, "totalPages": 10,
+            "packageURL": ctx.packageURL, "presentationSignature": "light", "trackingSignature": "sig-0",
+            "liveNavHidden": true, "themeBackground": "#ffffff", "reading": "ltr",
+            "hasPrevSection": false, "hasNextSection": true, "hasHorizontalNestedScrollers": false,
+        ], webView: web)
+
+        let t0 = CACurrentMediaTime()
+        let baseEpochMs = Date().timeIntervalSince1970 * 1000.0
+
+        // Drag 1: page 1 -> 2 (uncached) uses live-underneath jump.
+        beginEligibleSlideTouch(tracker, coordinator, web, x: 300, y: 200, timeMs: 0, startUptime: t0)
+        tracker.moveSyntheticTouchForTesting(x: 220, y: 200, timeMs: 16, nowUptime: t0 + 0.016)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 2)
+        XCTAssertTrue(coordinator.activeSessionOwnsLiveUnderneathJumpForTesting)
+        for _ in 0..<20 where !events.contains("liveJump:2") {
+            await Task.yield()
+        }
+        XCTAssertEqual(events, ["liveJump:2"])
+        tracker.endSyntheticTouchForTesting(x: 120, y: 200, timeMs: 32, nowUptime: t0 + 0.032)
+
+        // Drag 2: page 2 -> 3 (uncached) while Drag 1 is settling and WebKit is idle.
+        // Must defer intermediate page-2 commit and reveal page 3 live instead of sliding blank paper.
+        let t1 = t0 + 0.05
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 50, startUptime: t1, startEpochMs: baseEpochMs + 200)
+        sendSlideTouchTarget(coordinator, web, x: 300, y: 200, startEpochMs: tracker.touchStartEpochMs)
+        tracker.moveSyntheticTouchForTesting(x: 220, y: 200, timeMs: 66, nowUptime: t1 + 0.016)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 3)
+        XCTAssertTrue(
+            coordinator.activeSessionOwnsLiveUnderneathJumpForTesting,
+            "Idle chained forward drag on uncached page 3 must run live-underneath jump instead of blank paper"
+        )
+        for _ in 0..<20 where !events.contains("liveJump:3") {
+            await Task.yield()
+        }
+        XCTAssertEqual(events, ["liveJump:2", "liveJump:3"])
+        tracker.endSyntheticTouchForTesting(x: 120, y: 200, timeMs: 82, nowUptime: t1 + 0.032)
+
+        // Drag 3: page 3 -> 4 (uncached) while Drag 2 is settling must also reveal page 4 live.
+        let t2 = t1 + 0.05
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 100, startUptime: t2, startEpochMs: baseEpochMs + 400)
+        sendSlideTouchTarget(coordinator, web, x: 300, y: 200, startEpochMs: tracker.touchStartEpochMs)
+        tracker.moveSyntheticTouchForTesting(x: 220, y: 200, timeMs: 116, nowUptime: t2 + 0.016)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 4)
+        XCTAssertTrue(
+            coordinator.activeSessionOwnsLiveUnderneathJumpForTesting,
+            "Third consecutive uncached forward drag must also reveal live page 4"
+        )
+        for _ in 0..<20 where !events.contains("liveJump:4") {
+            await Task.yield()
+        }
+        XCTAssertEqual(events, ["liveJump:2", "liveJump:3", "liveJump:4"])
+        tracker.endSyntheticTouchForTesting(x: 120, y: 200, timeMs: 132, nowUptime: t2 + 0.032)
+    }
+
+    @MainActor
+    func testPaperMissCompositorSettleOverlapsCommitDuringLeadWindow() async throws {
+        guard !UIAccessibility.isReduceMotionEnabled,
+              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive }) else {
+            throw XCTSkip("Requires an animated foreground window")
+        }
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        let host = MockSlideHost(frame: window.bounds)
+        host.returnRealDisplayLink = true
+        host.enablesImmediateNativeIdleTouchSlide = true
+        let web = host.webView
+        let overlay = SlideTransitionOverlayView(frame: window.bounds)
+        window.rootViewController?.view.addSubview(web)
+        window.rootViewController?.view.addSubview(overlay)
+        window.makeKeyAndVisible()
+        overlay.curlEnabled = false
+
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(host: host, overlayView: overlay, touchTracker: tracker)
+        defer {
+            coordinator.teardown()
+            window.isHidden = true
+        }
+
+        let ctx = makeContext(packageURL: "ebook://paper-miss-overlap", sectionIndex: 0,
+                              totalPages: 10, presentationSignature: "light", viewportSize: web.bounds.size)
+        for page in 2...3 {
+            coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(
+                context: ctx, pageIndex: page, capturedNavHidden: true, trackingSignature: "sig-0"
+            ), anchorPage: 2)
+        }
+
+        var committedPages: [Int] = []
+        coordinator.callAsyncJSOverrideForTesting = { body, args in
+            if body.contains("manabiCommitNativeChainedTurn"), let page = args["targetPage"] as? Int {
+                committedPages.append(page)
+                return ["ok": true, "moved": true, "sectionIndex": 0, "pageIndex": page, "totalPages": 10,
+                        "liveNavHidden": true, "trackingSignature": "sig-0", "hasPrevSection": true, "hasNextSection": true]
+            }
+            return ["ok": true]
+        }
+        coordinator.handleMessage([
+            "action": "stateReady", "enabled": true, "sectionIndex": 0, "pageIndex": 2, "totalPages": 10,
+            "packageURL": ctx.packageURL, "presentationSignature": "light", "trackingSignature": "sig-0",
+            "liveNavHidden": true, "themeBackground": "#ffffff", "reading": "ltr",
+            "hasPrevSection": true, "hasNextSection": true, "hasHorizontalNestedScrollers": false,
+        ], webView: web)
+
+        let t0 = CACurrentMediaTime()
+        let baseEpochMs = Date().timeIntervalSince1970 * 1000.0
+        // Turn 1: p2 -> p3 (cached, stays settling without dispatching commit).
+        beginEligibleSlideTouch(tracker, coordinator, web, x: 300, y: 200, timeMs: 0, startUptime: t0)
+        tracker.moveSyntheticTouchForTesting(x: 200, y: 200, timeMs: 16, nowUptime: t0 + 0.016)
+        tracker.endSyntheticTouchForTesting(x: 90, y: 200, timeMs: 32, nowUptime: t0 + 0.032)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 3)
+
+        // Turn 2: immediate initial flick p3 -> p4 (page 4 is uncached -> paper-backed compositor settle).
+        let t1 = t0 + 0.05
+        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 50, startUptime: t1, startEpochMs: baseEpochMs + 200)
+        sendSlideTouchTarget(coordinator, web, x: 300, y: 200, startEpochMs: tracker.touchStartEpochMs)
+        tracker.endSyntheticTouchForTesting(x: 120, y: 200, timeMs: 70, nowUptime: t1 + 0.02)
+        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 4)
+        XCTAssertFalse(coordinator.activeSessionOwnsLiveUnderneathJumpForTesting)
+        XCTAssertTrue(committedPages.isEmpty)
+
+        // Advancing into the compositor settle lead window must start committing page 4
+        // before the settle animation finishes so the blank paper cover lifts promptly.
+        coordinator.advanceCompositorSettleForTesting(remainingMs: 50)
+        for _ in 0..<20 where committedPages.isEmpty {
+            await Task.yield()
+        }
+        XCTAssertEqual(committedPages, [4])
+    }
 #endif
 }

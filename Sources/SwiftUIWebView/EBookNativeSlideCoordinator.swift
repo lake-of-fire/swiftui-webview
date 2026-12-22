@@ -248,11 +248,11 @@ final class EBookNativeSlideCoordinator {
         let sourceNavHidden: Bool?
     }
 
-    private static let idleHarvestDelayNanoseconds: UInt64 = 90_000_000
-    private static let postTurnImmediateHarvestDelayNanoseconds: UInt64 = 120_000_000
+    private static let idleHarvestDelayNanoseconds: UInt64 = 50_000_000
+    private static let postTurnImmediateHarvestDelayNanoseconds: UInt64 = 60_000_000
     private static let postTurnLookaheadHarvestDelayNanoseconds: UInt64 = 320_000_000
-    private static let lookaheadContinuationHarvestDelayNanoseconds: UInt64 = 150_000_000
-    private static let rapidHarvestDelayNanoseconds: UInt64 = 60_000_000
+    private static let lookaheadContinuationHarvestDelayNanoseconds: UInt64 = 60_000_000
+    private static let rapidHarvestDelayNanoseconds: UInt64 = 35_000_000
 
     internal struct HarvestTurnCadence {
         private static let rapidTurnInterval: CFTimeInterval = 0.85
@@ -3155,13 +3155,18 @@ final class EBookNativeSlideCoordinator {
         }()
 
         // When chaining same-section native turns before the outgoing turn has dispatched
-        // its JS commit (and without an active live-underneath jump), defer the throwaway
-        // intermediate commit so WebKit's main thread stays idle for rapid multi-swipe bursts.
+        // its JS commit, defer the throwaway intermediate commit so WebKit's main thread
+        // stays idle for rapid multi-swipe bursts (including consecutive forward live jumps
+        // where the next turn can re-peek directly to targetPage instead of committing first).
         // If this new turn is later cancelled, `rollbackCancelledChainedSession` commits `basePage`.
+        let canDeferRevealedForwardLiveJump = outgoingSession.isLiveUnderneathRevealed
+            && direction > 0
+            && inFlightJSCommitTask == nil
+            && pendingChainedCommit == nil
         let deferIntermediateNativeCommit = outgoingSession.isNativeChained
             && outgoingSession.kind == .sameSection
             && kind == .sameSection
-            && !outgoingSession.ownsLiveUnderneathJump
+            && (!outgoingSession.ownsLiveUnderneathJump || canDeferRevealedForwardLiveJump)
             && !outgoingSession.jsCommitDispatched
             && ((outgoingSession.isSettling && outgoingSession.shouldCommit) || outgoingSession.awaitingCommittedPaint)
         var recordedOutgoingDirection = outgoingSession.travelDirectionRecorded
@@ -3408,14 +3413,16 @@ final class EBookNativeSlideCoordinator {
         overlayView.updatePose(progress: liveProgress, direction: direction, reading: reading, kind: kind)
         activeSession = session
         Self.trace("\(tracePrefix) seq=\(seq) p=\(basePage)->\(targetPage)/\(totalPages) kind=\(kind.rawValue) dir=\(direction) curFallback=\(currentFallbackView != nil) nbrHit=\(neighborImage != nil) flick=\(isInitialFlick)\(extraTraceFields) cached=[\(ringBuffer.cachedPagesSummaryForTrace)]")
-        // During rapid native-to-native chained flicks, paper-to-paper chained flicks,
-        // or while restoring an interrupted idle harvest, skip speculative peek/live-jump
-        // IPC (which would spin on navigationInFlight, hold `waitingForNeighborPaint`,
-        // force an intermediate commit on the next flick, or drop off 120Hz render-server
-        // settle) and let beginSettle animate smoothly on the compositor until the user
-        // stops and commits the final landing page.
+        // During busy chained turns (when a JS commit is already in flight), rapid
+        // initial chained flicks, or while restoring an interrupted idle harvest, skip
+        // speculative peek/live-jump IPC (which would spin on navigationInFlight or drop
+        // off 120Hz render-server settle). When WebKit is idle on an active chained drag,
+        // allow the live-underneath jump / neighbor capture so consecutive drags reveal
+        // real page content instead of sliding blank paper.
+        let hasInFlightCommit = inFlightJSCommitTask != nil || pendingChainedCommit != nil
         let skipSpeculativePeekForChainedFlick = restoringInterruptedHarvest
-            || (isChainedContinuation && outgoingWasNativeChained && neighborImage == nil)
+            || (isChainedContinuation && outgoingWasNativeChained && neighborImage == nil
+                && (hasInFlightCommit || direction < 0))
             || (isInitialFlick
                 && isChainedContinuation
                 && (outgoingWasNativeChained || (currentImage == nil && currentFallbackView == nil)))
@@ -3989,8 +3996,10 @@ final class EBookNativeSlideCoordinator {
             dispatchChapterCommit(overlappingSettle: true)
             return
         }
-        guard session.cachedSettleTrackingSignature == state.trackingSignature else { return }
-        // The exact snapshots continue animating while the live WebView turns
+        let canOverlapCachedSettle = session.cachedSettleTrackingSignature == state.trackingSignature
+        let canOverlapPaperMissSettle = session.destinationImage == nil && !session.ownsLiveUnderneathJump
+        guard canOverlapCachedSettle || canOverlapPaperMissSettle else { return }
+        // The opaque sheets continue animating while the live WebView turns
         // behind them. Neither endpoint can release the cover on its own.
         dispatchSameSectionCommit(overlappingSettle: true)
         scheduleSafetyTimeout(seq: session.seq, nanoseconds: Self.commitSafetyTimeoutNanoseconds)
@@ -4684,7 +4693,9 @@ final class EBookNativeSlideCoordinator {
         } else if !rapidHarvestBatch(from: missing, for: state).isEmpty {
             delay = Self.rapidHarvestDelayNanoseconds
         } else {
-            // Only a reverse neighbor with current tracking can wait for a chrome refresh.
+            // Only a reverse neighbor or lookahead page with current tracking can
+            // wait 320ms for a chrome-only refresh; absent/stale lookahead pages
+            // warm quickly so consecutive swipes stay cached.
             let needsNeighbor = missing.contains { target in
                 target.isImmediateNeighbor && (
                     target.pageIndex == state.pageIndex + preferredHarvestDirection
@@ -4694,7 +4705,21 @@ final class EBookNativeSlideCoordinator {
                     ) == nil
                 )
             }
-            delay = needsNeighbor ? immediateDelayNanoseconds : Self.postTurnLookaheadHarvestDelayNanoseconds
+            let needsUncachedLookahead = !needsNeighbor && missing.contains { target in
+                !target.isImmediateNeighbor
+                    && (target.pageIndex - state.pageIndex) * preferredHarvestDirection >= 2
+                    && ringBuffer.matchingEntry(
+                        forPage: target.pageIndex, context: state.context,
+                        requiredTrackingSignature: state.trackingSignature
+                    ) == nil
+            }
+            if needsNeighbor {
+                delay = immediateDelayNanoseconds
+            } else if needsUncachedLookahead {
+                delay = Self.lookaheadContinuationHarvestDelayNanoseconds
+            } else {
+                delay = Self.postTurnLookaheadHarvestDelayNanoseconds
+            }
         }
         scheduleIdleHarvest(delayNanoseconds: delay)
     }
