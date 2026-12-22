@@ -417,6 +417,19 @@ final class EBookNativeSlideCoordinator {
     private var pendingChainedCommit: PendingChainedCommit?
 #if DEBUG
     internal var neighborPaintHoldTimeoutNanosecondsForTesting: UInt64?
+    // XCTest may wait for animations to settle between coordinate drags.
+    // Withhold one real receipt per direction until the next drag takes
+    // ownership, bounded well below the production 4s safety timeout.
+    private var delayedDirectionsForUITest: Set<Int> = []
+    private func holdSlideReceiptForUITest(_ commit: PendingChainedCommit) async {
+        guard Self.slideTraceEnabled, commit.kind == .sameSection,
+              ProcessInfo.processInfo.environment["MANABI_SLIDE_TEST_OVERLAP"] == "1",
+              delayedDirectionsForUITest.insert(commit.direction).inserted else { return }
+        let deadline = CACurrentMediaTime() + 2
+        while activeSession?.seq == commit.sessionSeq, !Task.isCancelled, CACurrentMediaTime() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
 #endif
     private var currentTouchOwnedByNativeChain = false
     private var currentTouchBeganWhileSlideDisabled = false
@@ -4329,6 +4342,9 @@ final class EBookNativeSlideCoordinator {
                     ],
                     in: webView
                 ) as? [String: Any]
+#if DEBUG
+                await self.holdSlideReceiptForUITest(nextCommit)
+#endif
                 guard !Task.isCancelled, self.inFlightJSCommitID == taskID else { return }
                 let chainedCommitMs = Int((CACurrentMediaTime() - chainedCommitStart) * 1000.0)
                 if (result?["supersededByChainedJump"] as? Bool) != true,
