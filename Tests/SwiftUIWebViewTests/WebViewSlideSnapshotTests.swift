@@ -6647,6 +6647,127 @@ final class WebViewSlideSnapshotTests: XCTestCase {
     }
 
     @MainActor
+    func testEndcapChromeRendersOpaqueSheetCornerRadiiAndEdgeShadowWithSnapshot() {
+        let host = MockSlideHost()
+        let container = UIView(frame: host.webView.frame)
+        container.addSubview(host.webView)
+        let overlayView = SlideTransitionOverlayView(frame: container.bounds)
+        let radii = EBookSlideCornerRadii(topLeft: 55, topRight: 55, bottomLeft: 55, bottomRight: 55)
+        overlayView.setExplicitContainerCornerRadii(radii)
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 20, height: 20))
+        let snapshotImage = renderer.image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 20, height: 20))
+        }
+        overlayView.showCurtain(snapshotImage)
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(
+            host: host,
+            overlayView: overlayView,
+            touchTracker: tracker
+        )
+        defer { coordinator.teardown() }
+        host.slideChromeLabels = EBookSlideChromeLabels(
+            bookTitleLabel: "Book", pagesLeftLabel: "",
+            showsTopLabels: true, showsPagesLeft: false, allowsTopLabelsWhenNavVisible: true,
+            usesPhoneTopLayout: true, bottomPercentText: "100%", currentPageNumber: 10,
+            totalBookPages: 10, topInset: 59, bottomPadding: 73, showsMarkReadButton: true
+        )
+
+        var motion: [String: Any] = [
+            "action": "endcapSlide",
+            "documentStartedAtMs": 20,
+            "seq": 1,
+            "direction": 1,
+            "reading": "rtl",
+            "progress": 0.25,
+            "packageURL": "book",
+            "phase": "moving",
+            "chapterOffsetX": 97.5,
+            "endcapOffsetX": -102.375,
+            "endcapShade": 0.21,
+        ]
+        coordinator.handleMessage(motion, webView: host.webView)
+        guard let chrome = coordinator.endcapChrome else {
+            return XCTFail("Expected active EBookEndcapChromeView")
+        }
+        XCTAssertTrue(chrome.hasOpaqueChapterSheet)
+        XCTAssertTrue(chrome.chapter.hasStaticSnapshot)
+        XCTAssertEqual(chrome.resolvedSheetCornerRadii, radii)
+        XCTAssertFalse(chrome.edgeShadowView.isHidden)
+        XCTAssertEqual(chrome.chapter.frame.minX, 97.5, accuracy: 0.5)
+        XCTAssertEqual(chrome.edgeShadowView.frame.minX, 97.5, accuracy: 0.5)
+        XCTAssertEqual(chrome.subviews.count, 3)
+        XCTAssertTrue(chrome.subviews[1] === chrome.edgeShadowView)
+        XCTAssertTrue(chrome.subviews[2] === chrome.chapter)
+
+        // Settling onto the endcap preserves the verified last-page snapshot even
+        // after ebook-viewer posts stateReady(enabled: false, reason: "book-endcap").
+        motion["phase"] = "settled"
+        motion["endcapVisible"] = true
+        coordinator.handleMessage(motion, webView: host.webView)
+        XCTAssertNil(coordinator.endcapChrome)
+        coordinator.handleMessage(
+            ["action": "stateReady", "enabled": false, "reason": "book-endcap"],
+            webView: host.webView
+        )
+
+        motion["seq"] = 2
+        motion["direction"] = -1
+        motion["progress"] = 0.5
+        motion["phase"] = "moving"
+        motion["chapterOffsetX"] = 195.0
+        motion["endcapOffsetX"] = -68.0
+        motion["themeBackground"] = "rgb(49, 50, 52)"
+        coordinator.handleMessage(motion, webView: host.webView)
+        XCTAssertEqual(coordinator.endcapChrome?.hasOpaqueChapterSheet, true)
+        XCTAssertEqual(coordinator.endcapChrome?.edgeShadowView.isHidden, false)
+        XCTAssertGreaterThan(coordinator.endcapChrome?.edgeShadowView.layer.shadowOpacity ?? 0, 0)
+
+        // Reverse move without explicit progress still hides shadow at settled chapterX == 0 (progress == 1).
+        coordinator.endcapChrome?.move(
+            chapterX: 0,
+            endcapX: 0,
+            shade: 0,
+            progress: nil,
+            direction: -1,
+            reading: .rtl
+        )
+        XCTAssertEqual(coordinator.endcapChrome?.edgeShadowView.isHidden, true)
+
+        // Pure black paper suppresses the drop shadow while keeping the hairline contour.
+        motion["phase"] = "settled"
+        motion["endcapVisible"] = true
+        coordinator.handleMessage(motion, webView: host.webView)
+        motion["seq"] = 3
+        motion["direction"] = -1
+        motion["progress"] = 0.5
+        motion["phase"] = "moving"
+        motion["chapterOffsetX"] = 195.0
+        motion["endcapOffsetX"] = -68.0
+        motion["themeBackground"] = "rgb(0, 0, 0)"
+        coordinator.handleMessage(motion, webView: host.webView)
+        XCTAssertEqual(coordinator.endcapChrome?.hasOpaqueChapterSheet, true)
+        XCTAssertEqual(coordinator.endcapChrome?.edgeShadowView.isHidden, false)
+        XCTAssertEqual(coordinator.endcapChrome?.edgeShadowView.layer.shadowOpacity ?? -1, 0, accuracy: 0.0001)
+
+        // Non-endcap stateReady disable (e.g. progress-applied after Finish Book) clears cached snapshot.
+        motion["phase"] = "settled"
+        motion["endcapVisible"] = true
+        coordinator.handleMessage(motion, webView: host.webView)
+        coordinator.handleMessage(
+            ["action": "stateReady", "enabled": false, "reason": "progress-applied"],
+            webView: host.webView
+        )
+        overlayView.hideCurtain()
+        motion["seq"] = 4
+        motion["phase"] = "moving"
+        coordinator.handleMessage(motion, webView: host.webView)
+        XCTAssertEqual(coordinator.endcapChrome?.hasOpaqueChapterSheet, false)
+        XCTAssertEqual(coordinator.endcapChrome?.edgeShadowView.isHidden, true)
+    }
+
+    @MainActor
     func testMarkReadFeedbackStaysFullSizeUntilUndoExpires() {
         for hidden in [false, true] {
             let unread = EBookMarkReadFace(isRead: false, navigationHidden: hidden)

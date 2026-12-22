@@ -398,42 +398,178 @@ internal final class SlideSheetLayerView: UIView {
     }
 }
 
-// The endcap is a live HTML surface outside the publication. Only move
-// its native chrome here. The paginator still owns the gesture and commit.
+internal extension EBookSlideCornerRadii {
+    @MainActor
+    static func effective(
+        for view: UIView,
+        explicit: EBookSlideCornerRadii? = nil
+    ) -> EBookSlideCornerRadii {
+        if let explicit {
+            return explicit
+        }
+        if #available(iOS 26.0, *) {
+            return EBookSlideCornerRadii(
+                topLeft: view.effectiveRadius(corner: .topLeft),
+                topRight: view.effectiveRadius(corner: .topRight),
+                bottomLeft: view.effectiveRadius(corner: .bottomLeft),
+                bottomRight: view.effectiveRadius(corner: .bottomRight)
+            )
+        }
+        return .zero
+    }
+}
+
+// The endcap is a live HTML surface outside the publication. Render the moving
+// chapter sheet with the same corner radii, edge shadow, and chrome as normal
+// page slides when a verified snapshot is available, falling back cleanly to
+// transparent chrome-only mode over the live WebView otherwise.
 @MainActor
 final class EBookEndcapChromeView: UIView {
     let chapter = SlideSheetLayerView()
     let endcap = SlideSheetLayerView()
+    let edgeShadowView = SlideEdgeShadowView()
     private let exposed = UIView()
+    let hasOpaqueChapterSheet: Bool
+    private let isNearBlackPaper: Bool
+    private var explicitCornerRadii: EBookSlideCornerRadii?
+    private(set) var resolvedSheetCornerRadii: EBookSlideCornerRadii = .zero
 
-    init(frame: CGRect, labels: EBookSlideSheetLabels) {
+    init(
+        frame: CGRect,
+        labels: EBookSlideSheetLabels,
+        chapterImage: UIImage? = nil,
+        chapterFallbackView: UIView? = nil,
+        paperColor: UIColor = .white,
+        isNearBlackPaper: Bool = false,
+        explicitCornerRadii: EBookSlideCornerRadii? = nil
+    ) {
+        self.hasOpaqueChapterSheet = chapterImage != nil || chapterFallbackView != nil
+        self.isNearBlackPaper = isNearBlackPaper
+        self.explicitCornerRadii = explicitCornerRadii
         super.init(frame: frame)
         isUserInteractionEnabled = false
         accessibilityElementsHidden = true
         clipsToBounds = true
+        layer.allowsGroupOpacity = false
+        if #available(iOS 26.0, *) {
+            cornerConfiguration = .corners(radius: .containerConcentric())
+        }
         exposed.clipsToBounds = true
+        exposed.isUserInteractionEnabled = false
         addSubview(exposed)
         exposed.addSubview(endcap)
+        addSubview(edgeShadowView)
         addSubview(chapter)
-        for sheet in [chapter, endcap] {
-            sheet.isOpaque = false
-            sheet.setTransparentForLiveWebView(true)
-            sheet.frame = bounds
+
+        endcap.isOpaque = false
+        endcap.setTransparentForLiveWebView(true)
+        endcap.frame = bounds
+        endcap.applyLabels(.init(bottomPercentText: labels.bottomPercentText, bottomPadding: labels.bottomPadding))
+
+        chapter.bounds = CGRect(origin: .zero, size: bounds.size)
+        chapter.center = CGPoint(x: bounds.midX, y: bounds.midY)
+        edgeShadowView.bounds = CGRect(origin: .zero, size: bounds.size)
+        edgeShadowView.center = CGPoint(x: bounds.midX, y: bounds.midY)
+        edgeShadowView.isHidden = true
+
+        if hasOpaqueChapterSheet {
+            chapter.setTransparentForLiveWebView(false)
+            chapter.configure(
+                image: chapterImage,
+                fallbackView: chapterFallbackView,
+                paperColor: paperColor,
+                liftAlpha: 0,
+                shadeAlpha: 0
+            )
+        } else {
+            chapter.isOpaque = false
+            chapter.setTransparentForLiveWebView(true)
         }
         chapter.applyLabels(labels)
-        endcap.applyLabels(.init(bottomPercentText: labels.bottomPercentText, bottomPadding: labels.bottomPadding))
+        refreshCornerRadii()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func move(chapterX: CGFloat, endcapX: CGFloat, shade: CGFloat) {
-        chapter.frame.origin.x = chapterX
-        // Both views are transparent. Clip the lower percentage to the
-        // uncovered part of the page so it never bleeds through the book.
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        refreshCornerRadii()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let targetBounds = CGRect(origin: .zero, size: bounds.size)
+        let targetCenter = CGPoint(x: bounds.midX, y: bounds.midY)
+        if chapter.bounds != targetBounds { chapter.bounds = targetBounds }
+        if chapter.center != targetCenter { chapter.center = targetCenter }
+        if edgeShadowView.bounds != targetBounds { edgeShadowView.bounds = targetBounds }
+        if edgeShadowView.center != targetCenter { edgeShadowView.center = targetCenter }
+        if endcap.bounds != targetBounds {
+            endcap.bounds = targetBounds
+            endcap.frame.origin.y = 0
+        }
+        refreshCornerRadii()
+    }
+
+    private func refreshCornerRadii() {
+        let radii = EBookSlideCornerRadii.effective(for: self, explicit: explicitCornerRadii)
+        resolvedSheetCornerRadii = radii
+        if hasOpaqueChapterSheet {
+            chapter.applyCornerRadii(radii)
+            edgeShadowView.applyCornerRadii(radii)
+        }
+    }
+
+    func move(
+        chapterX: CGFloat,
+        endcapX: CGFloat,
+        shade: CGFloat,
+        progress: Double? = nil,
+        direction: Int = 1,
+        reading: EBookSlideReadingDirection? = nil
+    ) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        let chapterTransform = CGAffineTransform(translationX: chapterX, y: 0)
+        chapter.transform = chapterTransform
+        // Clip the lower percentage to the uncovered part of the endcap so it
+        // never bleeds through a transparent chapter sheet.
         exposed.frame = CGRect(x: chapterX > 0 ? 0 : bounds.width + chapterX, y: 0,
                                width: abs(chapterX), height: bounds.height)
         endcap.frame.origin.x = endcapX - exposed.frame.minX
         endcap.alpha = 1 - min(1, max(0, shade))
+
+        if hasOpaqueChapterSheet {
+            let width = max(1, bounds.width)
+            let resolvedProgress: Double = {
+                if let progress, progress.isFinite {
+                    return min(1, max(0, progress))
+                }
+                let ratio = min(1, max(0, Double(abs(chapterX) / width)))
+                return direction < 0 ? (1 - ratio) : ratio
+            }()
+            let resolvedReading = reading ?? (chapterX >= 0 ? .rtl : .ltr)
+            let pose = EBookSlideGeometry.slideGeometry(
+                value: resolvedProgress,
+                turn: direction,
+                reading: resolvedReading,
+                width: width
+            )
+            let metrics = EBookSlideGeometry.edgeShadowMetrics(
+                pose: pose,
+                turn: direction,
+                reading: resolvedReading,
+                width: width
+            )
+            edgeShadowView.transform = chapterTransform
+            edgeShadowView.setSide(isLeftSide: metrics.isLeftSide, isNearBlackPaper: isNearBlackPaper)
+            edgeShadowView.setOpacityFactor(metrics.opacity)
+            edgeShadowView.isHidden = !metrics.visible || metrics.opacity <= 0.001
+        } else {
+            edgeShadowView.isHidden = true
+        }
     }
 }
 
@@ -736,7 +872,8 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
     private var originalLiveSublayerTransform = CATransform3DIdentity
     private var currentPaperLiftMax: Double = 0
     private var explicitContainerCornerRadii: EBookSlideCornerRadii?
-    private var resolvedSheetCornerRadii: EBookSlideCornerRadii = .zero
+    private(set) var resolvedSheetCornerRadii: EBookSlideCornerRadii = .zero
+    var onResolvedCornerRadiiChange: ((EBookSlideCornerRadii) -> Void)?
     private var currentEdgeShadowIsLeftSide: Bool = false
 
     var curtainImage: UIImage? { curtainImageView.image }
@@ -749,18 +886,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
     }
 
     private func computeEffectiveCornerRadii() -> EBookSlideCornerRadii {
-        if let explicit = explicitContainerCornerRadii {
-            return explicit
-        }
-        if #available(iOS 26.0, *) {
-            return EBookSlideCornerRadii(
-                topLeft: effectiveRadius(corner: .topLeft),
-                topRight: effectiveRadius(corner: .topRight),
-                bottomLeft: effectiveRadius(corner: .bottomLeft),
-                bottomRight: effectiveRadius(corner: .bottomRight)
-            )
-        }
-        return .zero
+        EBookSlideCornerRadii.effective(for: self, explicit: explicitContainerCornerRadii)
     }
 
     private var lastCornerRadiiFrame: CGRect = .zero
@@ -780,6 +906,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         edgeShadowView.applyCornerRadii(radii)
         if changed {
             layoutEdgeShadowBounds()
+            onResolvedCornerRadiiChange?(radii)
         }
     }
 
