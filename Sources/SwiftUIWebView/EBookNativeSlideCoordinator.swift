@@ -128,6 +128,7 @@ final class EBookNativeSlideCoordinator {
         var destinationImage: WebViewSnapshotPlatformImage? = nil
         var destinationImageNavHidden: Bool? = nil
         var didStartLiveUnderneathJump: Bool = false
+        var liveJumpSentToWebKit = false
         var isLiveUnderneathRevealed: Bool = false
 
         // The visible snapshot may have different highlights from the intended
@@ -2598,6 +2599,7 @@ final class EBookNativeSlideCoordinator {
                     jsDidNotEnterPeek = true
                     return
                 }
+                self.activeSession?.liveJumpSentToWebKit = true
                 jumpResult = await self.callAsyncJS(
                     """
                     if (typeof window.reader?.beginLiveSlideMissJump !== 'function') {
@@ -3159,14 +3161,16 @@ final class EBookNativeSlideCoordinator {
         // stays idle for rapid multi-swipe bursts (including consecutive forward live jumps
         // where the next turn can re-peek directly to targetPage instead of committing first).
         // If this new turn is later cancelled, `rollbackCancelledChainedSession` commits `basePage`.
-        let canDeferRevealedForwardLiveJump = outgoingSession.isLiveUnderneathRevealed
+        // An enqueued task that has not crossed the bridge can be replaced
+        // without committing its target. Leave a sent, unresolved jump alone.
+        let canReplaceForwardJump = (outgoingSession.isLiveUnderneathRevealed || !outgoingSession.liveJumpSentToWebKit)
             && direction > 0
             && inFlightJSCommitTask == nil
             && pendingChainedCommit == nil
         let deferIntermediateNativeCommit = outgoingSession.isNativeChained
             && outgoingSession.kind == .sameSection
             && kind == .sameSection
-            && (!outgoingSession.ownsLiveUnderneathJump || canDeferRevealedForwardLiveJump)
+            && (!outgoingSession.ownsLiveUnderneathJump || canReplaceForwardJump)
             && !outgoingSession.jsCommitDispatched
             && ((outgoingSession.isSettling && outgoingSession.shouldCommit) || outgoingSession.awaitingCommittedPaint)
         var recordedOutgoingDirection = outgoingSession.travelDirectionRecorded
@@ -3227,6 +3231,7 @@ final class EBookNativeSlideCoordinator {
         cancelIdleHarvest()
         if harvestGate.isPeekActive && pendingPeekRestoreTask == nil {
             if outgoingSession.isLiveUnderneathRevealed
+                || (deferIntermediateNativeCommit && outgoingSession.ownsLiveUnderneathJump)
                 || (outgoingSession.ownsLiveUnderneathJump && inFlightJSCommitTask != nil) {
                 // Outgoing session already jumped (or queued a commit that will finalize any live
                 // jump) to `basePage`; do not restore it backward while chaining forward.
@@ -3421,8 +3426,7 @@ final class EBookNativeSlideCoordinator {
         // real page content instead of sliding blank paper.
         let hasInFlightCommit = inFlightJSCommitTask != nil || pendingChainedCommit != nil
         let skipSpeculativePeekForChainedFlick = restoringInterruptedHarvest
-            || (isChainedContinuation && outgoingWasNativeChained && neighborImage == nil
-                && (hasInFlightCommit || direction < 0))
+            || (isChainedContinuation && outgoingWasNativeChained && neighborImage == nil && hasInFlightCommit)
             || (isInitialFlick
                 && isChainedContinuation
                 && (outgoingWasNativeChained || (currentImage == nil && currentFallbackView == nil)))
@@ -4184,6 +4188,16 @@ final class EBookNativeSlideCoordinator {
                 )
             }
         }
+        // Once a native reverse turn locks its opaque cover, a late
+        // preview cannot help the animation. The commit finalizes the JS
+        // peek itself. A cancelled snapshot callback must never gate it.
+        if committed, let session = activeSession, session.isNativeChained,
+           session.kind == .sameSection, session.direction < 0, session.covering,
+           session.destinationImage == nil, pendingTouchNeighborSnapshotTask != nil {
+            pendingTouchNeighborSnapshotTask?.cancel()
+            pendingTouchNeighborSnapshotTask = nil
+            pendingTouchNeighborSnapshotTaskID &+= 1
+        }
         let neighborCaptureTask = pendingTouchNeighborSnapshotTask
         let activeUsesLiveUnderneathJump = committed && activeSession?.ownsLiveUnderneathJump == true
         let preserveBackwardNeighborCapture = committed
@@ -4461,6 +4475,7 @@ final class EBookNativeSlideCoordinator {
             destinationImage: coverImage,
             destinationImageNavHidden: coverNavHidden,
             didStartLiveUnderneathJump: session.didStartLiveUnderneathJump,
+            liveJumpSentToWebKit: session.liveJumpSentToWebKit,
             isLiveUnderneathRevealed: session.isLiveUnderneathRevealed
         )
         coveringSession.enterCovering(isCrossChapter: false)

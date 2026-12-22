@@ -9705,8 +9705,10 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         if heldDrags {
             tracker.moveSyntheticTouchForTesting(x: 210, y: 420, timeMs: 98, nowUptime: tBack + 0.098)
             XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 5)
-            XCTAssertFalse(coordinator.isPeekActiveForTesting,
-                           "A reverse drag past the cache must not block the next contact on a WebKit capture")
+            XCTAssertTrue(coordinator.isPeekActiveForTesting,
+                          "An idle reverse miss should start painting page 5")
+            XCTAssertGreaterThan(abs(overlay.underSheetView.transform.tx), 0,
+                                 "Capture must not pin the drag at its origin")
         }
         tracker.endSyntheticTouchForTesting(x: 290, y: 420, timeMs: heldDrags ? 120 : 93, nowUptime: tBack + (heldDrags ? 0.120 : 0.093))
         XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 5)
@@ -10890,7 +10892,22 @@ final class WebViewSlideSnapshotTests: XCTestCase {
     }
 
     @MainActor
-    func testConsecutiveIdleChainedForwardDragsUseLiveUnderneathJumpInsteadOfBlankPaper() async throws {
+    func testUncachedForwardDragsRevealEachLivePage() async throws {
+        try await exerciseUncachedDrags(direction: 1)
+    }
+
+    @MainActor
+    func testUncachedBackwardDragsCaptureEachIncomingPage() async throws {
+        try await exerciseUncachedDrags(direction: -1)
+    }
+
+    @MainActor
+    func testReleasedBackwardChainCommitsWithoutWaitingForSlowPreview() async throws {
+        try await exerciseUncachedDrags(direction: -1, stallLastPreview: true)
+    }
+
+    @MainActor
+    private func exerciseUncachedDrags(direction: Int, stallLastPreview: Bool = false) async throws {
         guard !UIAccessibility.isReduceMotionEnabled,
               let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
                 .first(where: { $0.activationState == .foregroundActive }) else {
@@ -10915,78 +10932,101 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             window.isHidden = true
         }
 
+        let origin = direction > 0 ? 1 : 6
         let ctx = makeContext(packageURL: "ebook://chained-live-jumps", sectionIndex: 0,
                               totalPages: 10, presentationSignature: "light", viewportSize: web.bounds.size)
+        web.loadHTMLString("<meta name=viewport content='width=device-width'><body>Origin</body>", baseURL: nil)
+        let loadDeadline = ContinuousClock.now + .seconds(5)
+        while web.isLoading && ContinuousClock.now < loadDeadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
         coordinator.storeSnapshotForTesting(makeTestImage(), for: .init(
-            context: ctx, pageIndex: 1, capturedNavHidden: true, trackingSignature: "sig-0"
-        ), anchorPage: 1)
+            context: ctx, pageIndex: origin, capturedNavHidden: true, trackingSignature: "sig-0"
+        ), anchorPage: origin)
 
-        var events: [String] = []
+        // WebKit callbacks can outlive Task cancellation.
+        var stalledPreview: CheckedContinuation<Void, Never>?
+        defer { stalledPreview?.resume() }
+        var previews: [Int] = []
+        var commits: [Int] = []
         coordinator.callAsyncJSOverrideForTesting = { body, args in
-            if body.contains("beginLiveSlideMissJump"), let page = args["page"] as? Int {
-                events.append("liveJump:\(page)")
+            if body.contains("beginLiveSlideMissJump") || body.contains("beginSilentSnapshotPeek"),
+               let page = args["page"] as? Int {
+                previews.append(page)
+                if stallLastPreview && page == origin + 3 * direction {
+                    await withCheckedContinuation { stalledPreview = $0 }
+                    return ["ok": false, "reason": "aborted"]
+                }
+                let color = page.isMultiple(of: 2) ? "red" : "lime"
+                _ = try? await web.evaluateJavaScript("document.body.style.background = '\(color)'; document.body.textContent = '\(page)'")
                 return ["ok": true, "page": page, "totalPages": 10]
             }
             if body.contains("manabiCommitNativeChainedTurn"), let page = args["targetPage"] as? Int {
-                events.append("chainedCommit:\(page)")
+                commits.append(page)
                 return ["ok": true, "moved": true, "sectionIndex": 0, "pageIndex": page, "totalPages": 10,
-                        "liveNavHidden": true, "trackingSignature": "sig-0", "hasPrevSection": true, "hasNextSection": true]
+                        "liveNavHidden": direction > 0, "trackingSignature": "sig-0", "hasPrevSection": true, "hasNextSection": true]
             }
             return ["ok": true]
         }
         coordinator.handleMessage([
-            "action": "stateReady", "enabled": true, "sectionIndex": 0, "pageIndex": 1, "totalPages": 10,
+            "action": "stateReady", "enabled": true, "sectionIndex": 0, "pageIndex": origin, "totalPages": 10,
             "packageURL": ctx.packageURL, "presentationSignature": "light", "trackingSignature": "sig-0",
             "liveNavHidden": true, "themeBackground": "#ffffff", "reading": "ltr",
-            "hasPrevSection": false, "hasNextSection": true, "hasHorizontalNestedScrollers": false,
+            "hasPrevSection": origin > 1, "hasNextSection": true, "hasHorizontalNestedScrollers": false,
         ], webView: web)
 
-        let t0 = CACurrentMediaTime()
-        let baseEpochMs = Date().timeIntervalSince1970 * 1000.0
-
-        // Drag 1: page 1 -> 2 (uncached) uses live-underneath jump.
-        beginEligibleSlideTouch(tracker, coordinator, web, x: 300, y: 200, timeMs: 0, startUptime: t0)
-        tracker.moveSyntheticTouchForTesting(x: 220, y: 200, timeMs: 16, nowUptime: t0 + 0.016)
-        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 2)
-        XCTAssertTrue(coordinator.activeSessionOwnsLiveUnderneathJumpForTesting)
-        for _ in 0..<20 where !events.contains("liveJump:2") {
-            await Task.yield()
+        let epoch = Date().timeIntervalSince1970 * 1000
+        for step in 1...3 {
+            let page = origin + direction * step
+            let x: CGFloat = direction > 0 ? 300 : 80
+            let start = CACurrentMediaTime()
+            tracker.beginSyntheticTouchForTesting(x: x, y: 200, timeMs: 0, startUptime: start,
+                                                  startEpochMs: epoch + Double(step) * 200)
+            sendSlideTouchTarget(coordinator, web, x: x, y: 200, startEpochMs: tracker.touchStartEpochMs)
+            tracker.moveSyntheticTouchForTesting(x: x - CGFloat(direction * 100), y: 200,
+                                                 timeMs: 16, nowUptime: start + 0.016)
+            XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, page)
+            let deadline = ContinuousClock.now + .seconds(2)
+            if stallLastPreview && step == 3 {
+                while previews.last != page && ContinuousClock.now < deadline { await Task.yield() }
+                XCTAssertEqual(previews.last, page)
+                tracker.endSyntheticTouchForTesting(x: x - CGFloat(direction * 210), y: 200,
+                                                    timeMs: 60, nowUptime: start + 0.060)
+                coordinator.handleMessage(["action": "preempt"], webView: web)
+                break
+            }
+            while ContinuousClock.now < deadline {
+                if direction > 0 ? overlay.underSheetView.paperView.isHidden : overlay.overSheetView.hasStaticSnapshot { break }
+                try await Task.sleep(nanoseconds: 2_000_000)
+            }
+            XCTAssertEqual(previews.last, page)
+            XCTAssertTrue(commits.isEmpty, "Intermediate pages should paint without committing")
+            if direction > 0 {
+                XCTAssertTrue(overlay.underSheetView.paperView.isHidden)
+                let displayed = try await web.evaluateJavaScript("document.body.textContent")
+                XCTAssertEqual(displayed as? String, String(page))
+            } else {
+                let image = try XCTUnwrap(overlay.overSheetView.imageView.image?.cgImage)
+                var pixel = [UInt8](repeating: 0, count: 4)
+                try pixel.withUnsafeMutableBytes { bytes in
+                    let context = try XCTUnwrap(CGContext(data: bytes.baseAddress, width: 1, height: 1,
+                        bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
+                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+                    context.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+                }
+                let expectedChannel = page.isMultiple(of: 2) ? 0 : 1
+                XCTAssertGreaterThan(pixel[expectedChannel], 180)
+                XCTAssertLessThan(pixel[1 - expectedChannel], 70, "Wrong page or blank paper on page \(page)")
+            }
+            tracker.endSyntheticTouchForTesting(x: x - CGFloat(direction * 210), y: 200,
+                                                timeMs: 60, nowUptime: start + 0.060)
         }
-        XCTAssertEqual(events, ["liveJump:2"])
-        tracker.endSyntheticTouchForTesting(x: 120, y: 200, timeMs: 32, nowUptime: t0 + 0.032)
-
-        // Drag 2: page 2 -> 3 (uncached) while Drag 1 is settling and WebKit is idle.
-        // Must defer intermediate page-2 commit and reveal page 3 live instead of sliding blank paper.
-        let t1 = t0 + 0.05
-        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 50, startUptime: t1, startEpochMs: baseEpochMs + 200)
-        sendSlideTouchTarget(coordinator, web, x: 300, y: 200, startEpochMs: tracker.touchStartEpochMs)
-        tracker.moveSyntheticTouchForTesting(x: 220, y: 200, timeMs: 66, nowUptime: t1 + 0.016)
-        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 3)
-        XCTAssertTrue(
-            coordinator.activeSessionOwnsLiveUnderneathJumpForTesting,
-            "Idle chained forward drag on uncached page 3 must run live-underneath jump instead of blank paper"
-        )
-        for _ in 0..<20 where !events.contains("liveJump:3") {
-            await Task.yield()
+        let deadline = ContinuousClock.now + .seconds(3)
+        while coordinator.activeSessionSeqForTesting != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
         }
-        XCTAssertEqual(events, ["liveJump:2", "liveJump:3"])
-        tracker.endSyntheticTouchForTesting(x: 120, y: 200, timeMs: 82, nowUptime: t1 + 0.032)
-
-        // Drag 3: page 3 -> 4 (uncached) while Drag 2 is settling must also reveal page 4 live.
-        let t2 = t1 + 0.05
-        tracker.beginSyntheticTouchForTesting(x: 300, y: 200, timeMs: 100, startUptime: t2, startEpochMs: baseEpochMs + 400)
-        sendSlideTouchTarget(coordinator, web, x: 300, y: 200, startEpochMs: tracker.touchStartEpochMs)
-        tracker.moveSyntheticTouchForTesting(x: 220, y: 200, timeMs: 116, nowUptime: t2 + 0.016)
-        XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 4)
-        XCTAssertTrue(
-            coordinator.activeSessionOwnsLiveUnderneathJumpForTesting,
-            "Third consecutive uncached forward drag must also reveal live page 4"
-        )
-        for _ in 0..<20 where !events.contains("liveJump:4") {
-            await Task.yield()
-        }
-        XCTAssertEqual(events, ["liveJump:2", "liveJump:3", "liveJump:4"])
-        tracker.endSyntheticTouchForTesting(x: 120, y: 200, timeMs: 132, nowUptime: t2 + 0.032)
+        XCTAssertEqual(commits, [origin + direction * 3])
+        XCTAssertEqual(coordinator.knownStatePageIndexForTesting, origin + direction * 3)
     }
 
     @MainActor
