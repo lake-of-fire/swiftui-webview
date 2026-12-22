@@ -11104,5 +11104,134 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         }
         XCTAssertEqual(committedPages, [4])
     }
+
+    @MainActor
+    func testUnloadedSameSectionSheetDelaysSpinnerAndCancelsWhenContentArrives() async throws {
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        overlay.spinnerAppearanceDelay = 0.08
+        let loadedPage = makeTestImage()
+        let paper = EBookSlideRGBA(r: 1, g: 1, b: 1, a: 1)
+
+        // 1. Unloaded destination starts delayed (hidden immediately) and cancels when image arrives in time.
+        overlay.beginSlide(
+            direction: 1,
+            reading: .ltr,
+            kind: .sameSection,
+            currentImage: loadedPage,
+            neighborImage: nil,
+            paperColor: paper,
+            paperLiftMax: 0,
+            isNearBlackPaper: false
+        )
+        XCTAssertFalse(overlay.overSheetView.hasPendingOrVisibleLoadingSpinner)
+        XCTAssertTrue(overlay.underSheetView.hasPendingOrVisibleLoadingSpinner)
+        XCTAssertFalse(
+            overlay.underSheetView.isLoadingSpinnerVisible,
+            "Loading spinner must wait for the appearance delay instead of popping in immediately"
+        )
+        overlay.updateNeighborImage(loadedPage, direction: 1)
+        XCTAssertFalse(overlay.underSheetView.hasPendingOrVisibleLoadingSpinner)
+        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertFalse(
+            overlay.underSheetView.isLoadingSpinnerVisible,
+            "Arriving snapshot before the delay must cancel the loading spinner"
+        )
+
+        // 2. Revealing the live WebView underneath before the delay also cancels the spinner.
+        overlay.hideSlideLayers()
+        overlay.beginSlide(
+            direction: 1,
+            reading: .ltr,
+            kind: .sameSection,
+            currentImage: loadedPage,
+            neighborImage: nil,
+            paperColor: paper,
+            paperLiftMax: 0,
+            isNearBlackPaper: false
+        )
+        XCTAssertTrue(overlay.underSheetView.hasPendingOrVisibleLoadingSpinner)
+        overlay.underSheetView.setTransparentForLiveWebView(true)
+        XCTAssertFalse(overlay.underSheetView.hasPendingOrVisibleLoadingSpinner)
+        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertFalse(overlay.underSheetView.isLoadingSpinnerVisible)
+    }
+
+    @MainActor
+    func testUnloadedSheetShowsDelayedSpinnerOnPageAndCarriesAcrossChainedSwipe() async throws {
+        let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        overlay.spinnerAppearanceDelay = 0.04
+        let page1Image = makeTestImage()
+        let page3Image = makeTestImage()
+        let paper = EBookSlideRGBA(r: 1, g: 1, b: 1, a: 1)
+
+        // Slide 1: Page 1 (loaded) -> Page 2 (unloaded).
+        overlay.beginSlide(
+            direction: 1,
+            reading: .ltr,
+            kind: .sameSection,
+            currentImage: page1Image,
+            neighborImage: nil,
+            paperColor: paper,
+            paperLiftMax: 0,
+            isNearBlackPaper: false
+        )
+        overlay.updatePose(progress: 0.5, direction: 1, reading: .ltr, kind: .sameSection)
+        XCTAssertFalse(overlay.underSheetView.isLoadingSpinnerVisible)
+        try await Task.sleep(nanoseconds: 90_000_000)
+        XCTAssertTrue(
+            overlay.underSheetView.isLoadingSpinnerVisible,
+            "Unloaded page sheet must display its spinner after the appearance delay"
+        )
+        XCTAssertTrue(
+            overlay.underSheetView.loadingSpinnerView.superview === overlay.underSheetView,
+            "Spinner must live on the unloaded page sheet so it translates with that page"
+        )
+        XCTAssertFalse(overlay.overSheetView.isLoadingSpinnerVisible)
+
+        // Slide 2: User swipes unloaded Page 2 away toward loaded Page 3 before Page 2 finishes loading.
+        overlay.beginSlide(
+            direction: 1,
+            reading: .ltr,
+            kind: .sameSection,
+            currentImage: nil,
+            neighborImage: page3Image,
+            paperColor: paper,
+            paperLiftMax: 0,
+            isNearBlackPaper: false
+        )
+        overlay.updatePose(progress: 0.4, direction: 1, reading: .ltr, kind: .sameSection)
+        XCTAssertTrue(
+            overlay.overSheetView.isLoadingSpinnerVisible,
+            "Swiping an unloaded page away must keep its spinner moving on the outgoing page sheet"
+        )
+        XCTAssertTrue(
+            overlay.overSheetView.loadingSpinnerView.superview === overlay.overSheetView
+        )
+        XCTAssertNotEqual(overlay.overSheetView.transform.tx, 0)
+        XCTAssertFalse(
+            overlay.underSheetView.hasPendingOrVisibleLoadingSpinner,
+            "Loaded destination page underneath must not show a spinner"
+        )
+
+        // Locking committed cover onto loaded Page 3 must clear the hidden outgoing sheet's spinner.
+        overlay.lockCommittedCover(direction: 1)
+        XCTAssertFalse(overlay.overSheetView.hasPendingOrVisibleLoadingSpinner)
+        XCTAssertFalse(overlay.overSheetView.isLoadingSpinnerVisible)
+
+        // Rubber-band edge bounce must never schedule a spinner on the empty background sheet.
+        overlay.hideSlideLayers()
+        overlay.beginSlide(
+            direction: 1,
+            reading: .ltr,
+            kind: .rubberBand,
+            currentImage: page1Image,
+            neighborImage: nil,
+            paperColor: paper,
+            paperLiftMax: 0,
+            isNearBlackPaper: false
+        )
+        XCTAssertFalse(overlay.overSheetView.hasPendingOrVisibleLoadingSpinner)
+        XCTAssertFalse(overlay.underSheetView.hasPendingOrVisibleLoadingSpinner)
+    }
 #endif
 }

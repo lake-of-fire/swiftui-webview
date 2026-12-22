@@ -42,6 +42,7 @@ internal extension UIColor {
 internal final class SlideSheetLayerView: UIView {
     let paperView = UIView()
     let imageView = UIImageView()
+    let loadingSpinnerView = UIActivityIndicatorView(style: .medium)
     let topPrimaryLabel = UILabel()
     let topSecondaryLabel = UILabel()
     let bottomPercentLabel = UILabel()
@@ -58,6 +59,12 @@ internal final class SlideSheetLayerView: UIView {
         return fallbackSnapshotView
     }
     var hasStaticSnapshot: Bool { imageView.image != nil || attachedFallbackSnapshot != nil }
+    // Mirrors LakeKit's DelayedAppearanceViewModifier default delay (0.4s).
+    static let defaultLoadingSpinnerDelay: TimeInterval = 0.4
+    private(set) var loadingSpinnerPendingSince: CFTimeInterval?
+    private var loadingSpinnerTimer: DispatchWorkItem?
+    var isLoadingSpinnerVisible: Bool { !loadingSpinnerView.isHidden && loadingSpinnerView.alpha > 0.001 }
+    var hasPendingOrVisibleLoadingSpinner: Bool { loadingSpinnerPendingSince != nil || isLoadingSpinnerVisible }
     private var appliedCornerRadii: EBookSlideCornerRadii = .zero
     private(set) var appliedLabels: EBookSlideSheetLabels?
 
@@ -72,6 +79,12 @@ internal final class SlideSheetLayerView: UIView {
         imageView.isUserInteractionEnabled = false
         imageView.isOpaque = true
         imageView.contentMode = .scaleToFill
+
+        loadingSpinnerView.hidesWhenStopped = true
+        loadingSpinnerView.color = UIColor(red: 0x8E / 255.0, green: 0x8E / 255.0, blue: 0x93 / 255.0, alpha: 1)
+        loadingSpinnerView.isUserInteractionEnabled = false
+        loadingSpinnerView.alpha = 0
+        loadingSpinnerView.isHidden = true
 
         for label in [topPrimaryLabel, topSecondaryLabel] {
             label.isUserInteractionEnabled = false
@@ -107,6 +120,7 @@ internal final class SlideSheetLayerView: UIView {
         shadeView.isHidden = true
         addSubview(paperView)
         addSubview(imageView)
+        addSubview(loadingSpinnerView)
         addSubview(topPrimaryLabel)
         addSubview(topSecondaryLabel)
         addSubview(bottomPercentLabel)
@@ -124,6 +138,7 @@ internal final class SlideSheetLayerView: UIView {
         super.layoutSubviews()
         paperView.frame = bounds
         imageView.frame = bounds
+        loadingSpinnerView.center = CGPoint(x: bounds.midX, y: bounds.midY)
         attachedFallbackSnapshot?.frame = bounds
         layoutChromeLabels()
         liftView.frame = bounds
@@ -253,7 +268,10 @@ internal final class SlideSheetLayerView: UIView {
         fallbackView: UIView? = nil,
         paperColor: UIColor,
         liftAlpha: CGFloat = 0,
-        shadeAlpha: CGFloat = 0
+        shadeAlpha: CGFloat = 0,
+        showsDelayedLoadingSpinner: Bool = false,
+        loadingSpinnerDelay: TimeInterval = SlideSheetLayerView.defaultLoadingSpinnerDelay,
+        loadingSpinnerStartedAt: CFTimeInterval? = nil
     ) {
         clearFallbackSnapshot()
         paperView.isHidden = false
@@ -267,11 +285,71 @@ internal final class SlideSheetLayerView: UIView {
             if let fallbackView {
                 fallbackView.isUserInteractionEnabled = false
                 fallbackView.frame = bounds
-                insertSubview(fallbackView, belowSubview: topPrimaryLabel)
+                insertSubview(fallbackView, belowSubview: loadingSpinnerView)
                 fallbackSnapshotView = fallbackView
             }
         }
+        configureLoadingSpinner(
+            active: showsDelayedLoadingSpinner && !hasStaticSnapshot,
+            delay: loadingSpinnerDelay,
+            startedAt: loadingSpinnerStartedAt
+        )
         setOverlayAlphas(lift: liftAlpha, shade: shadeAlpha)
+    }
+
+    func configureLoadingSpinner(
+        active: Bool,
+        delay: TimeInterval = SlideSheetLayerView.defaultLoadingSpinnerDelay,
+        startedAt: CFTimeInterval? = nil
+    ) {
+        loadingSpinnerTimer?.cancel()
+        loadingSpinnerTimer = nil
+        guard active, !hasStaticSnapshot, !paperView.isHidden else {
+            loadingSpinnerPendingSince = nil
+            loadingSpinnerView.layer.removeAllAnimations()
+            loadingSpinnerView.stopAnimating()
+            loadingSpinnerView.alpha = 0
+            loadingSpinnerView.isHidden = true
+            return
+        }
+        let now = CACurrentMediaTime()
+        let effectiveStart = startedAt ?? now
+        loadingSpinnerPendingSince = effectiveStart
+        loadingSpinnerView.center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let clampedDelay = max(0, delay)
+        let elapsed = max(0, now - effectiveStart)
+        let remaining = clampedDelay - elapsed
+        if remaining <= 0.001 {
+            loadingSpinnerView.layer.removeAllAnimations()
+            loadingSpinnerView.isHidden = false
+            loadingSpinnerView.startAnimating()
+            loadingSpinnerView.alpha = 1
+            return
+        }
+        loadingSpinnerView.layer.removeAllAnimations()
+        loadingSpinnerView.stopAnimating()
+        loadingSpinnerView.alpha = 0
+        loadingSpinnerView.isHidden = true
+        let workItem = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self,
+                      self.loadingSpinnerPendingSince == effectiveStart,
+                      !self.hasStaticSnapshot,
+                      !self.paperView.isHidden else {
+                    return
+                }
+                self.loadingSpinnerTimer = nil
+                self.loadingSpinnerView.center = CGPoint(x: self.bounds.midX, y: self.bounds.midY)
+                self.loadingSpinnerView.isHidden = false
+                self.loadingSpinnerView.alpha = 0
+                self.loadingSpinnerView.startAnimating()
+                UIView.animate(withDuration: 0.2, delay: 0, options: [.beginFromCurrentState, .curveEaseInOut]) {
+                    self.loadingSpinnerView.alpha = 1
+                }
+            }
+        }
+        loadingSpinnerTimer = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: workItem)
     }
 
     func setOverlayAlphas(lift: CGFloat, shade: CGFloat) {
@@ -306,6 +384,7 @@ internal final class SlideSheetLayerView: UIView {
         paperView.isHidden = false
         imageView.image = image
         imageView.isHidden = false
+        configureLoadingSpinner(active: false)
     }
 
     func setTransparentForLiveWebView(_ transparent: Bool) {
@@ -314,6 +393,7 @@ internal final class SlideSheetLayerView: UIView {
             clearFallbackSnapshot()
             imageView.image = nil
             imageView.isHidden = true
+            configureLoadingSpinner(active: false)
         }
     }
 }
@@ -587,7 +667,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
     let underSheetView = SlideSheetLayerView()
     let overSheetView = SlideSheetLayerView()
     let edgeShadowView = SlideEdgeShadowView()
-    let spinnerView = UIActivityIndicatorView(style: .medium)
+    internal var spinnerAppearanceDelay: TimeInterval = SlideSheetLayerView.defaultLoadingSpinnerDelay
 
 #if DEBUG
     weak var curlTouch: PassiveSlideTouchTrackerGestureRecognizer?
@@ -650,7 +730,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
     }
 #endif
 
-    private var spinnerHostSheet: SlideSheetLayerView?
+    private weak var lastDestinationSheet: SlideSheetLayerView?
     private var slideLayersActive = false
     private weak var liveUnderSheetWebView: EnhancedWKWebView?
     private var originalLiveSublayerTransform = CATransform3DIdentity
@@ -756,10 +836,6 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         curtainImageView.contentMode = .scaleToFill
         curtainImageView.isHidden = true
 
-        spinnerView.hidesWhenStopped = true
-        spinnerView.color = UIColor(red: 0x8E / 255.0, green: 0x8E / 255.0, blue: 0x93 / 255.0, alpha: 1)
-        spinnerView.isUserInteractionEnabled = false
-
         // Z-order: underSheetView < edgeShadowView < overSheetView < curtainImageView
         // Placing edgeShadowView directly behind overSheetView lets its rounded shadowPath
         // wrap seamlessly around overSheetView's continuous corner curves while overSheetView
@@ -783,9 +859,6 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         overSheetView.center = CGPoint(x: bounds.midX, y: bounds.midY)
         refreshSheetCornerRadii(force: true)
         layoutEdgeShadowBounds()
-        if let spinnerHostSheet {
-            spinnerView.center = CGPoint(x: spinnerHostSheet.bounds.midX, y: spinnerHostSheet.bounds.midY)
-        }
 #if DEBUG
         if let curlSurface, curlSurface.frame != bounds {
             if bounds.width <= 1 || bounds.height <= 1 {
@@ -832,6 +905,9 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         paperLiftMax: Double,
         isNearBlackPaper: Bool
     ) {
+        let carriedCurrentSpinnerStart: CFTimeInterval? = slideLayersActive
+            ? lastDestinationSheet?.loadingSpinnerPendingSince
+            : nil
         clearCachedSettle()
         let paperColor = UIColor.manabiSlideColor(from: rgba)
         let fallbackUIView = currentFallbackView as? UIView
@@ -840,9 +916,6 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         restoreLiveUnderSheet()
         isHidden = false
         curtainImageView.isHidden = true
-        spinnerView.stopAnimating()
-        spinnerView.removeFromSuperview()
-        spinnerHostSheet = nil
 
         // Ensure z-order: underSheetView < edgeShadowView < overSheetView < curtainImageView
         // Only mutate subview order when needed to avoid invalidating CoreAnimation layer trees on every swipe.
@@ -873,21 +946,62 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         layoutEdgeShadowBounds()
 
         let effectiveNeighborImage: UIImage? = (kind == .sameSection) ? neighborImage : nil
+        let showCurrentSpinner = currentImage == nil && fallbackUIView == nil
+        let showNeighborSpinner = kind != .rubberBand && effectiveNeighborImage == nil
+        let delay = spinnerAppearanceDelay
         if kind == .rubberBand {
+            lastDestinationSheet = nil
             underSheetView.configure(image: nil, paperColor: paperColor, liftAlpha: 0, shadeAlpha: 0)
-            overSheetView.configure(image: currentImage, fallbackView: fallbackUIView, paperColor: paperColor, liftAlpha: 0, shadeAlpha: 0)
+            overSheetView.configure(
+                image: currentImage,
+                fallbackView: fallbackUIView,
+                paperColor: paperColor,
+                liftAlpha: 0,
+                shadeAlpha: 0,
+                showsDelayedLoadingSpinner: showCurrentSpinner,
+                loadingSpinnerDelay: delay,
+                loadingSpinnerStartedAt: carriedCurrentSpinnerStart
+            )
         } else if direction > 0 {
-            overSheetView.configure(image: currentImage, fallbackView: fallbackUIView, paperColor: paperColor, liftAlpha: 0, shadeAlpha: 0)
-            underSheetView.configure(image: effectiveNeighborImage, paperColor: paperColor, liftAlpha: 0, shadeAlpha: CGFloat(EBookSlideGeometry.underShadeMax))
-            if kind == .crossChapter {
-                attachSpinner(to: underSheetView)
-            }
+            lastDestinationSheet = underSheetView
+            overSheetView.configure(
+                image: currentImage,
+                fallbackView: fallbackUIView,
+                paperColor: paperColor,
+                liftAlpha: 0,
+                shadeAlpha: 0,
+                showsDelayedLoadingSpinner: showCurrentSpinner,
+                loadingSpinnerDelay: delay,
+                loadingSpinnerStartedAt: carriedCurrentSpinnerStart
+            )
+            underSheetView.configure(
+                image: effectiveNeighborImage,
+                paperColor: paperColor,
+                liftAlpha: 0,
+                shadeAlpha: CGFloat(EBookSlideGeometry.underShadeMax),
+                showsDelayedLoadingSpinner: showNeighborSpinner,
+                loadingSpinnerDelay: delay
+            )
         } else {
-            underSheetView.configure(image: currentImage, fallbackView: fallbackUIView, paperColor: paperColor, liftAlpha: 0, shadeAlpha: 0)
-            overSheetView.configure(image: effectiveNeighborImage, paperColor: paperColor, liftAlpha: 0, shadeAlpha: 0)
-            if kind == .crossChapter {
-                attachSpinner(to: overSheetView)
-            }
+            lastDestinationSheet = overSheetView
+            underSheetView.configure(
+                image: currentImage,
+                fallbackView: fallbackUIView,
+                paperColor: paperColor,
+                liftAlpha: 0,
+                shadeAlpha: 0,
+                showsDelayedLoadingSpinner: showCurrentSpinner,
+                loadingSpinnerDelay: delay,
+                loadingSpinnerStartedAt: carriedCurrentSpinnerStart
+            )
+            overSheetView.configure(
+                image: effectiveNeighborImage,
+                paperColor: paperColor,
+                liftAlpha: 0,
+                shadeAlpha: 0,
+                showsDelayedLoadingSpinner: showNeighborSpinner,
+                loadingSpinnerDelay: delay
+            )
         }
         if needsBoundsLayout {
             setNeedsLayout()
@@ -972,13 +1086,6 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
 #endif
     }
 
-    private func attachSpinner(to sheet: SlideSheetLayerView) {
-        spinnerHostSheet = sheet
-        sheet.insertSubview(spinnerView, belowSubview: sheet.liftView)
-        spinnerView.center = CGPoint(x: sheet.bounds.midX, y: sheet.bounds.midY)
-        spinnerView.startAnimating()
-    }
-
     // The compositor can move a frozen page against another snapshot or
     // the opaque chapter loading card while WebKit lays out the destination.
     private var settlingLayers: [(CALayer, String)] = []
@@ -996,7 +1103,9 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
             guard (source.hasStaticSnapshot || !source.paperView.isHidden),
                   (destination.hasStaticSnapshot || !destination.paperView.isHidden) else { return false }
         case .crossChapter:
-            guard source.hasStaticSnapshot, spinnerHostSheet === destination, !destination.paperView.isHidden else { return false }
+            guard (source.hasStaticSnapshot || !source.paperView.isHidden),
+                  destination.hasPendingOrVisibleLoadingSpinner,
+                  !destination.paperView.isHidden else { return false }
         case .rubberBand:
             return false
         }
@@ -1237,6 +1346,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         edgeShadowView.isHidden = true
         offsetLiveUnderSheet(by: 0)
         if direction > 0 {
+            overSheetView.configureLoadingSpinner(active: false)
             overSheetView.isHidden = true
             overSheetView.transform = .identity
             overSheetView.setOverlayAlphas(lift: 0, shade: 0)
@@ -1244,6 +1354,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
             underSheetView.transform = .identity
             underSheetView.setOverlayAlphas(lift: 0, shade: 0)
         } else {
+            underSheetView.configureLoadingSpinner(active: false)
             underSheetView.isHidden = true
             underSheetView.transform = .identity
             underSheetView.setOverlayAlphas(lift: 0, shade: 0)
@@ -1260,11 +1371,9 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         endCurl()
 #endif
         slideLayersActive = false
+        lastDestinationSheet = nil
         restoreLiveUnderSheet()
         currentPaperLiftMax = 0
-        spinnerView.stopAnimating()
-        spinnerView.removeFromSuperview()
-        spinnerHostSheet = nil
         underSheetView.isHidden = true
         underSheetView.transform = .identity
         underSheetView.applyLabels(nil)
