@@ -271,8 +271,16 @@ public final class WebViewPool: ObservableObject {
         return max(0, warmUpCount) + max(0, keepAliveCount)
     }
 
+    private var preloadedStartupCount: Int {
+        preloadedStartupWebView == nil ? 0 : 1
+    }
+
+    private var targetWarmedObjectsCount: Int {
+        max(0, targetRetainedCount - preloadedStartupCount)
+    }
+
     public var retainedCount: Int {
-        warmedUpObjects.count
+        warmedUpObjects.count + preloadedStartupCount
     }
 
     public var leasedCount: Int {
@@ -358,7 +366,7 @@ public final class WebViewPool: ObservableObject {
             return
         }
         log(event: "prepare.begin")
-        while warmedUpObjects.count < targetRetainedCount {
+        while warmedUpObjects.count < targetWarmedObjectsCount {
             retainNewWebView(
                 using: creationClosure,
                 event: "prepare.created"
@@ -383,7 +391,7 @@ public final class WebViewPool: ObservableObject {
 
     private func rebalanceRetainedObjects() {
         guard !isInvalidated else { return }
-        while warmedUpObjects.count > targetRetainedCount {
+        while warmedUpObjects.count > targetWarmedObjectsCount {
             let webView = warmedUpObjects.removeLast()
             onDequeue?(webView)
             webView.resetForReuse(resetURL: defaultResetURL)
@@ -429,6 +437,7 @@ public final class WebViewPool: ObservableObject {
             Self.releasePreloadedStartupWebView(existing, onDequeue: onDequeue)
         }
         preloadedStartupWebView = webView
+        rebalanceRetainedObjects()
     }
 
     public func dequeue(
@@ -446,6 +455,7 @@ public final class WebViewPool: ObservableObject {
 #endif
             leasedObjectIdentifiers.insert(ObjectIdentifier(preloaded))
             onDequeue?(preloaded)
+            rebalanceRetainedObjects()
             preloaded.isHidden = false
             log(
                 event: "dequeue",
@@ -527,11 +537,12 @@ public final class WebViewPool: ObservableObject {
         let effectiveResetURL = resetURL ?? defaultResetURL
         let webViewID = ObjectIdentifier(webView)
         leasedObjectIdentifiers.remove(webViewID)
-        guard !warmedUpObjects.contains(where: { $0 === webView }) else {
+        guard preloadedStartupWebView !== webView,
+              !warmedUpObjects.contains(where: { $0 === webView }) else {
             log(event: "enqueue.skip.duplicate", extra: ["webView": String(describing: webViewID)])
             return
         }
-        if warmedUpObjects.count < targetRetainedCount {
+        if warmedUpObjects.count < targetWarmedObjectsCount {
             webView.resetForReuse(resetURL: effectiveResetURL)
             warmedUpObjects.append(webView)
             onEnqueue?(webView)
@@ -686,6 +697,9 @@ final class WarmWebViewShelf {
     }
 
     private func updateHostLayout() {
+        if let preload = activeStartupPreloadWebView, preload.superview !== hostView {
+            activeStartupPreloadWebView = nil
+        }
         if let preload = activeStartupPreloadWebView,
            let window = hostView.window ?? (hostView.superview as? UIWindow) {
             if window.subviews.first !== hostView {

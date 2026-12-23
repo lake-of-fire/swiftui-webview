@@ -2547,8 +2547,16 @@ extension WebViewCoordinator: WKNavigationDelegate {
         }
 #endif
         self.webView(webView, didCommit: pending.navigation)
+        guard ownsWebView(webView),
+              navigator.pendingRequestLoadGeneration == pending.expectedLoadGeneration else {
+            return
+        }
         if finishedNavigation == nil && pending.didFinish {
             self.webView(webView, didFinish: pending.navigation)
+            guard ownsWebView(webView),
+                  navigator.pendingRequestLoadGeneration == pending.expectedLoadGeneration else {
+                return
+            }
         }
         webView.evaluateJavaScript(
             "window.manabiRetryEbookViewerInitializedIfNeeded && window.manabiRetryEbookViewerInitializedIfNeeded()",
