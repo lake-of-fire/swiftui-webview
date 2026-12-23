@@ -1037,4 +1037,245 @@ final class WebViewPoolTests: XCTestCase {
         XCTAssertNil(webView.startupPreload)
         XCTAssertEqual(released, [ObjectIdentifier(webView)])
     }
+
+    @MainActor
+    func testQueuedRequestBeforeBindingPreloadedWebViewAdoptsWithoutDuplicateLoadAndReconcilesProgress() async throws {
+        final class CountingEnhancedWKWebView: EnhancedWKWebView {
+            var loadRequestCount = 0
+
+            override func load(_ request: URLRequest) -> WKNavigation? {
+                loadRequestCount += 1
+                return super.load(request)
+            }
+        }
+
+        final class DummyStartupNavigationDelegate: NSObject, WKNavigationDelegate {}
+
+        let ebookURL = URL(string: "ebook://ebook/load/local/Books/queued-preload.epub")!
+
+        // Scenario 1: StartupNavigationDelegate is still installed when scheduleWebViewBinding runs.
+        // Adoption must wait for WebViewCoordinator to become navigationDelegate rather than
+        // dropping reconciliation, then adopt once without reissuing load(_:).
+        do {
+            let navigator = WebViewNavigator()
+            var committedStates = [WebViewState]()
+            var finishedStates = [WebViewState]()
+            let commitExpectation = expectation(description: "deferred preload didCommit reconciled")
+            let finishExpectation = expectation(description: "deferred preload didFinish reconciled")
+            let webViewModel = WebView(
+                navigator: navigator,
+                state: .constant(.empty),
+                onNavigationCommitted: { state in
+                    committedStates.append(state)
+                    commitExpectation.fulfill()
+                },
+                onNavigationFinished: { state in
+                    finishedStates.append(state)
+                    finishExpectation.fulfill()
+                }
+            )
+            let coordinator = webViewModel.makeCoordinatorForTesting()
+            let preloadedWebView = CountingEnhancedWKWebView(
+                frame: CGRect(x: 0, y: 0, width: 393, height: 852),
+                configuration: WKWebViewConfiguration()
+            )
+            let preloadNav = try XCTUnwrap(
+                preloadedWebView.load(URLRequest(url: URL(string: "about:blank")!))
+            )
+            preloadedWebView.loadRequestCount = 0
+            preloadedWebView.beginStartupPreload(url: ebookURL, navigation: preloadNav)
+            XCTAssertTrue(preloadedWebView.recordStartupPreloadCommit(preloadNav))
+            XCTAssertTrue(preloadedWebView.recordStartupPreloadFinish(preloadNav))
+
+            let startupDelegate = DummyStartupNavigationDelegate()
+            preloadedWebView.navigationDelegate = startupDelegate
+
+            // Queue request BEFORE attaching preloaded WebView.
+            navigator.load(URLRequest(url: ebookURL))
+            let expectedIssuedIdentity = try XCTUnwrap(navigator.issuedNavigationIdentity)
+            let expectedProgressID = try XCTUnwrap(navigator.issuedNavigationProgressID)
+
+            coordinator.scheduleWebViewBinding(preloadedWebView, paginationReason: "test.queued-before-delegate")
+            XCTAssertNotNil(preloadedWebView.startupPreload, "Must defer adoption until WebViewCoordinator is navigationDelegate")
+            XCTAssertEqual(navigator.pendingRequest?.url, ebookURL)
+            XCTAssertEqual(preloadedWebView.loadRequestCount, 0)
+
+            // Install WebViewCoordinator as navigationDelegate and trigger handoff.
+            preloadedWebView.navigationDelegate = coordinator
+            navigator.handleWindowAttachmentChanged(webView: preloadedWebView)
+
+            XCTAssertNil(preloadedWebView.startupPreload)
+            XCTAssertNil(navigator.pendingRequest)
+            XCTAssertEqual(preloadedWebView.loadRequestCount, 0, "Matching startup preload must not trigger a duplicate load")
+
+            await fulfillment(of: [commitExpectation, finishExpectation], timeout: 2.0)
+            XCTAssertEqual(committedStates.count, 1)
+            XCTAssertEqual(finishedStates.count, 1)
+            XCTAssertEqual(committedStates.first?.committedNavigationProgressID, expectedProgressID)
+            XCTAssertEqual(navigator.issuedNavigationIdentity, expectedIssuedIdentity)
+            _ = startupDelegate
+        }
+
+        // Scenario 2: WebViewCoordinator is installed BEFORE scheduleWebViewBinding (configureWebView order).
+        // Queued request adopts synchronously on binding without duplicate load and reconciles cleanly.
+        do {
+            let navigator = WebViewNavigator()
+            var committedStates = [WebViewState]()
+            var finishedStates = [WebViewState]()
+            let commitExpectation = expectation(description: "immediate preload didCommit reconciled")
+            let finishExpectation = expectation(description: "immediate preload didFinish reconciled")
+            let webViewModel = WebView(
+                navigator: navigator,
+                state: .constant(.empty),
+                onNavigationCommitted: { state in
+                    committedStates.append(state)
+                    commitExpectation.fulfill()
+                },
+                onNavigationFinished: { state in
+                    finishedStates.append(state)
+                    finishExpectation.fulfill()
+                }
+            )
+            let coordinator = webViewModel.makeCoordinatorForTesting()
+            let preloadedWebView = CountingEnhancedWKWebView(
+                frame: CGRect(x: 0, y: 0, width: 393, height: 852),
+                configuration: WKWebViewConfiguration()
+            )
+            let preloadNav = try XCTUnwrap(
+                preloadedWebView.load(URLRequest(url: URL(string: "about:blank")!))
+            )
+            preloadedWebView.loadRequestCount = 0
+            preloadedWebView.beginStartupPreload(url: ebookURL, navigation: preloadNav)
+            XCTAssertTrue(preloadedWebView.recordStartupPreloadCommit(preloadNav))
+            XCTAssertTrue(preloadedWebView.recordStartupPreloadFinish(preloadNav))
+
+            navigator.load(URLRequest(url: ebookURL))
+            let expectedIssuedIdentity = try XCTUnwrap(navigator.issuedNavigationIdentity)
+            let expectedProgressID = try XCTUnwrap(navigator.issuedNavigationProgressID)
+
+            preloadedWebView.navigationDelegate = coordinator
+            coordinator.scheduleWebViewBinding(preloadedWebView, paginationReason: "test.queued-with-coordinator")
+
+            XCTAssertNil(preloadedWebView.startupPreload)
+            XCTAssertNil(navigator.pendingRequest)
+            XCTAssertEqual(preloadedWebView.loadRequestCount, 0)
+
+            await fulfillment(of: [commitExpectation, finishExpectation], timeout: 2.0)
+            XCTAssertEqual(committedStates.count, 1)
+            XCTAssertEqual(finishedStates.count, 1)
+            XCTAssertEqual(committedStates.first?.committedNavigationProgressID, expectedProgressID)
+            XCTAssertEqual(navigator.issuedNavigationIdentity, expectedIssuedIdentity)
+        }
+    }
+
+    @MainActor
+    func testWebContentProcessTerminationNotPoisonedAfterNonMatchingLoadsOrFailedStartupPreload() throws {
+        let preloadURL = URL(string: "ebook://ebook/load/local/Books/preloaded.epub")!
+        let articleURL = URL(string: "https://example.com/article")!
+
+        func makeCoordinatorHarness() -> (
+            navigator: WebViewNavigator,
+            coordinator: WebViewCoordinator,
+            reasons: () -> [WebViewDocumentContextInvalidationReason]
+        ) {
+            let navigator = WebViewNavigator()
+            var invalidationReasons = [WebViewDocumentContextInvalidationReason]()
+            let webViewModel = WebView(
+                navigator: navigator,
+                state: .constant(.empty),
+                onDocumentContextInvalidated: { _, reason in
+                    invalidationReasons.append(reason)
+                }
+            )
+            let coordinator = webViewModel.makeCoordinatorForTesting()
+            return (navigator, coordinator, { invalidationReasons })
+        }
+
+        // 1. Direct load(data:) after binding clears startupPreload so termination fires invalidation.
+        do {
+            let harness = makeCoordinatorHarness()
+            let webView = EnhancedWKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+            let preloadNav = try XCTUnwrap(webView.load(URLRequest(url: URL(string: "about:blank")!)))
+            webView.beginStartupPreload(url: preloadURL, navigation: preloadNav)
+            webView.navigationDelegate = harness.coordinator
+            harness.coordinator.scheduleWebViewBinding(webView, paginationReason: "test.data-direct")
+
+            XCTAssertTrue(
+                harness.navigator.load(
+                    Data("<html><body>data</body></html>".utf8),
+                    mimeType: "text/html",
+                    characterEncodingName: "utf-8",
+                    baseURL: articleURL
+                )
+            )
+            XCTAssertNil(webView.startupPreload)
+
+            harness.coordinator.webViewWebContentProcessDidTerminate(webView)
+            XCTAssertEqual(harness.reasons(), [.webContentProcessTerminated])
+        }
+
+        // 2. Queued load(data:) flushed on binding clears startupPreload so termination fires invalidation.
+        do {
+            let harness = makeCoordinatorHarness()
+            XCTAssertTrue(
+                harness.navigator.load(
+                    Data("<html><body>queued data</body></html>".utf8),
+                    mimeType: "text/html",
+                    characterEncodingName: "utf-8",
+                    baseURL: articleURL
+                )
+            )
+            let webView = EnhancedWKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+            let preloadNav = try XCTUnwrap(webView.load(URLRequest(url: URL(string: "about:blank")!)))
+            webView.beginStartupPreload(url: preloadURL, navigation: preloadNav)
+            webView.navigationDelegate = harness.coordinator
+            harness.coordinator.scheduleWebViewBinding(webView, paginationReason: "test.data-queued")
+
+            XCTAssertNil(webView.startupPreload)
+
+            harness.coordinator.webViewWebContentProcessDidTerminate(webView)
+            XCTAssertEqual(harness.reasons(), [.webContentProcessTerminated])
+        }
+
+        // 3. Direct and queued loadHTML clear startupPreload so termination fires invalidation.
+        for queueBeforeBind in [false, true] {
+            let harness = makeCoordinatorHarness()
+            if queueBeforeBind {
+                harness.navigator.loadHTML("<html><body>queued html</body></html>", baseURL: articleURL)
+            }
+            let webView = EnhancedWKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+            let preloadNav = try XCTUnwrap(webView.load(URLRequest(url: URL(string: "about:blank")!)))
+            webView.beginStartupPreload(url: preloadURL, navigation: preloadNav)
+            webView.navigationDelegate = harness.coordinator
+            harness.coordinator.scheduleWebViewBinding(webView, paginationReason: "test.html")
+            if !queueBeforeBind {
+                harness.navigator.loadHTML("<html><body>direct html</body></html>", baseURL: articleURL)
+            }
+
+            XCTAssertNil(webView.startupPreload)
+
+            harness.coordinator.webViewWebContentProcessDidTerminate(webView)
+            XCTAssertEqual(harness.reasons(), [.webContentProcessTerminated])
+        }
+
+        // 4. Failed startup preload does not swallow subsequent WebContent process terminations.
+        do {
+            let harness = makeCoordinatorHarness()
+            let webView = EnhancedWKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+            let preloadNav = try XCTUnwrap(webView.load(URLRequest(url: URL(string: "about:blank")!)))
+            webView.beginStartupPreload(url: preloadURL, navigation: preloadNav)
+            webView.navigationDelegate = harness.coordinator
+            harness.coordinator.scheduleWebViewBinding(webView, paginationReason: "test.failed-preload")
+
+            // First failure (e.g. provisional failure during preload) transitions phase to .failed.
+            XCTAssertTrue(webView.recordStartupPreloadFailure(preloadNav))
+            XCTAssertEqual(webView.startupPreload?.phase, .failed)
+            XCTAssertFalse(webView.recordStartupPreloadFailure(nil))
+
+            // A subsequent WebContent process crash must NOT be swallowed.
+            harness.coordinator.webViewWebContentProcessDidTerminate(webView)
+            XCTAssertNil(webView.startupPreload)
+            XCTAssertEqual(harness.reasons(), [.webContentProcessTerminated])
+        }
+    }
 }
