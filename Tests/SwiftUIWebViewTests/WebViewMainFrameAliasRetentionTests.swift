@@ -12,31 +12,8 @@ private final class MainAliasProbe: NSObject, WKScriptMessageHandler {
 @MainActor
 final class WebViewMainFrameAliasRetentionTests: XCTestCase {
     private func frames() async throws -> (WKWebView, WKFrameInfo, WKFrameInfo) {
-        let ready = expectation(description: "main and child frames")
-        ready.expectedFulfillmentCount = 2
-        var main: WKFrameInfo?
-        var child: WKFrameInfo?
-        let probe = MainAliasProbe()
-        probe.onMessage = { message in
-            if message.frameInfo.isMainFrame {
-                guard main == nil else { return }
-                main = message.frameInfo
-            } else {
-                guard child == nil else { return }
-                child = message.frameInfo
-            }
-            ready.fulfill()
-        }
-        let configuration = WKWebViewConfiguration()
-        configuration.userContentController.add(probe, name: "mainAliasProbe")
-        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480), configuration: configuration)
-        view.loadHTMLString("""
-            <script>window.webkit.messageHandlers.mainAliasProbe.postMessage('main')</script>
-            <iframe srcdoc="<script>window.webkit.messageHandlers.mainAliasProbe.postMessage('child')</script>"></iframe>
-            """, baseURL: URL(string: "https://example.invalid/main-alias"))
-        await fulfillment(of: [ready], timeout: 10)
-        configuration.userContentController.removeScriptMessageHandler(forName: "mainAliasProbe")
-        return (view, try XCTUnwrap(main), try XCTUnwrap(child))
+        let shared = try await WebViewSharedFrameFixture.frames(in: self)
+        return (shared.view, shared.main, shared.first)
     }
 
     func testReplacingOneOfTwoMainAliasesPreservesMainFallback() async throws {

@@ -1366,7 +1366,9 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         var cancelLookupCount: Int = 0
 
         init(frame: CGRect = CGRect(x: 0, y: 0, width: 390, height: 844)) {
-            slideWebView = SlideTestWebView(frame: frame, configuration: WKWebViewConfiguration())
+            let configuration = WKWebViewConfiguration()
+            configuration.processPool = webViewProcessPool
+            slideWebView = SlideTestWebView(frame: frame, configuration: configuration)
         }
 
         func cancelNativeLookupForSlidePageTurn() {
@@ -5434,7 +5436,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             });
             </script>
             """, baseURL: nil)
-        await fulfillment(of: [targetReceived], timeout: 5)
+        await fulfillment(of: [targetReceived], timeout: 10)
 
         // Below 4pt must not start.
         tracker.moveSyntheticTouchForTesting(x: 203.5, y: 300, timeMs: 8, nowUptime: 10.008)

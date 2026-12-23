@@ -16,32 +16,8 @@ final class WebViewFrameIdentityTests: XCTestCase {
     /// Real frame objects; only the canonical registration URL is supplied by
     /// the test, exactly as it is by the Reader's registration API.
     private func frames() async throws -> (WKWebView, WKFrameInfo, WKFrameInfo) {
-        let ready = expectation(description: "main and child frames")
-        ready.expectedFulfillmentCount = 2
-        var main: WKFrameInfo?
-        var child: WKFrameInfo?
-        let probe = IdentityFrameProbe()
-        probe.onMessage = { message in
-            if message.frameInfo.isMainFrame {
-                guard main == nil else { return }
-                main = message.frameInfo
-            } else {
-                guard child == nil else { return }
-                child = message.frameInfo
-            }
-            ready.fulfill()
-        }
-        let configuration = WKWebViewConfiguration()
-        configuration.userContentController.add(probe, name: "identityProbe")
-        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480),
-                                configuration: configuration)
-        webView.loadHTMLString("""
-            <script>window.webkit.messageHandlers.identityProbe.postMessage('main')</script>
-            <iframe srcdoc="<script>window.webkit.messageHandlers.identityProbe.postMessage('child')</script>"></iframe>
-            """, baseURL: URL(string: "https://example.invalid/fixture"))
-        await fulfillment(of: [ready], timeout: 10)
-        configuration.userContentController.removeScriptMessageHandler(forName: "identityProbe")
-        return (webView, try XCTUnwrap(main), try XCTUnwrap(child))
+        let shared = try await WebViewSharedFrameFixture.frames(in: self)
+        return (shared.view, shared.main, shared.first)
     }
 
     private func loader(_ value: String) throws -> URL {
@@ -164,35 +140,12 @@ final class WebViewFrameIdentityTests: XCTestCase {
     }
 
     func testAddMultiTargetFramePreservesTrackedWordTargetOnSameDocumentWrapperRefresh() async throws {
-        let ready = expectation(description: "two child frame messages")
-        ready.expectedFulfillmentCount = 2
-        var childWrappers: [WKFrameInfo] = []
-        let probe = IdentityFrameProbe()
-        probe.onMessage = { message in
-            guard !message.frameInfo.isMainFrame else { return }
-            childWrappers.append(message.frameInfo)
-            ready.fulfill()
-        }
-        let configuration = WKWebViewConfiguration()
-        configuration.userContentController.add(probe, name: "identityProbe")
-        let webView = WKWebView(
-            frame: CGRect(x: 0, y: 0, width: 320, height: 480),
-            configuration: configuration
-        )
-        defer {
-            configuration.userContentController.removeScriptMessageHandler(forName: "identityProbe")
-            withExtendedLifetime(webView) {}
-        }
-        webView.loadHTMLString("""
-            <iframe srcdoc="<script>
-                window.webkit.messageHandlers.identityProbe.postMessage('first');
-                window.webkit.messageHandlers.identityProbe.postMessage('second');
-            </script>"></iframe>
-            """, baseURL: URL(string: "https://example.invalid/fixture"))
-        await fulfillment(of: [ready], timeout: 10)
-        XCTAssertEqual(childWrappers.count, 2)
-        let firstWrapper = childWrappers[0]
-        let secondWrapper = childWrappers[1]
+        let shared = try await WebViewSharedFrameFixture.frames(in: self)
+        defer { withExtendedLifetime(shared.view) {} }
+        let firstWrapper = shared.first
+        let secondWrapper = shared.firstRefreshed
+        XCTAssertFalse(firstWrapper.isMainFrame)
+        XCTAssertFalse(secondWrapper.isMainFrame)
         let chapterURL = try XCTUnwrap(URL(string: "ebook://book/chapter1.xhtml"))
         let nextChapterURL = try XCTUnwrap(URL(string: "ebook://book/chapter2.xhtml"))
         let caller = WebViewScriptCaller()

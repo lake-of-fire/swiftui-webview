@@ -33,6 +33,73 @@ final class WebViewReaderDocumentSummaryTests: XCTestCase {
             heldDeliveries.removeAll()
             for delivery in deliveries { delivery() }
         }
+
+        func resetHeldState() {
+            evaluationsToHold = 0
+            evaluationFinished = nil
+            heldDeliveries.removeAll()
+            heldErrors.removeAll()
+        }
+    }
+
+    private final class MutableInternalSchemeHandler: NSObject, WKURLSchemeHandler {
+        var html: String = ""
+
+        func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+            guard let url = urlSchemeTask.request.url else {
+                urlSchemeTask.didFailWithError(URLError(.badURL))
+                return
+            }
+            let data = Data(html.utf8)
+            urlSchemeTask.didReceive(URLResponse(url: url, mimeType: "text/html",
+                expectedContentLength: data.count, textEncodingName: "utf-8"))
+            urlSchemeTask.didReceive(data)
+            urlSchemeTask.didFinish()
+        }
+
+        func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {}
+    }
+
+    private static var sharedHeldSummaryFixture: (webView: HeldSummaryWebView, schemeHandler: MutableInternalSchemeHandler)?
+    private static var sharedSummaryWebView: WKWebView?
+
+    private static func reusableHeldSummaryFixture() -> (webView: HeldSummaryWebView, schemeHandler: MutableInternalSchemeHandler) {
+        if let fixture = sharedHeldSummaryFixture {
+            fixture.webView.stopLoading()
+            fixture.webView.navigationDelegate = nil
+            fixture.webView.resetHeldState()
+            fixture.webView.resetPooledContentNavigation()
+            return fixture
+        }
+        let configuration = WKWebViewConfiguration()
+        configuration.processPool = webViewProcessPool
+        configuration.websiteDataStore = .nonPersistent()
+        let schemeHandler = MutableInternalSchemeHandler()
+        configuration.setURLSchemeHandler(schemeHandler, forURLScheme: "internal")
+        let webView = HeldSummaryWebView(
+            frame: CGRect(x: 0, y: 0, width: 430, height: 932),
+            configuration: configuration
+        )
+        let fixture = (webView, schemeHandler)
+        sharedHeldSummaryFixture = fixture
+        return fixture
+    }
+
+    private static func reusableSummaryWebView() -> WKWebView {
+        if let sharedSummaryWebView {
+            sharedSummaryWebView.stopLoading()
+            sharedSummaryWebView.navigationDelegate = nil
+            return sharedSummaryWebView
+        }
+        let configuration = WKWebViewConfiguration()
+        configuration.processPool = webViewProcessPool
+        configuration.websiteDataStore = .nonPersistent()
+        let webView = WKWebView(
+            frame: CGRect(x: 0, y: 0, width: 430, height: 932),
+            configuration: configuration
+        )
+        sharedSummaryWebView = webView
+        return webView
     }
 
     func testDelayedSummaryCannotRollBackPublishedSameDocumentURL() async throws {
@@ -62,18 +129,13 @@ final class WebViewReaderDocumentSummaryTests: XCTestCase {
                                    initialURLString: String = "https://example.com/summary/start") async throws {
         let initialURL = try XCTUnwrap(URL(string: initialURLString))
         let nextURL = try XCTUnwrap(URL(string: "https://example.com/summary/next"))
-        let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
         let html = "<!doctype html><html data-mnb-reader-render-ready='1'><head><title>Summary metadata</title></head><body><main id='reader-content'>article</main></body></html>"
         let loaded = expectation(description: "Summary fixture loaded")
         let delegate = NavigationDelegate(completion: loaded, html: html)
         // A custom loader URL must be loaded through a real scheme handler;
         // loadHTMLString does not establish that document URL in WebKit.
-        if initialURL.scheme == "internal" {
-            configuration.setURLSchemeHandler(delegate, forURLScheme: "internal")
-        }
-        let webView = HeldSummaryWebView(frame: CGRect(x: 0, y: 0, width: 430, height: 932),
-                                        configuration: configuration)
+        let (webView, schemeHandler) = Self.reusableHeldSummaryFixture()
+        schemeHandler.html = html
         webView.navigationDelegate = delegate
         if initialURL.scheme == "internal" {
             webView.load(URLRequest(url: initialURL))
@@ -90,7 +152,13 @@ final class WebViewReaderDocumentSummaryTests: XCTestCase {
         let coordinator = model.makeCoordinatorForTesting()
         coordinator.setWebView(webView)
         coordinator.webView(webView, didCommit: nil)
-        defer { coordinator.tearDownBindingsForDetachedWebView(webView) }
+        defer {
+            webView.stopLoading()
+            webView.resetHeldState()
+            coordinator.tearDownBindingsForDetachedWebView(webView)
+            webView.navigationDelegate = nil
+            webView.resetPooledContentNavigation()
+        }
         let summaryFinished = expectation(description: "Actual summary evaluated before callback delivery")
         summaryFinished.expectedFulfillmentCount = 2
         webView.evaluationFinished = summaryFinished
@@ -193,15 +261,11 @@ final class WebViewReaderDocumentSummaryTests: XCTestCase {
     }
 
     func testReaderDocumentSummaryWaitsForMnbFontGate() async throws {
-        let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
-        let webView = WKWebView(
-            frame: CGRect(x: 0, y: 0, width: 430, height: 932),
-            configuration: configuration
-        )
+        let webView = Self.reusableSummaryWebView()
         let loadExpectation = expectation(description: "reader summary fixture loaded")
         let navigationDelegate = NavigationDelegate(completion: loadExpectation)
         webView.navigationDelegate = navigationDelegate
+        defer { webView.navigationDelegate = nil }
         webView.loadHTMLString(
             """
             <!doctype html>
@@ -240,15 +304,11 @@ final class WebViewReaderDocumentSummaryTests: XCTestCase {
         withExtendedLifetime(webView) {}
     }
     func testReaderDocumentSummaryReportsExactRenderGeneration() async throws {
-        let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
-        let webView = WKWebView(
-            frame: CGRect(x: 0, y: 0, width: 430, height: 932),
-            configuration: configuration
-        )
+        let webView = Self.reusableSummaryWebView()
         let loadExpectation = expectation(description: "reader generation fixture loaded")
         let navigationDelegate = NavigationDelegate(completion: loadExpectation)
         webView.navigationDelegate = navigationDelegate
+        defer { webView.navigationDelegate = nil }
         let generation = UUID()
         webView.loadHTMLString(
             """
