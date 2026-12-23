@@ -807,21 +807,20 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
 
     weak var curlTouch: PassiveSlideTouchTrackerGestureRecognizer?
     private(set) var curlSurface: EBookCurlSurface?
-    private var visibleCurlPose: (progress: Double, direction: Int, reading: EBookSlideReadingDirection, kind: EBookSlideKind)?
+    // Keep endpoints too. A finger can reverse from a fully turned page.
+    // Without a surface, this is a slide fallback waiting for usable bounds.
+    private var curlPose: (progress: Double, direction: Int, reading: EBookSlideReadingDirection, kind: EBookSlideKind)?
     private(set) var curlRenderer: CurlRenderer?
     var curlEnabled = EBookPageCurlPreference.isEnabled {
         didSet {
-            if !curlEnabled {
-                let pose = visibleCurlPose
-                endCurl()
-                curlRenderer = nil
-                if let pose {
-                    overSheetView.isHidden = false
-                    underSheetView.isHidden = false
-                    updatePose(progress: pose.progress, direction: pose.direction, reading: pose.reading, kind: pose.kind)
-                }
-            }
+            if !curlEnabled { stopCurlRendering() }
         }
+    }
+
+    // Reduce Motion can change during a drag. Keep the user's Page Turn choice.
+    func stopCurlRendering() {
+        fallBackToSlide()
+        curlRenderer = nil
     }
 
     func releaseCurlResourcesIfIdle() {
@@ -840,22 +839,31 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
     private func endCurl() {
         curlSurface?.removeFromSuperview()
         curlSurface = nil
-        visibleCurlPose = nil
+        curlPose = nil
+    }
+
+    private func fallBackToSlide() {
+        let pose = curlPose
+        endCurl()
+        guard let pose else { return }
+        overSheetView.isHidden = false
+        underSheetView.isHidden = false
+        guard bounds.width > 1, bounds.height > 1 else {
+            curlPose = pose
+            return
+        }
+        updatePose(progress: pose.progress, direction: pose.direction, reading: pose.reading, kind: pose.kind)
     }
 
     // A fenced replacement can arrive with the finger stationary. Repaint
     // the displayed pose even if there is no subsequent gesture sample.
     private func refreshCurl(replacing image: UIImage? = nil) {
         guard let curlSurface else { return }
-        let pose = visibleCurlPose
         if let image, !curlSurface.replacePage(image) {
-            endCurl()
-            if pose != nil {
-                overSheetView.isHidden = false
-                underSheetView.isHidden = false
-            }
+            fallBackToSlide()
+            return
         }
-        if let pose {
+        if let pose = curlPose {
             updatePose(progress: pose.progress, direction: pose.direction, reading: pose.reading, kind: pose.kind)
         }
     }
@@ -870,11 +878,10 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
                 underSheetView.isHidden = false
                 return false
             }
-            visibleCurlPose = (progress, direction, reading, kind)
         } else {
-            visibleCurlPose = nil
             curlSurface.isHidden = true
         }
+        curlPose = (progress, direction, reading, kind)
         overSheetView.isHidden = amount > 0
         underSheetView.isHidden = amount <= 0
         return true
@@ -1002,18 +1009,15 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         layoutEdgeShadowBounds()
         if let curlSurface, curlSurface.frame != bounds {
             if bounds.width <= 1 || bounds.height <= 1 {
-                let hadVisiblePose = visibleCurlPose != nil
-                endCurl()
-                if hadVisiblePose {
-                    overSheetView.isHidden = false
-                    underSheetView.isHidden = false
-                }
+                fallBackToSlide()
             } else {
                 curlSurface.frame = bounds
                 overSheetView.layoutIfNeeded()
                 curlSurface.updateLabels(from: overSheetView)
                 refreshCurl()
             }
+        } else if curlSurface == nil, let pose = curlPose {
+            updatePose(progress: pose.progress, direction: pose.direction, reading: pose.reading, kind: pose.kind)
         }
     }
 
@@ -1306,6 +1310,15 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         kind: EBookSlideKind
     ) {
         let width = bounds.width
+        if curlSurface != nil || curlPose != nil {
+            guard width > 1, bounds.height > 1 else {
+                curlPose = (progress, direction, reading, kind)
+                // UIKit can restore the same bounds before the next layout pass.
+                if curlSurface != nil { fallBackToSlide() }
+                return
+            }
+            if curlSurface == nil { curlPose = nil }
+        }
         guard width > 0, bounds.height > 0 else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)

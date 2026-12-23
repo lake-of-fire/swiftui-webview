@@ -952,7 +952,7 @@ final class EBookNativeSlideCoordinator {
                 MainActor.assumeIsolated {
                     guard let self, let overlay else { return }
                     if UIAccessibility.isReduceMotionEnabled {
-                        overlay.releaseCurlResourcesIfIdle()
+                        overlay.stopCurlRendering()
                     } else if overlay.curlEnabled, let state = self.knownState {
                         self.prepareCurlWindow(around: state.pageIndex, context: state.context)
                     }

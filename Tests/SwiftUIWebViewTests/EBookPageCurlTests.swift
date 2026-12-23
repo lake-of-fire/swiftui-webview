@@ -1,4 +1,4 @@
-#if DEBUG && os(iOS)
+#if os(iOS)
 import Metal
 import UIKit
 import XCTest
@@ -101,6 +101,8 @@ final class EBookPageCurlTests: XCTestCase {
         XCTAssertLessThanOrEqual(constrained.bytes, onePageBudget)
     }
 
+#if DEBUG
+    // The touch tracker's synthetic input hooks only exist in debug builds.
     @MainActor
     func testStationaryBackwardCurlRedrawsOnlyWhileVisible() throws {
         guard MTLCreateSystemDefaultDevice() != nil, !UIAccessibility.isReduceMotionEnabled else {
@@ -138,6 +140,82 @@ final class EBookPageCurlTests: XCTestCase {
         XCTAssertEqual(submissions, 3)
         XCTAssertTrue(surface.isHidden)
         XCTAssertFalse(overlay.underSheetView.isHidden)
+    }
+#endif
+
+    @MainActor
+    func testCurlFallbackRestoresBothSheetsForReversalAndResize() throws {
+        guard MTLCreateSystemDefaultDevice() != nil, !UIAccessibility.isReduceMotionEnabled else {
+            throw XCTSkip("Interactive Metal curl unavailable")
+        }
+        let current = PageCurlFixtures.page(dark: false, index: 0)
+        let neighbor = PageCurlFixtures.page(dark: false, index: 1)
+        let frame = CGRect(origin: .zero, size: current.size)
+        let overlay = SlideTransitionOverlayView(frame: frame)
+        let slide = SlideTransitionOverlayView(frame: frame)
+        slide.curlEnabled = false
+
+        for direction in [1, -1] {
+            let reading: EBookSlideReadingDirection = direction > 0 ? .ltr : .rtl
+            func begin() throws {
+                overlay.curlEnabled = true
+                for view in [overlay, slide] {
+                    view.beginSlide(direction: direction, reading: reading, kind: .sameSection,
+                                    currentImage: current, neighborImage: neighbor,
+                                    paperColor: EBookSlideRGBA(r: 1, g: 1, b: 1),
+                                    paperLiftMax: 0.04, isNearBlackPaper: false)
+                }
+                _ = try XCTUnwrap(overlay.curlSurface)
+            }
+            func move(_ progress: Double) {
+                overlay.updatePose(progress: progress, direction: direction, reading: reading, kind: .sameSection)
+            }
+            func checkSlide(_ progress: Double, line: UInt = #line) {
+                slide.updatePose(progress: progress, direction: direction, reading: reading, kind: .sameSection)
+                XCTAssertNil(overlay.curlSurface, line: line)
+                for (actual, expected) in [(overlay.overSheetView, slide.overSheetView),
+                                           (overlay.underSheetView, slide.underSheetView)] {
+                    XCTAssertEqual(actual.isHidden, expected.isHidden, line: line)
+                    XCTAssertEqual(actual.transform, expected.transform, line: line)
+                }
+            }
+
+            try begin()
+            move(1)
+            overlay.curlEnabled = false
+            checkSlide(1)
+            move(0.5)
+            checkSlide(0.5)
+            move(0)
+            checkSlide(0)
+
+            try begin()
+            move(1)
+            overlay.frame.size.height = 0
+            overlay.layoutSubviews()
+            XCTAssertNil(overlay.curlSurface)
+            move(0.4)
+            overlay.frame = frame
+            overlay.layoutSubviews()
+            checkSlide(0.4)
+
+            // The two frame changes can be coalesced into a single layout.
+            try begin()
+            move(1)
+            overlay.frame.size.height = 0
+            move(0.4)
+            overlay.frame = frame
+            overlay.layoutSubviews()
+            checkSlide(0.4)
+
+            try begin()
+            move(0.35)
+            XCTAssertNotNil(overlay.curlSurface)
+            overlay.stopCurlRendering()
+            XCTAssertTrue(overlay.curlEnabled)
+            XCTAssertNil(overlay.curlRenderer)
+            checkSlide(0.35)
+        }
     }
 
     @MainActor
@@ -355,6 +433,11 @@ final class EBookPageCurlTests: XCTestCase {
             paperLiftMax: 0.04,
             isNearBlackPaper: false
         )
+        if UIAccessibility.isReduceMotionEnabled {
+            XCTAssertNil(overlay.curlSurface)
+            XCTAssertNil(overlay.curlRenderer)
+            return
+        }
         let attachedSurface = try XCTUnwrap(overlay.curlSurface)
         XCTAssertEqual(attachedSurface.frame, overlay.bounds)
 

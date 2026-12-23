@@ -1296,7 +1296,6 @@ final class WebViewSlideSnapshotTests: XCTestCase {
     }
 
 #if os(iOS)
-#if DEBUG
     private final class StubZoomScrollView: UIScrollView {
         var snapshotViewOverride: ((Bool) -> UIView?)?
 
@@ -1405,6 +1404,8 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         ], webView: webView)
     }
 
+    // Synthetic gestures and coordinator overrides are only available in Debug.
+#if DEBUG
     @MainActor
     private func beginEligibleSlideTouch(
         _ tracker: PassiveSlideTouchTrackerGestureRecognizer,
@@ -1418,6 +1419,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         tracker.beginSyntheticTouchForTesting(x: x, y: y, timeMs: timeMs, startUptime: startUptime)
         sendSlideTouchTarget(coordinator, webView, x: x, y: y, startEpochMs: tracker.touchStartEpochMs)
     }
+#endif
 
     private func makeTestImage(color: UIColor = .systemBlue) -> UIImage {
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: 20, height: 20))
@@ -1427,6 +1429,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         }
     }
 
+#if DEBUG
     @MainActor
     func testChapterNavigationOverlapsTheCardAndWaitsForBothCompletions() async throws {
         try await exerciseChapterOverlap(.uninterrupted)
@@ -3602,6 +3605,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertNil(constrainedStoreBuffer.matchingEntry(forPage: 16, context: ctx))
     }
 
+#if DEBUG
     @MainActor
     func testResolveNeighborSnapshotEnforcesExactNavHiddenAndTrackingForForwardWhileAllowingBackwardFallback() {
         let host = MockSlideHost()
@@ -5210,6 +5214,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertFalse(overlay.overSheetView.isHidden)
         XCTAssertTrue(overlay.underSheetView.isHidden)
     }
+#endif
 
     func testAdjustedDragOriginXEliminatesStartJumpAndPreservesFastFlicks() {
         // Crossing 4pt threshold gently: starts right near 0pt travel (no big jump).
@@ -5300,7 +5305,6 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         }
         XCTAssertEqual(host.slideTransitionActiveEvents, [true, false, true, false])
     }
-#endif
 
     @MainActor
     func testImmediateNativeIdleTouchSlideStartsAt4ptWithZeroJumpAndSlidingChromeLabels() async {
@@ -5734,6 +5738,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertFalse(match(100))
         XCTAssertFalse(tracker.updateTouchTarget(startEpochMs: 1150, x: 260, y: 200, allowLeft: true, allowRight: true))
     }
+#endif
 
     @MainActor
     func testAsymmetricContinuousCornerShadowPathMatchesRoundedCornersWithoutInwardRecession() {
@@ -5858,6 +5863,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         @objc func tick(_ link: CADisplayLink) { ticks.append(link.timestamp) }
     }
 
+#if DEBUG
     @MainActor
     func testCachedCompositorSettleWaitsForBothTheAnimationAndItsCommit() async throws {
         guard !UIAccessibility.isReduceMotionEnabled,
@@ -6432,6 +6438,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertTrue(overlay.underSheetView.topSecondaryLabel.isHidden)
         XCTAssertEqual(overlay.underSheetView.bottomPercentLabel.text, "22%")
     }
+#endif
 
     func testChromeLabelsFollowEachSheetAcrossDirectionsAndCrossChapter() {
         let visibleChrome = EBookSlideChromeLabels(
@@ -6585,6 +6592,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertTrue(overlay.edgeShadowView.isHidden)
     }
 
+#if DEBUG
     @MainActor
     func testEndcapMovesOnlyTheLastPageButtonAndRejectsLateMotion() {
         let host = MockSlideHost()
@@ -6641,6 +6649,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         coordinator.resetForWebViewChange(reason: "test")
         XCTAssertEqual(host.slideTransitionActiveEvents, [true, false, true, false])
     }
+#endif
 
     @MainActor
     func testEndcapChromeRendersOpaqueSheetCornerRadiiAndEdgeShadowWithSnapshot() {
@@ -6920,6 +6929,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         }
     }
 
+#if DEBUG
     @MainActor
     func testUndoExpiresOnDisplayedCardWhileDragging() {
         let host = MockSlideHost()
@@ -7002,6 +7012,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
     func testHydratingOfferDropsTheUnreadImageBeforeAdvance() {
         checkReverseUndo(changedTracking: true, wasUnread: true, hydrationBlocked: true)
     }
+#endif
 
     func testHydrationOfferCannotOutliveItsReceiptOrMoveToAnotherLayout() throws {
         var cache = EBookSlideReadCache()
@@ -7028,6 +7039,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertNil(cache.state(for: 3, context: context, signature: "newer"))
     }
 
+#if DEBUG
     private enum UndoRetirement { case beforeCommit, beforeReverse, duringReverse }
 
     @MainActor
@@ -7128,6 +7140,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         retire()
         XCTAssertEqual(overlay.overSheetView.markReadFace?.diameter, 23)
     }
+#endif
 
     @MainActor
     func testSlideChromeLabelsResolvePerSheetMarkReadButtonIndependently() {
@@ -7375,6 +7388,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertEqual(incomingReadFromUnread.topSecondaryText, "")
     }
 
+#if DEBUG
     @MainActor
     func testTouchStartedWhileSlideDisabledDoesNotTriggerExtraPageTurnWhenReenabledMidSwipe() {
         let host = MockSlideHost()
@@ -7485,6 +7499,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         tracker.onMultiTouch?()
         XCTAssertTrue(coordinator.canStartNativeIdleSlideNow())
     }
+#endif
 
     @MainActor
     func testBothSheetsTrackDragReversalCacheArrivalAndCoverInEachReadingDirection() {
@@ -7770,6 +7785,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         add(reverse)
     }
 
+#if DEBUG
     @MainActor
     func testChainDuringLiveSettleSnapshotsCenteredDestinationBeforeNextSlide() async throws {
         guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
@@ -7837,6 +7853,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertNotNil(overlay.overSheetView.attachedFallbackSnapshot)
         XCTAssertEqual(coordinator.activeSessionTargetPageForTesting, 5)
     }
+#endif
 
     @MainActor
     func testDetachingLiveSlideRestoresWebViewTransform() {
@@ -7855,6 +7872,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertTrue(CATransform3DEqualToTransform(web.layer.sublayerTransform, initial))
     }
 
+#if DEBUG
     @MainActor
     func testReentrantSlideStartDuringTransitionInactiveCallbackPreservesNewOverlayLayers() {
         let host = MockSlideHost()
@@ -8853,6 +8871,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertEqual(coordinator.activeSessionSeqForTesting, 82, "Follow-up deferred flick on newly landed destination chapter must not be cancelled by cooldown")
         XCTAssertFalse(cancelledSeqs.contains(82))
     }
+#endif
 
     @MainActor
     func testAnimateCachedSettleSupportsPaperSettleLocksHighRefreshRateAndSkipsZeroShadowOpacity() throws {
@@ -8920,6 +8939,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertNil(overlay.edgeShadowView.layer.animation(forKey: "reader.card.shadowOpacity"))
     }
 
+#if DEBUG
     @MainActor
     func testChainedDragRequiresConfirmationForEachContactEvenWithNoKnownScrollers() async throws {
         guard !UIAccessibility.isReduceMotionEnabled,
@@ -9265,6 +9285,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertTrue(finalCall.suppress,
                       "Delayed Touch 1 touchTarget must preserve suppressActivePointer == true while Touch 2 is native-chained")
     }
+#endif
 
     @MainActor
     func testEBookMarkReadControlHitTestsAsUIControlOverWKWebViewAndAbsorbsWhenBusy() {
@@ -9561,6 +9582,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertNil(navigator.onEBookSlideHighlightTransitionRevealed)
     }
 
+#if DEBUG
     @MainActor
     func testIncomingSlideCardHoldsSourceMarkReadNavHiddenAndNotifiesHighlightRevealBeforeCoverLift() async throws {
         guard !UIAccessibility.isReduceMotionEnabled,
@@ -11221,6 +11243,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         }
         XCTAssertEqual(committedPages, [4])
     }
+#endif
 
     @MainActor
     func testUnloadedSameSectionSheetDelaysSpinnerAndCancelsWhenContentArrives() async throws {
