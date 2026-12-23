@@ -612,8 +612,11 @@ private extension EnhancedWKWebView {
         cancelPendingPooledContentNavigation()
         stopLoading()
         if let resetURL {
+            didIssueInitialNavigation = true
             let navigation = load(URLRequest(url: resetURL))
             beginUnkeyedNavigation(navigation: navigation)
+        } else {
+            didIssueInitialNavigation = false
         }
     }
 

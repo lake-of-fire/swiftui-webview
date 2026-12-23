@@ -1855,6 +1855,7 @@ public class WebViewNavigator: NSObject, ObservableObject {
                 "hasWindow": "\(webView.window != nil)"
             ]
         )
+        (webView as? EnhancedWKWebView)?.didIssueInitialNavigation = true
         let navigation = webView.load(
             data,
             mimeType: mimeType,
@@ -1958,6 +1959,7 @@ public class WebViewNavigator: NSObject, ObservableObject {
     ) -> WKNavigation? {
         let enhancedWebView = webView as? EnhancedWKWebView
         enhancedWebView?.clearStartupPreload()
+        enhancedWebView?.didIssueInitialNavigation = true
         let navigation = webView.loadHTMLString(html, baseURL: baseURL)
         if navigation != nil {
 #if DEBUG

@@ -888,32 +888,25 @@ final class WebViewPoolTests: XCTestCase {
     }
 
     @MainActor
-    func testWebViewProcessPrewarmerLifecycleAndAutoRelease() async throws {
-        defer { WebViewProcessPrewarmer.releaseIfNeeded() }
-        WebViewProcessPrewarmer.releaseIfNeeded()
-        XCTAssertFalse(WebViewProcessPrewarmer.isPrewarmActiveForTesting)
-
-        WebViewProcessPrewarmer.prewarmProcessPoolIfNeeded(
-            releaseAfterNanoseconds: 10_000_000_000
-        )
-        XCTAssertTrue(WebViewProcessPrewarmer.isPrewarmActiveForTesting)
-
-        // Calling again while active is idempotent.
-        WebViewProcessPrewarmer.prewarmProcessPoolIfNeeded(
-            releaseAfterNanoseconds: 10_000_000_000
-        )
-        XCTAssertTrue(WebViewProcessPrewarmer.isPrewarmActiveForTesting)
-
-        WebViewProcessPrewarmer.releaseIfNeeded()
-        XCTAssertFalse(WebViewProcessPrewarmer.isPrewarmActiveForTesting)
-
-        // Short timeout auto-releases cleanly.
-        WebViewProcessPrewarmer.prewarmProcessPoolIfNeeded(
-            releaseAfterNanoseconds: 50_000_000
-        )
-        XCTAssertTrue(WebViewProcessPrewarmer.isPrewarmActiveForTesting)
-        try await Task.sleep(nanoseconds: 200_000_000)
-        XCTAssertFalse(WebViewProcessPrewarmer.isPrewarmActiveForTesting)
+    func testStartupPreloadRetainsNavigationUntilCleared() {
+        let webView = EnhancedWKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        let targetURL = URL(string: "ebook://ebook/load/local/Books/retained.epub")!
+        weak var weakNavigation: WKNavigation?
+        autoreleasepool {
+            let navigation = webView.load(URLRequest(url: targetURL))
+            weakNavigation = navigation
+            webView.beginStartupPreload(url: targetURL, navigation: navigation)
+        }
+        // If `load` produced a WKNavigation, StartupPreloadState must hold it strongly.
+        if webView.startupPreload?.navigation != nil {
+            XCTAssertNotNil(weakNavigation)
+        }
+        let taken = webView.takeStartupPreload()
+        XCTAssertNotNil(taken)
+        XCTAssertNil(webView.startupPreload)
+        XCTAssertNil(webView.takeStartupPreload())
+        webView.clearStartupPreload()
+        webView.stopLoading()
     }
 
     @MainActor

@@ -1620,9 +1620,14 @@ extension WebView {
             .map(\.configurationSignatureComponent)
             .joined(separator: "||")
 
-        if coordinator.lastUserScriptsContentController === userContentController,
-           coordinator.lastInstalledScriptsSignature == installedScriptsSignature {
-            (sourceWebView as? EnhancedWKWebView)?.persistedUserScriptsSignature = installedScriptsSignature
+        let enhancedWebView = sourceWebView as? EnhancedWKWebView
+        if (coordinator.lastUserScriptsContentController === userContentController
+                && coordinator.lastInstalledScriptsSignature == installedScriptsSignature)
+            || (coordinator.lastUserScriptsContentController == nil
+                && enhancedWebView?.persistedUserScriptsSignature == installedScriptsSignature) {
+            coordinator.lastUserScriptsContentController = userContentController
+            coordinator.lastInstalledScriptsSignature = installedScriptsSignature
+            enhancedWebView?.persistedUserScriptsSignature = installedScriptsSignature
             return
         }
 
