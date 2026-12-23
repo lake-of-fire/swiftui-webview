@@ -32,31 +32,7 @@ private final class ReceiptBindingState {
 final class WebViewReceiptDocumentBindingTests: XCTestCase {
     private typealias Token = WebViewScriptCaller.JavaScriptBindingToken
     private let url = URL(string: "https://example.invalid/same-book.epub")!
-    private static var idleWebViews: [EnhancedWKWebView] = []
-
-    private static func acquireWebView() -> EnhancedWKWebView {
-        if let view = idleWebViews.popLast() {
-            view.stopLoading()
-            view.navigationDelegate = nil
-            view.resetPooledContentNavigation()
-            return view
-        }
-        let configuration = WKWebViewConfiguration()
-        configuration.processPool = webViewProcessPool
-        return EnhancedWKWebView(
-            frame: CGRect(x: 0, y: 0, width: 320, height: 480),
-            configuration: configuration
-        )
-    }
-
-    private static func releaseWebView(_ view: EnhancedWKWebView) {
-        view.stopLoading()
-        view.navigationDelegate = nil
-        view.resetPooledContentNavigation()
-        if !idleWebViews.contains(where: { $0 === view }) {
-            idleWebViews.append(view)
-        }
-    }
+    private static let webViewPool = WebViewTestPool()
 
     func testLegacyReceiptInitializerDoesNotInventNativeBinding() {
         let receipt = WebViewMessageReceipt(name: "legacy", mainDocumentURL: url, requestURL: url)
@@ -245,7 +221,7 @@ final class WebViewReceiptDocumentBindingTests: XCTestCase {
         }
         let model = WebView(navigator: WebViewNavigator(), state: .constant(.empty))
         let coordinator = model.makeCoordinatorForTesting(messageHandlers: .init([(name, handler)]))
-        let view = Self.acquireWebView()
+        let view = Self.webViewPool.acquire()
         coordinator.setWebView(view)
         coordinator.reconcileMessageHandlers(on: view, requiredHandlers: [name], environmentHandlerNames: [name])
         view.navigationDelegate = coordinator
@@ -253,7 +229,7 @@ final class WebViewReceiptDocumentBindingTests: XCTestCase {
             view.stopLoading()
             coordinator.tearDownBindingsForDetachedWebView(view)
             view.configuration.userContentController.removeScriptMessageHandler(forName: name)
-            Self.releaseWebView(view)
+            Self.webViewPool.release(view)
         }
         view.loadHTMLString(html(name, body: "no-caller"), baseURL: url)
         await fulfillment(of: [delivered], timeout: 10)
@@ -277,7 +253,7 @@ final class WebViewReceiptDocumentBindingTests: XCTestCase {
         let caller = WebViewScriptCaller()
         let model = WebView(navigator: WebViewNavigator(), state: .constant(.empty), scriptCaller: caller)
         let coordinator = model.makeCoordinatorForTesting(messageHandlers: handlers)
-        let view = Self.acquireWebView()
+        let view = Self.webViewPool.acquire()
         coordinator.setWebView(view)
         installBinding(coordinator, view: view)
         coordinator.reconcileMessageHandlers(on: view, requiredHandlers: [name], environmentHandlerNames: [name])
@@ -286,7 +262,7 @@ final class WebViewReceiptDocumentBindingTests: XCTestCase {
             view.stopLoading()
             coordinator.tearDownBindingsForDetachedWebView(view)
             view.configuration.userContentController.removeScriptMessageHandler(forName: name)
-            Self.releaseWebView(view)
+            Self.webViewPool.release(view)
         }
         try await operation(view, coordinator, caller)
     }

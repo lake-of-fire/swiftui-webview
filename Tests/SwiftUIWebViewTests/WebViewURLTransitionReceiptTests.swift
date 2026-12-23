@@ -29,24 +29,7 @@ private final class URLTransitionReceiptHost {
     let coordinator: WebViewCoordinator
     let name: String
     private var isClosed = false
-    private static var sharedWebView: EnhancedWKWebView?
-
-    private static func reusableWebView() -> EnhancedWKWebView {
-        if let sharedWebView {
-            sharedWebView.stopLoading()
-            sharedWebView.navigationDelegate = nil
-            sharedWebView.resetPooledContentNavigation()
-            return sharedWebView
-        }
-        let configuration = WKWebViewConfiguration()
-        configuration.processPool = webViewProcessPool
-        let view = EnhancedWKWebView(
-            frame: CGRect(x: 0, y: 0, width: 390, height: 844),
-            configuration: configuration
-        )
-        sharedWebView = view
-        return view
-    }
+    private static let webViewPool = WebViewTestPool(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
 
     init() {
         let state = URLTransitionReceiptState()
@@ -76,7 +59,7 @@ private final class URLTransitionReceiptHost {
             onURLChanged: { snapshot in state.publications.append(snapshot) })
         let coordinator = model.makeCoordinatorForTesting(messageHandlers: .init([(name, handler)]))
         self.coordinator = coordinator
-        let view = Self.reusableWebView()
+        let view = Self.webViewPool.reusableSingle()
         self.view = view
         coordinator.setWebView(view)
         coordinator.installScriptCallerBinding(for: view,
