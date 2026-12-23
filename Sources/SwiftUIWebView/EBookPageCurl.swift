@@ -17,6 +17,14 @@ public enum EBookPageCurlPreference {
     public static var isEnabled: Bool {
         isEnabled(in: .standard)
     }
+
+    public static func migrateLegacyPreferenceIfNeeded(in defaults: UserDefaults = .standard) {
+        guard defaults.object(forKey: legacyKey) != nil else { return }
+        if defaults.object(forKey: key) == nil {
+            defaults.set(defaults.bool(forKey: legacyKey), forKey: key)
+        }
+        defaults.removeObject(forKey: legacyKey)
+    }
 }
 
 enum CurlMetrics {

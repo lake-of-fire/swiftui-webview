@@ -243,6 +243,32 @@ final class PageCurlReferenceTests: XCTestCase {
         XCTAssertTrue(EBookPageCurlPreference.isEnabled(in: defaults))
     }
 
+    func testPageCurlPreferenceMigratesLegacyKeyOnceAndPreservesExplicitNewKey() throws {
+        let suiteName = "PageCurlPreferenceMigrationTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        EBookPageCurlPreference.migrateLegacyPreferenceIfNeeded(in: defaults)
+        XCTAssertNil(defaults.object(forKey: EBookPageCurlPreference.key))
+        XCTAssertNil(defaults.object(forKey: EBookPageCurlPreference.legacyKey))
+
+        defaults.set(true, forKey: EBookPageCurlPreference.legacyKey)
+        EBookPageCurlPreference.migrateLegacyPreferenceIfNeeded(in: defaults)
+        XCTAssertEqual(defaults.object(forKey: EBookPageCurlPreference.key) as? Bool, true)
+        XCTAssertNil(defaults.object(forKey: EBookPageCurlPreference.legacyKey))
+
+        defaults.removeObject(forKey: EBookPageCurlPreference.key)
+        defaults.set(false, forKey: EBookPageCurlPreference.legacyKey)
+        EBookPageCurlPreference.migrateLegacyPreferenceIfNeeded(in: defaults)
+        XCTAssertEqual(defaults.object(forKey: EBookPageCurlPreference.key) as? Bool, false)
+        XCTAssertNil(defaults.object(forKey: EBookPageCurlPreference.legacyKey))
+
+        defaults.set(true, forKey: EBookPageCurlPreference.legacyKey)
+        EBookPageCurlPreference.migrateLegacyPreferenceIfNeeded(in: defaults)
+        XCTAssertEqual(defaults.object(forKey: EBookPageCurlPreference.key) as? Bool, false)
+        XCTAssertNil(defaults.object(forKey: EBookPageCurlPreference.legacyKey))
+    }
+
     @MainActor
     func testOverlayTogglingCurlDisabledAndReleaseIfIdleCleanUpResources() {
         let overlay = SlideTransitionOverlayView(frame: CGRect(x: 0, y: 0, width: 240, height: 360))
