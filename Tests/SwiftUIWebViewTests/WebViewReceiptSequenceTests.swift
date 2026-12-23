@@ -32,24 +32,7 @@ private final class ReceiptSequenceState {
 
 @MainActor
 final class WebViewReceiptSequenceTests: XCTestCase {
-    private static var sharedWebView: EnhancedWKWebView?
-
-    private static func reusableWebView() -> EnhancedWKWebView {
-        if let sharedWebView {
-            sharedWebView.stopLoading()
-            sharedWebView.navigationDelegate = nil
-            sharedWebView.resetPooledContentNavigation()
-            return sharedWebView
-        }
-        let configuration = WKWebViewConfiguration()
-        configuration.processPool = webViewProcessPool
-        let view = EnhancedWKWebView(
-            frame: CGRect(x: 0, y: 0, width: 320, height: 480),
-            configuration: configuration
-        )
-        sharedWebView = view
-        return view
-    }
+    private static let webViewPool = WebViewTestPool()
 
     func testProviderReentryKeepsTheEarlierReceiptSequence() async throws {
         try await assertReceiptOrder(olderDeferred: false, newerDeferred: false,
@@ -127,7 +110,7 @@ final class WebViewReceiptSequenceTests: XCTestCase {
         if newerDeferred { handlers = handlers.acceptingTrustedUserAction(newerName) }
         let model = WebView(navigator: WebViewNavigator(), state: .constant(.empty))
         let coordinator = model.makeCoordinatorForTesting(messageHandlers: handlers)
-        let view = Self.reusableWebView()
+        let view = Self.webViewPool.reusableSingle()
         coordinator.setWebView(view)
         coordinator.reconcileMessageHandlers(on: view,
             requiredHandlers: [olderName, newerName], environmentHandlerNames: [olderName, newerName])

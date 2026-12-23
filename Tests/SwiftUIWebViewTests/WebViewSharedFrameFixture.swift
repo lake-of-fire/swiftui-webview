@@ -78,3 +78,51 @@ enum WebViewSharedFrameFixture {
         return resolved
     }
 }
+
+/// Reusable per-suite pool of warm `EnhancedWKWebView` instances sharing
+/// `webViewProcessPool` so WebKit test suites avoid repeatedly spawning cold
+/// WebContent XPC processes while preserving per-suite isolation.
+@MainActor
+final class WebViewTestPool {
+    private let frame: CGRect
+    private var idle: [EnhancedWKWebView] = []
+
+    init(frame: CGRect = CGRect(x: 0, y: 0, width: 320, height: 480)) {
+        self.frame = frame
+    }
+
+    static func reset(_ view: EnhancedWKWebView) {
+        view.stopLoading()
+        view.navigationDelegate = nil
+        view.resetPooledContentNavigation()
+    }
+
+    /// Borrow a reset `EnhancedWKWebView` for concurrent multi-view tests; return via `release(_:)`.
+    func acquire() -> EnhancedWKWebView {
+        if let view = idle.popLast() {
+            Self.reset(view)
+            return view
+        }
+        let configuration = WKWebViewConfiguration()
+        configuration.processPool = webViewProcessPool
+        return EnhancedWKWebView(frame: frame, configuration: configuration)
+    }
+
+    func release(_ view: EnhancedWKWebView) {
+        Self.reset(view)
+        if !idle.contains(where: { $0 === view }) {
+            idle.append(view)
+        }
+    }
+
+    /// Reuse a single warm `EnhancedWKWebView` across serial tests in a suite.
+    func reusableSingle() -> EnhancedWKWebView {
+        if let view = idle.first {
+            Self.reset(view)
+            return view
+        }
+        let view = acquire()
+        idle.append(view)
+        return view
+    }
+}

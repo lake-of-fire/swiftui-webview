@@ -17,24 +17,7 @@ private struct CapturedReceiptLifetime: Sendable {
 
 @MainActor
 final class WebViewReceiptDispatchTests: XCTestCase {
-    private static var sharedWebView: EnhancedWKWebView?
-
-    private static func reusableWebView() -> EnhancedWKWebView {
-        if let sharedWebView {
-            sharedWebView.stopLoading()
-            sharedWebView.navigationDelegate = nil
-            sharedWebView.resetPooledContentNavigation()
-            return sharedWebView
-        }
-        let configuration = WKWebViewConfiguration()
-        configuration.processPool = webViewProcessPool
-        let view = EnhancedWKWebView(
-            frame: CGRect(x: 0, y: 0, width: 320, height: 480),
-            configuration: configuration
-        )
-        sharedWebView = view
-        return view
-    }
+    private static let webViewPool = WebViewTestPool()
 
     func testOrdinaryReceiptKeepsItsPreDispatchLifetime() async throws {
         try await assertReceiptLifetime(usesBrokerDeferral: false)
@@ -133,7 +116,7 @@ final class WebViewReceiptDispatchTests: XCTestCase {
         let navigator = WebViewNavigator()
         let model = WebView(navigator: navigator, state: .constant(.empty))
         let coordinator = model.makeCoordinatorForTesting(messageHandlers: handlers)
-        let view = Self.reusableWebView()
+        let view = Self.webViewPool.reusableSingle()
         coordinator.setWebView(view)
         coordinator.reconcileMessageHandlers(
             on: view, requiredHandlers: [name], environmentHandlerNames: [name]

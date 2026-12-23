@@ -37,31 +37,7 @@ private final class ReceiptOwnershipState {
 /// restores only the old scheduler and verifies assertion failures, not timeouts.
 @MainActor
 final class WebViewReceiptOwnershipTests: XCTestCase {
-    private static var idleWebViews: [EnhancedWKWebView] = []
-
-    private static func acquireWebView() -> EnhancedWKWebView {
-        if let view = idleWebViews.popLast() {
-            view.stopLoading()
-            view.navigationDelegate = nil
-            view.resetPooledContentNavigation()
-            return view
-        }
-        let configuration = WKWebViewConfiguration()
-        configuration.processPool = webViewProcessPool
-        return EnhancedWKWebView(
-            frame: CGRect(x: 0, y: 0, width: 320, height: 480),
-            configuration: configuration
-        )
-    }
-
-    private static func releaseWebView(_ view: EnhancedWKWebView) {
-        view.stopLoading()
-        view.navigationDelegate = nil
-        view.resetPooledContentNavigation()
-        if !idleWebViews.contains(where: { $0 === view }) {
-            idleWebViews.append(view)
-        }
-    }
+    private static let webViewPool = WebViewTestPool()
 
     func testOrdinaryStaleReceiptRejectsWhileFreshLifetimeSucceeds() async throws {
         try await assertFreshSuccess(brokerDeferred: false)
@@ -224,7 +200,7 @@ final class WebViewReceiptOwnershipTests: XCTestCase {
         navigator.shouldLoadFallbackOnAttach = false
         let model = WebView(navigator: navigator, state: .constant(.empty))
         let coordinator = model.makeCoordinatorForTesting(messageHandlers: handlers)
-        let view = Self.acquireWebView()
+        let view = Self.webViewPool.acquire()
         coordinator.setWebView(view)
         coordinator.reconcileMessageHandlers(
             on: view, requiredHandlers: [name], environmentHandlerNames: [name]
@@ -253,7 +229,7 @@ final class WebViewReceiptOwnershipTests: XCTestCase {
             view.removeFromSuperview()
             window.rootViewController = nil
 #endif
-            Self.releaseWebView(view)
+            Self.webViewPool.release(view)
         }
         try await operation(view)
     }

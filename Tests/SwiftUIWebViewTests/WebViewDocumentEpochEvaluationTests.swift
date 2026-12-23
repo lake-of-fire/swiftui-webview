@@ -15,13 +15,6 @@ private final class DocumentEpochSource {
     }
 }
 
-private final class DocumentEpochFrameProbe: NSObject, WKScriptMessageHandler {
-    var receive: ((WKScriptMessage) -> Void)?
-    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-        receive?(message)
-    }
-}
-
 @MainActor
 final class WebViewDocumentEpochEvaluationTests: XCTestCase {
     private enum Route: CaseIterable { case primary, required, duplicate, optional, strict }
@@ -34,27 +27,13 @@ final class WebViewDocumentEpochEvaluationTests: XCTestCase {
         let source: DocumentEpochSource
     }
 
-    private static var sharedView: EnhancedWKWebView?
-
-    private static func reusableView() -> EnhancedWKWebView {
-        if let sharedView {
-            sharedView.stopLoading()
-            sharedView.resetPooledContentNavigation()
-            sharedView.navigationDelegate = nil
-            return sharedView
-        }
-        let configuration = WKWebViewConfiguration()
-        configuration.processPool = webViewProcessPool
-        let view = EnhancedWKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480), configuration: configuration)
-        sharedView = view
-        return view
-    }
+    private static let webViewPool = WebViewTestPool()
 
     private func fixture(committed: Bool = true) -> Fixture {
         let navigator = WebViewNavigator(), caller = WebViewScriptCaller()
         let model = WebView(navigator: navigator, state: .constant(.empty))
         let coordinator = model.makeCoordinatorForTesting()
-        let view = Self.reusableView()
+        let view = Self.webViewPool.reusableSingle()
         let source = DocumentEpochSource()
         coordinator.updateScriptCaller(caller)
         coordinator.setWebView(view)
