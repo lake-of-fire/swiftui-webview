@@ -207,6 +207,9 @@ extension WebView: UIViewControllerRepresentable {
         controller: WebViewController,
         context: Context
     ) {
+        if webView.navigationDelegate !== context.coordinator {
+            webView.navigationDelegate = context.coordinator
+        }
         context.coordinator.scheduleWebViewBinding(webView, paginationReason: "configure-webview")
         let resolvedContentRules = navigator.peekContentRulesBypass(for: webView) ? nil : config.contentRules
         if context.coordinator.lastUserScriptsContentController !== webView.configuration.userContentController {
@@ -1344,7 +1347,8 @@ extension WebView {
         }
         if webView.navigationDelegate !== context.coordinator {
             webView.navigationDelegate = context.coordinator
-            if webView.window != nil && webView.superview != nil {
+            if (webView.window != nil && webView.superview != nil)
+                || ((webView as? EnhancedWKWebView)?.startupPreload != nil) {
                 context.coordinator.navigator.handleWindowAttachmentChanged(webView: webView)
             }
         }

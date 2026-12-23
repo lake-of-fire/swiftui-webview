@@ -2408,6 +2408,7 @@ extension WebViewCoordinator: WKNavigationDelegate {
             return
         }
         guard ownsWebView(webView) else { return }
+        (webView as? EnhancedWKWebView)?.clearStartupPreload()
         clearPendingStartupPreloadReconciliationIfNeeded(for: webView)
         navigator.retireIssuedNavigationForTerminatedWebView(webView)
 #if os(iOS)
