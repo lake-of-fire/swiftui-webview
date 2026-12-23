@@ -349,6 +349,8 @@ public class EnhancedWKWebView: WKWebView {
                   navigation === expectedNavigation else {
                 return false
             }
+        } else if state.phase == .failed {
+            return false
         }
         state.phase = .failed
         startupPreload = state
