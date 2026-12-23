@@ -32,6 +32,25 @@ private final class ReceiptSequenceState {
 
 @MainActor
 final class WebViewReceiptSequenceTests: XCTestCase {
+    private static var sharedWebView: EnhancedWKWebView?
+
+    private static func reusableWebView() -> EnhancedWKWebView {
+        if let sharedWebView {
+            sharedWebView.stopLoading()
+            sharedWebView.navigationDelegate = nil
+            sharedWebView.resetPooledContentNavigation()
+            return sharedWebView
+        }
+        let configuration = WKWebViewConfiguration()
+        configuration.processPool = webViewProcessPool
+        let view = EnhancedWKWebView(
+            frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+            configuration: configuration
+        )
+        sharedWebView = view
+        return view
+    }
+
     func testProviderReentryKeepsTheEarlierReceiptSequence() async throws {
         try await assertReceiptOrder(olderDeferred: false, newerDeferred: false,
                                      reenterFromProvider: true)
@@ -108,8 +127,7 @@ final class WebViewReceiptSequenceTests: XCTestCase {
         if newerDeferred { handlers = handlers.acceptingTrustedUserAction(newerName) }
         let model = WebView(navigator: WebViewNavigator(), state: .constant(.empty))
         let coordinator = model.makeCoordinatorForTesting(messageHandlers: handlers)
-        let view = EnhancedWKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480),
-                                     configuration: WKWebViewConfiguration())
+        let view = Self.reusableWebView()
         coordinator.setWebView(view)
         coordinator.reconcileMessageHandlers(on: view,
             requiredHandlers: [olderName, newerName], environmentHandlerNames: [olderName, newerName])
@@ -132,6 +150,7 @@ final class WebViewReceiptSequenceTests: XCTestCase {
             coordinator.tearDownBindingsForDetachedWebView(view)
             for name in [olderName, newerName] { controller.removeScriptMessageHandler(forName: name) }
             view.navigationDelegate = nil
+            view.resetPooledContentNavigation()
         }
         view.loadHTMLString("""
             <script>

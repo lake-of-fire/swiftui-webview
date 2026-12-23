@@ -55,27 +55,8 @@ final class WebViewInvalidFrameRetirementTests: XCTestCase {
     private let secondURL = URL(string: "ebook://book/second.xhtml")!
 
     private func frames() async throws -> Frames {
-        let ready = expectation(description: "three real frame handles")
-        ready.expectedFulfillmentCount = 3
-        var received: [String: WKFrameInfo] = [:]
-        let probe = RetirementFrameProbe()
-        probe.onMessage = { message in
-            guard let key = message.body as? String, received[key] == nil else { return }
-            received[key] = message.frameInfo
-            ready.fulfill()
-        }
-        let configuration = WKWebViewConfiguration()
-        configuration.userContentController.add(probe, name: "retirementProbe")
-        defer { configuration.userContentController.removeScriptMessageHandler(forName: "retirementProbe") }
-        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480), configuration: configuration)
-        view.loadHTMLString("""
-            <script>window.webkit.messageHandlers.retirementProbe.postMessage('main')</script>
-            <iframe srcdoc="<script>window.webkit.messageHandlers.retirementProbe.postMessage('first')</script>"></iframe>
-            <iframe srcdoc="<script>window.webkit.messageHandlers.retirementProbe.postMessage('second')</script>"></iframe>
-            """, baseURL: URL(string: "https://example.invalid/retirement"))
-        await fulfillment(of: [ready], timeout: 10)
-        return Frames(view: view, main: try XCTUnwrap(received["main"]),
-                      first: try XCTUnwrap(received["first"]), second: try XCTUnwrap(received["second"]))
+        let shared = try await WebViewSharedFrameFixture.frames(in: self)
+        return Frames(view: shared.view, main: shared.main, first: shared.first, second: shared.second)
     }
 
     private func caller(_ source: RetirementSource) -> WebViewScriptCaller {

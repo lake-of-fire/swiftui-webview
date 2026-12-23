@@ -103,22 +103,8 @@ final class WebViewDispatchFencingTests: XCTestCase {
     }
 
     private func childFrame() async throws -> (WKWebView, WKFrameInfo) {
-        let entered = expectation(description: "real child frame")
-        var child: WKFrameInfo?
-        let probe = DispatchFrameProbe()
-        probe.onMessage = { message in
-            guard !message.frameInfo.isMainFrame, child == nil else { return }
-            child = message.frameInfo
-            entered.fulfill()
-        }
-        let configuration = WKWebViewConfiguration()
-        configuration.userContentController.add(probe, name: "dispatchProbe")
-        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480), configuration: configuration)
-        view.loadHTMLString("<iframe srcdoc=\"<script>window.webkit.messageHandlers.dispatchProbe.postMessage('child')</script>\"></iframe>",
-                            baseURL: URL(string: "https://example.invalid/dispatch"))
-        await fulfillment(of: [entered], timeout: 10)
-        configuration.userContentController.removeScriptMessageHandler(forName: "dispatchProbe")
-        return (view, try XCTUnwrap(child))
+        let shared = try await WebViewSharedFrameFixture.frames(in: self)
+        return (shared.view, shared.first)
     }
 
     func testAlreadyCancelledRequestsDoNotInvokeProviderInAnyRoute() async throws {

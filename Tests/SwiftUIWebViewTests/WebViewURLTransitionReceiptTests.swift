@@ -28,6 +28,25 @@ private final class URLTransitionReceiptHost {
     let view: EnhancedWKWebView
     let coordinator: WebViewCoordinator
     let name: String
+    private var isClosed = false
+    private static var sharedWebView: EnhancedWKWebView?
+
+    private static func reusableWebView() -> EnhancedWKWebView {
+        if let sharedWebView {
+            sharedWebView.stopLoading()
+            sharedWebView.navigationDelegate = nil
+            sharedWebView.resetPooledContentNavigation()
+            return sharedWebView
+        }
+        let configuration = WKWebViewConfiguration()
+        configuration.processPool = webViewProcessPool
+        let view = EnhancedWKWebView(
+            frame: CGRect(x: 0, y: 0, width: 390, height: 844),
+            configuration: configuration
+        )
+        sharedWebView = view
+        return view
+    }
 
     init() {
         let state = URLTransitionReceiptState()
@@ -57,7 +76,7 @@ private final class URLTransitionReceiptHost {
             onURLChanged: { snapshot in state.publications.append(snapshot) })
         let coordinator = model.makeCoordinatorForTesting(messageHandlers: .init([(name, handler)]))
         self.coordinator = coordinator
-        let view = EnhancedWKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: .init())
+        let view = Self.reusableWebView()
         self.view = view
         coordinator.setWebView(view)
         coordinator.installScriptCallerBinding(for: view,
@@ -78,12 +97,16 @@ private final class URLTransitionReceiptHost {
     }
 
     func close() {
+        guard !isClosed else { return }
+        isClosed = true
         state.onMessage = nil
         state.onLoaded = nil
         state.onStateSet = nil
         view.stopLoading()
         coordinator.tearDownBindingsForDetachedWebView(view)
+        view.configuration.userContentController.removeScriptMessageHandler(forName: name)
         view.navigationDelegate = nil
+        view.resetPooledContentNavigation()
     }
 }
 

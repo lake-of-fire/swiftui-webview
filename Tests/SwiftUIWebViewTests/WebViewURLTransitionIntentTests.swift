@@ -6,6 +6,62 @@ import XCTest
 
 @MainActor
 final class WebViewURLTransitionIntentTests: XCTestCase {
+    private static var cachedSuspendedPolicyFixture: (
+        source: EnhancedWKWebView,
+        mainAction: WKNavigationAction,
+        subframeAction: WKNavigationAction
+    )?
+
+    private func suspendedPolicyFixture() async throws -> (
+        source: EnhancedWKWebView,
+        mainAction: WKNavigationAction,
+        subframeAction: WKNavigationAction
+    ) {
+        if let cached = Self.cachedSuspendedPolicyFixture {
+            cached.source.stopLoading()
+            cached.source.navigationDelegate = nil
+            cached.source.resetPooledContentNavigation()
+            return cached
+        }
+        let url = try XCTUnwrap(URL(string:
+            "internal://local/load/reader?reader-url=https://blocked.example/article"))
+        let capture = LoaderPolicyActionCapture()
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.setURLSchemeHandler(capture, forURLScheme: "internal")
+        let source = EnhancedWKWebView(frame: .zero, configuration: configuration)
+        source.navigationDelegate = capture
+        defer {
+            source.stopLoading()
+            source.navigationDelegate = nil
+            source.resetPooledContentNavigation()
+        }
+
+        let mainCaptured = expectation(description: "Capture real main-frame WebKit navigation action")
+        var mainAction: WKNavigationAction?
+        capture.receive = { mainAction = $0; mainCaptured.fulfill() }
+        capture.allowsMainDocument = false
+        XCTAssertNotNil(source.load(URLRequest(url: url)))
+        await fulfillment(of: [mainCaptured], timeout: 10)
+        let resolvedMain = try XCTUnwrap(mainAction)
+        XCTAssertEqual(resolvedMain.targetFrame?.isMainFrame, true)
+
+        let subframeCaptured = expectation(description: "Capture real subframe WebKit navigation action")
+        var subframeAction: WKNavigationAction?
+        capture.receive = { subframeAction = $0; subframeCaptured.fulfill() }
+        capture.allowsMainDocument = true
+        XCTAssertNotNil(source.loadHTMLString(
+            "<html><body><iframe src='\(url.absoluteString)'></iframe></body></html>",
+            baseURL: URL(string: "https://fixture.invalid")))
+        await fulfillment(of: [subframeCaptured], timeout: 10)
+        let resolvedSubframe = try XCTUnwrap(subframeAction)
+        XCTAssertEqual(resolvedSubframe.targetFrame?.isMainFrame, false)
+
+        let resolved = (source, resolvedMain, resolvedSubframe)
+        Self.cachedSuspendedPolicyFixture = resolved
+        return resolved
+    }
+
     func testIssuedPreparedDataIdentitySurvivesNativePolicyAcknowledgment() async throws {
         try await verifyIssuedPreparedDataPolicy(unissuedSuccessor: false)
     }
@@ -222,31 +278,9 @@ final class WebViewURLTransitionIntentTests: XCTestCase {
 
     private func assertSuspendedPolicy(retirement: String?, blocksHost: Bool = true,
                                        isSubframe: Bool = false) async throws {
-        let url = try XCTUnwrap(URL(string:
-            "internal://local/load/reader?reader-url=https://blocked.example/article"))
-        let capture = LoaderPolicyActionCapture()
-        let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
-        configuration.setURLSchemeHandler(capture, forURLScheme: "internal")
-        let source = EnhancedWKWebView(frame: .zero, configuration: configuration)
-        source.navigationDelegate = capture
-        defer {
-            source.stopLoading()
-            source.navigationDelegate = nil
-        }
-        let captured = expectation(description: "Capture real WebKit navigation action")
-        var action: WKNavigationAction?
-        capture.receive = { action = $0; captured.fulfill() }
-        capture.allowsMainDocument = isSubframe
-        if isSubframe {
-            XCTAssertNotNil(source.loadHTMLString(
-                "<html><body><iframe src='\(url.absoluteString)'></iframe></body></html>",
-                baseURL: URL(string: "https://fixture.invalid")))
-        } else {
-            XCTAssertNotNil(source.load(URLRequest(url: url)))
-        }
-        await fulfillment(of: [captured], timeout: 10)
-        let policyAction = try XCTUnwrap(action)
+        let fixture = try await suspendedPolicyFixture()
+        let source = fixture.source
+        let policyAction = isSubframe ? fixture.subframeAction : fixture.mainAction
         XCTAssertEqual(policyAction.targetFrame?.isMainFrame, !isSubframe)
         source.navigationDelegate = nil
         let successorURL = try XCTUnwrap(URL(string: "https://successor.example/article"))
@@ -267,7 +301,10 @@ final class WebViewURLTransitionIntentTests: XCTestCase {
         let coordinator = model.makeCoordinatorForTesting()
         coordinator.setWebView(source)
         coordinator.webView(source, didCommit: nil)
-        defer { coordinator.tearDownBindingsForDetachedWebView(source) }
+        defer {
+            coordinator.tearDownBindingsForDetachedWebView(source)
+            source.resetPooledContentNavigation()
+        }
         let pending = Task { @MainActor in
             await coordinator.webView(source, decidePolicyFor: policyAction,
                                       preferences: WKWebpagePreferences())
