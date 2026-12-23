@@ -1314,6 +1314,15 @@ final class WebViewSlideSnapshotTests: XCTestCase {
     private final class SlideTestWebView: EnhancedWKWebView {
         private var stubScrollView: StubZoomScrollView?
         var snapshotViewOverride: ((Bool) -> UIView?)?
+        var evaluatedJavaScripts: [String] = []
+
+        override func evaluateJavaScript(
+            _ javaScriptString: String,
+            completionHandler: ((Any?, (any Error)?) -> Void)? = nil
+        ) {
+            evaluatedJavaScripts.append(javaScriptString)
+            super.evaluateJavaScript(javaScriptString, completionHandler: completionHandler)
+        }
 
         override func snapshotView(afterScreenUpdates afterUpdates: Bool) -> UIView? {
             if let snapshotViewOverride { return snapshotViewOverride(afterUpdates) }
@@ -6770,6 +6779,411 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         coordinator.handleMessage(motion, webView: host.webView)
         XCTAssertEqual(coordinator.endcapChrome?.hasOpaqueChapterSheet, false)
         XCTAssertEqual(coordinator.endcapChrome?.edgeShadowView.isHidden, true)
+    }
+
+    @MainActor
+    func testEndcapSlideRejectsStaleRingBufferSnapshotAndFallsBackCleanly() {
+        let host = MockSlideHost()
+        let window = UIWindow(frame: host.webView.frame)
+        window.addSubview(host.webView)
+        window.makeKeyAndVisible()
+        defer {
+            host.webView.removeFromSuperview()
+            window.isHidden = true
+        }
+        let overlayView = SlideTransitionOverlayView(frame: window.bounds)
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(
+            host: host,
+            overlayView: overlayView,
+            touchTracker: tracker
+        )
+        defer { coordinator.teardown() }
+
+        let packageURL = "ebook://endcap-stale-snapshot"
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": true,
+            "packageURL": packageURL,
+            "sectionIndex": 0,
+            "pageIndex": 10,
+            "totalPages": 12,
+            "liveNavHidden": false,
+            "presentationSignature": "light",
+            "trackingSignature": "sig-fresh",
+            "themeBackground": "#ffffff",
+            "reading": "ltr",
+            "hasPrevSection": false,
+            "hasNextSection": false,
+        ], webView: host.webView)
+        let ctx = EBookSlideSnapshotContext(
+            packageURL: packageURL,
+            sectionIndex: 0,
+            totalPages: 12,
+            presentationSignature: "light",
+            viewportSize: host.webView.bounds.size
+        )
+        host.slideChromeLabels = EBookSlideChromeLabels(
+            bookTitleLabel: "Book", pagesLeftLabel: "",
+            showsTopLabels: true, showsPagesLeft: false, allowsTopLabelsWhenNavVisible: true,
+            usesPhoneTopLayout: true, bottomPercentText: "100%", currentPageNumber: 10,
+            totalBookPages: 10, topInset: 59, bottomPadding: 73, showsMarkReadButton: true
+        )
+
+        // Seed an exact snapshot first so endcapState caches it, then replace with stale entries.
+        let exactImage = makeTestImage(color: .systemGreen)
+        coordinator.storeSnapshotForTesting(
+            exactImage,
+            for: .init(context: ctx, pageIndex: 10, capturedNavHidden: false, trackingSignature: "sig-fresh"),
+            anchorPage: 10
+        )
+        var motion: [String: Any] = [
+            "action": "endcapSlide",
+            "documentStartedAtMs": 30,
+            "seq": 1,
+            "direction": 1,
+            "reading": "ltr",
+            "progress": 0.3,
+            "packageURL": packageURL,
+            "phase": "moving",
+            "chapterOffsetX": -117.0,
+            "endcapOffsetX": 95.0,
+            "endcapShade": 0.15,
+        ]
+        coordinator.handleMessage(motion, webView: host.webView)
+        XCTAssertEqual(coordinator.endcapChrome?.hasOpaqueChapterSheet, true)
+        XCTAssertTrue(coordinator.endcapChrome?.chapter.imageView.image === exactImage)
+        motion["phase"] = "settled"
+        motion["endcapVisible"] = true
+        coordinator.handleMessage(motion, webView: host.webView)
+
+        // Replace ring-buffer entry with a stale trackingSignature snapshot.
+        let staleTrackingImage = makeTestImage(color: .systemRed)
+        coordinator.storeSnapshotForTesting(
+            staleTrackingImage,
+            for: .init(context: ctx, pageIndex: 10, capturedNavHidden: false, trackingSignature: "sig-stale"),
+            anchorPage: 10
+        )
+        motion["seq"] = 2
+        motion["phase"] = "moving"
+        motion["chapterOffsetX"] = -117.0
+        coordinator.handleMessage(motion, webView: host.webView)
+        XCTAssertEqual(
+            coordinator.endcapChrome?.hasOpaqueChapterSheet,
+            false,
+            "Moved forward endcap slide (abs(chapterX) > 0.5) must reject stale trackingSignature ring-buffer snapshot"
+        )
+        XCTAssertEqual(coordinator.endcapChrome?.edgeShadowView.isHidden, true)
+
+        // Settling onto the endcap after rejecting stale snapshot must NOT resurrect the older cached image on reverse.
+        motion["phase"] = "settled"
+        motion["endcapVisible"] = true
+        coordinator.handleMessage(motion, webView: host.webView)
+        motion["seq"] = 3
+        motion["direction"] = -1
+        motion["phase"] = "moving"
+        coordinator.handleMessage(motion, webView: host.webView)
+        XCTAssertEqual(coordinator.endcapChrome?.hasOpaqueChapterSheet, false)
+
+        // Replace ring-buffer entry with a mismatched capturedNavHidden snapshot.
+        motion["phase"] = "settled"
+        motion["endcapVisible"] = false
+        coordinator.handleMessage(motion, webView: host.webView)
+        let staleNavImage = makeTestImage(color: .systemOrange)
+        coordinator.storeSnapshotForTesting(
+            staleNavImage,
+            for: .init(context: ctx, pageIndex: 10, capturedNavHidden: true, trackingSignature: "sig-fresh"),
+            anchorPage: 10
+        )
+        motion["seq"] = 4
+        motion["direction"] = 1
+        motion["phase"] = "moving"
+        motion["chapterOffsetX"] = -117.0
+        coordinator.handleMessage(motion, webView: host.webView)
+        XCTAssertEqual(
+            coordinator.endcapChrome?.hasOpaqueChapterSheet,
+            false,
+            "Moved forward endcap slide must reject stale capturedNavHidden ring-buffer snapshot"
+        )
+
+        // At rest (abs(chapterX) <= 0.5), stale ring-buffer entry falls back to live WebView snapshotView.
+        motion["phase"] = "settled"
+        motion["endcapVisible"] = false
+        coordinator.handleMessage(motion, webView: host.webView)
+        let liveFallback = UIView(frame: host.webView.bounds)
+        host.slideWebView.snapshotViewOverride = { _ in liveFallback }
+        motion["seq"] = 5
+        motion["direction"] = 1
+        motion["phase"] = "moving"
+        motion["progress"] = 0.0
+        motion["chapterOffsetX"] = 0.0
+        coordinator.handleMessage(motion, webView: host.webView)
+        XCTAssertEqual(coordinator.endcapChrome?.hasOpaqueChapterSheet, true)
+        XCTAssertTrue(coordinator.endcapChrome?.chapter.attachedFallbackSnapshot === liveFallback)
+        XCTAssertNil(coordinator.endcapChrome?.chapter.imageView.image)
+    }
+
+    @MainActor
+    func testSheetCornerRadiiSyncClearsToZeroAndResyncsAfterReset() {
+        let host = MockSlideHost()
+        let container = UIView(frame: host.webView.frame)
+        container.addSubview(host.webView)
+        let overlayView = SlideTransitionOverlayView(frame: container.bounds)
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(
+            host: host,
+            overlayView: overlayView,
+            touchTracker: tracker
+        )
+        defer { coordinator.teardown() }
+
+        let rounded = EBookSlideCornerRadii(topLeft: 55, topRight: 55, bottomLeft: 47, bottomRight: 47)
+        overlayView.setExplicitContainerCornerRadii(rounded)
+        XCTAssertEqual(coordinator.lastSyncedSheetCornerRadiiForTesting, rounded)
+        XCTAssertEqual(host.slideWebView.evaluatedJavaScripts.count, 1)
+        XCTAssertTrue(host.slideWebView.evaluatedJavaScripts[0].contains("'55.0px'"))
+        XCTAssertTrue(host.slideWebView.evaluatedJavaScripts[0].contains("'47.0px'"))
+
+        // Start an active endcap chrome so we also verify live corner-radius updates.
+        host.slideChromeLabels = EBookSlideChromeLabels(
+            bookTitleLabel: "Book", pagesLeftLabel: "",
+            showsTopLabels: true, showsPagesLeft: false, allowsTopLabelsWhenNavVisible: true,
+            usesPhoneTopLayout: true, bottomPercentText: "100%", currentPageNumber: 10,
+            totalBookPages: 10, topInset: 59, bottomPadding: 73, showsMarkReadButton: true
+        )
+        overlayView.showCurtain(makeTestImage(color: .white))
+        coordinator.handleMessage([
+            "action": "endcapSlide",
+            "documentStartedAtMs": 40,
+            "seq": 1,
+            "direction": 1,
+            "reading": "ltr",
+            "progress": 0.4,
+            "packageURL": "book",
+            "phase": "moving",
+            "chapterOffsetX": -156.0,
+            "endcapOffsetX": 82.0,
+            "endcapShade": 0.18,
+        ], webView: host.webView)
+        XCTAssertEqual(coordinator.endcapChrome?.resolvedSheetCornerRadii, rounded)
+
+        // Transitioning back to .zero (e.g. iPad Split View / Stage Manager) must sync 0px to CSS
+        // and update active endcapChrome rather than leaking stale 55px corner radii.
+        let countBeforeZero = host.slideWebView.evaluatedJavaScripts.count
+        overlayView.setExplicitContainerCornerRadii(.zero)
+        XCTAssertEqual(coordinator.lastSyncedSheetCornerRadiiForTesting, .zero)
+        XCTAssertEqual(host.slideWebView.evaluatedJavaScripts.count, countBeforeZero + 1)
+        let zeroScript = host.slideWebView.evaluatedJavaScripts.last ?? ""
+        XCTAssertTrue(zeroScript.contains("'--mnb-sheet-corner-radius-tl', '0.0px'"))
+        XCTAssertTrue(zeroScript.contains("'--mnb-sheet-corner-radius-tr', '0.0px'"))
+        XCTAssertTrue(zeroScript.contains("'--mnb-sheet-corner-radius-br', '0.0px'"))
+        XCTAssertTrue(zeroScript.contains("'--mnb-sheet-corner-radius-bl', '0.0px'"))
+        XCTAssertEqual(coordinator.endcapChrome?.resolvedSheetCornerRadii, .zero)
+
+        // Re-syncs cleanly after resetForWebViewChange.
+        coordinator.resetForWebViewChange(reason: "test")
+        XCTAssertNil(coordinator.lastSyncedSheetCornerRadiiForTesting)
+        let countAfterReset = host.slideWebView.evaluatedJavaScripts.count
+        overlayView.setExplicitContainerCornerRadii(rounded)
+        XCTAssertEqual(host.slideWebView.evaluatedJavaScripts.count, countAfterReset + 1)
+        XCTAssertEqual(coordinator.lastSyncedSheetCornerRadiiForTesting, rounded)
+        overlayView.setExplicitContainerCornerRadii(.zero)
+        XCTAssertEqual(host.slideWebView.evaluatedJavaScripts.count, countAfterReset + 2)
+        XCTAssertEqual(coordinator.lastSyncedSheetCornerRadiiForTesting, .zero)
+    }
+
+    @MainActor
+    func testEndcapChromeLayoutSubviewsPreservesActiveDragAndOpaqueAvoidsVerticalClip() {
+        let initialFrame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        let labels = EBookSlideSheetLabels(
+            topPrimaryText: "Book",
+            bottomPercentText: "100%",
+            topInset: 59,
+            bottomPadding: 24,
+            showsMarkReadButton: true
+        )
+        let radii = EBookSlideCornerRadii(topLeft: 55, topRight: 55, bottomLeft: 55, bottomRight: 55)
+
+        // 1. Opaque chapter sheet: no hard vertical clip on exposed, and layoutSubviews preserves drag offsets.
+        let opaqueChrome = EBookEndcapChromeView(
+            frame: initialFrame,
+            labels: labels,
+            chapterImage: makeTestImage(color: .white),
+            paperColor: .white,
+            isNearBlackPaper: false,
+            explicitCornerRadii: radii
+        )
+        opaqueChrome.move(
+            chapterX: -120,
+            endcapX: 42,
+            shade: 0.2,
+            progress: 0.3,
+            direction: 1,
+            reading: .ltr
+        )
+        XCTAssertFalse(opaqueChrome.exposed.isHidden)
+        XCTAssertEqual(opaqueChrome.exposed.frame, opaqueChrome.bounds)
+        XCTAssertEqual(opaqueChrome.endcap.frame.minX, 42, accuracy: 0.01)
+        XCTAssertEqual(opaqueChrome.chapter.frame.minX, -120, accuracy: 0.01)
+        XCTAssertEqual(opaqueChrome.edgeShadowView.frame.minX, -120, accuracy: 0.01)
+
+        opaqueChrome.setNeedsLayout()
+        opaqueChrome.layoutIfNeeded()
+        XCTAssertEqual(opaqueChrome.exposed.frame, opaqueChrome.bounds)
+        XCTAssertEqual(opaqueChrome.endcap.frame.minX, 42, accuracy: 0.01)
+        XCTAssertEqual(opaqueChrome.chapter.frame.minX, -120, accuracy: 0.01)
+        XCTAssertEqual(opaqueChrome.edgeShadowView.frame.minX, -120, accuracy: 0.01)
+
+        // Resizing bounds recalculates sheet sizes without corrupting drag offsets.
+        opaqueChrome.frame = CGRect(x: 0, y: 0, width: 500, height: 900)
+        opaqueChrome.layoutIfNeeded()
+        XCTAssertEqual(opaqueChrome.exposed.frame, CGRect(x: 0, y: 0, width: 500, height: 900))
+        XCTAssertEqual(opaqueChrome.chapter.bounds.size, CGSize(width: 500, height: 900))
+        XCTAssertEqual(opaqueChrome.chapter.frame.minX, -120, accuracy: 0.01)
+        XCTAssertEqual(opaqueChrome.endcap.frame.minX, 42, accuracy: 0.01)
+        XCTAssertEqual(opaqueChrome.endcap.frame.width, 500, accuracy: 0.01)
+
+        // At rest (chapterX == 0), exposed and edge shadow both hide.
+        opaqueChrome.move(chapterX: 0, endcapX: 136.5, shade: 0.28, progress: 0, direction: 1, reading: .ltr)
+        XCTAssertTrue(opaqueChrome.exposed.isHidden)
+        XCTAssertTrue(opaqueChrome.edgeShadowView.isHidden)
+
+        // 2. Transparent fallback: clips exposed to uncovered slice and preserves offsets across layoutSubviews & resize.
+        let transparentChrome = EBookEndcapChromeView(
+            frame: initialFrame,
+            labels: labels,
+            chapterImage: nil,
+            chapterFallbackView: nil,
+            paperColor: .white,
+            isNearBlackPaper: false,
+            explicitCornerRadii: radii
+        )
+        transparentChrome.move(chapterX: -120, endcapX: 42, shade: 0.2, progress: 0.3, direction: 1, reading: .ltr)
+        XCTAssertFalse(transparentChrome.exposed.isHidden)
+        XCTAssertEqual(transparentChrome.exposed.frame, CGRect(x: 270, y: 0, width: 120, height: 844))
+        XCTAssertEqual(transparentChrome.endcap.frame.minX, 42 - 270, accuracy: 0.01)
+
+        transparentChrome.setNeedsLayout()
+        transparentChrome.layoutIfNeeded()
+        XCTAssertEqual(transparentChrome.exposed.frame, CGRect(x: 270, y: 0, width: 120, height: 844))
+        XCTAssertEqual(transparentChrome.endcap.frame.minX, 42 - 270, accuracy: 0.01)
+
+        transparentChrome.frame = CGRect(x: 0, y: 0, width: 500, height: 900)
+        transparentChrome.layoutIfNeeded()
+        XCTAssertEqual(transparentChrome.exposed.frame, CGRect(x: 380, y: 0, width: 120, height: 900))
+        XCTAssertEqual(transparentChrome.endcap.frame.minX, 42 - 380, accuracy: 0.01)
+    }
+
+    @MainActor
+    func testEndcapStateLifecycleRefreshesLabelsAndRetiresMarkReadUndo() {
+        let host = MockSlideHost()
+        let container = UIView(frame: host.webView.frame)
+        container.addSubview(host.webView)
+        let overlayView = SlideTransitionOverlayView(frame: container.bounds)
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(
+            host: host,
+            overlayView: overlayView,
+            touchTracker: tracker
+        )
+        defer { coordinator.teardown() }
+
+        let packageURL = "ebook://endcap-undo-lifecycle"
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": true,
+            "packageURL": packageURL,
+            "sectionIndex": 0,
+            "pageIndex": 10,
+            "totalPages": 12,
+            "liveNavHidden": false,
+            "presentationSignature": "light",
+            "trackingSignature": "sig-1",
+            "themeBackground": "#ffffff",
+            "reading": "ltr",
+            "hasPrevSection": false,
+            "hasNextSection": false,
+            "pageIsRead": true,
+            "pageCanUnmark": true,
+            "pageUndoSequence": 7,
+        ], webView: host.webView)
+        host.slideChromeLabels = EBookSlideChromeLabels(
+            bookTitleLabel: "Book", pagesLeftLabel: "",
+            showsTopLabels: true, showsPagesLeft: false, allowsTopLabelsWhenNavVisible: true,
+            usesPhoneTopLayout: true, bottomPercentText: "100%", currentPageNumber: 10,
+            totalBookPages: 10, topInset: 59, bottomPadding: 73,
+            showsMarkReadButton: true, currentPageIsRead: true, currentPageCanUnmark: true
+        )
+
+        var motion: [String: Any] = [
+            "action": "endcapSlide",
+            "documentStartedAtMs": 50,
+            "seq": 1,
+            "direction": 1,
+            "reading": "ltr",
+            "progress": 0.4,
+            "packageURL": packageURL,
+            "phase": "moving",
+            "chapterOffsetX": -156.0,
+            "endcapOffsetX": 82.0,
+            "endcapShade": 0.18,
+        ]
+        coordinator.handleMessage(motion, webView: host.webView)
+        XCTAssertEqual(coordinator.endcapChrome?.chapter.appliedLabels?.markReadIsRead, true)
+        XCTAssertEqual(coordinator.endcapChrome?.chapter.appliedLabels?.markReadCanUnmark, true)
+
+        // Undo retiring while endcap slide is live must update both live chrome and cached labels.
+        coordinator.handleMessage([
+            "action": "pageUndoRetired",
+            "packageURL": packageURL,
+            "pageUndoSequence": 7,
+        ], webView: host.webView)
+        XCTAssertEqual(coordinator.endcapChrome?.chapter.appliedLabels?.markReadIsRead, true)
+        XCTAssertEqual(coordinator.endcapChrome?.chapter.appliedLabels?.markReadCanUnmark, false)
+
+        // Settling onto the endcap and sliding back must carry the retired (non-Undo) state.
+        motion["phase"] = "settled"
+        motion["endcapVisible"] = true
+        coordinator.handleMessage(motion, webView: host.webView)
+        motion["seq"] = 2
+        motion["direction"] = -1
+        motion["phase"] = "moving"
+        coordinator.handleMessage(motion, webView: host.webView)
+        XCTAssertEqual(coordinator.endcapChrome?.chapter.appliedLabels?.markReadIsRead, true)
+        XCTAssertEqual(coordinator.endcapChrome?.chapter.appliedLabels?.markReadCanUnmark, false)
+
+        // Settling back to the last page clears cached labels; next forward slide picks up fresh navHidden/markRead.
+        motion["phase"] = "settled"
+        motion["endcapVisible"] = false
+        coordinator.handleMessage(motion, webView: host.webView)
+        coordinator.invalidateAndPurge(reason: "navHiddenChanged", rescheduleHarvest: false, updatedLiveNavHidden: true)
+        host.slideChromeLabels = EBookSlideChromeLabels(
+            bookTitleLabel: "Book", pagesLeftLabel: "",
+            showsTopLabels: false, showsPagesLeft: false, allowsTopLabelsWhenNavVisible: true,
+            usesPhoneTopLayout: true, bottomPercentText: "100%", currentPageNumber: 10,
+            totalBookPages: 10, topInset: 59, bottomPadding: 73,
+            showsMarkReadButton: true, currentPageIsRead: false, currentPageCanUnmark: false,
+            liveNavigationHidden: true
+        )
+        coordinator.recordPageReadStateForTesting(
+            isRead: false,
+            canUnmark: false,
+            forPage: 10,
+            context: EBookSlideSnapshotContext(
+                packageURL: packageURL,
+                sectionIndex: 0,
+                totalPages: 12,
+                presentationSignature: "light",
+                viewportSize: host.webView.bounds.size
+            ),
+            trackingSignature: "sig-1"
+        )
+        motion["seq"] = 3
+        motion["direction"] = 1
+        motion["phase"] = "moving"
+        coordinator.handleMessage(motion, webView: host.webView)
+        XCTAssertEqual(coordinator.endcapChrome?.chapter.appliedLabels?.markReadNavHidden, true)
+        XCTAssertEqual(coordinator.endcapChrome?.chapter.appliedLabels?.markReadIsRead, false)
     }
 
     @MainActor

@@ -425,14 +425,24 @@ internal extension EBookSlideCornerRadii {
 // transparent chrome-only mode over the live WebView otherwise.
 @MainActor
 final class EBookEndcapChromeView: UIView {
+    private struct MovePose {
+        let chapterX: CGFloat
+        let endcapX: CGFloat
+        let shade: CGFloat
+        let progress: Double?
+        let direction: Int
+        let reading: EBookSlideReadingDirection?
+    }
+
     let chapter = SlideSheetLayerView()
     let endcap = SlideSheetLayerView()
     let edgeShadowView = SlideEdgeShadowView()
-    private let exposed = UIView()
+    internal let exposed = UIView()
     let hasOpaqueChapterSheet: Bool
     private let isNearBlackPaper: Bool
     private var explicitCornerRadii: EBookSlideCornerRadii?
     private(set) var resolvedSheetCornerRadii: EBookSlideCornerRadii = .zero
+    private var lastMovePose: MovePose?
 
     init(
         frame: CGRect,
@@ -449,6 +459,7 @@ final class EBookEndcapChromeView: UIView {
         super.init(frame: frame)
         isUserInteractionEnabled = false
         accessibilityElementsHidden = true
+        autoresizingMask = [.flexibleWidth, .flexibleHeight]
         clipsToBounds = true
         layer.allowsGroupOpacity = false
         if #available(iOS 26.0, *) {
@@ -456,6 +467,8 @@ final class EBookEndcapChromeView: UIView {
         }
         exposed.clipsToBounds = true
         exposed.isUserInteractionEnabled = false
+        exposed.isHidden = true
+        exposed.frame = hasOpaqueChapterSheet ? bounds : .zero
         addSubview(exposed)
         exposed.addSubview(endcap)
         addSubview(edgeShadowView)
@@ -470,7 +483,7 @@ final class EBookEndcapChromeView: UIView {
         chapter.center = CGPoint(x: bounds.midX, y: bounds.midY)
         edgeShadowView.bounds = CGRect(origin: .zero, size: bounds.size)
         edgeShadowView.center = CGPoint(x: bounds.midX, y: bounds.midY)
-        edgeShadowView.isHidden = true
+        edgeShadowView.hideForRest()
 
         if hasOpaqueChapterSheet {
             chapter.setTransparentForLiveWebView(false)
@@ -491,6 +504,12 @@ final class EBookEndcapChromeView: UIView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    func setExplicitCornerRadii(_ radii: EBookSlideCornerRadii?) {
+        guard explicitCornerRadii != radii else { return }
+        explicitCornerRadii = radii
+        refreshCornerRadii()
+    }
+
     override func didMoveToWindow() {
         super.didMoveToWindow()
         refreshCornerRadii()
@@ -504,11 +523,14 @@ final class EBookEndcapChromeView: UIView {
         if chapter.center != targetCenter { chapter.center = targetCenter }
         if edgeShadowView.bounds != targetBounds { edgeShadowView.bounds = targetBounds }
         if edgeShadowView.center != targetCenter { edgeShadowView.center = targetCenter }
-        if endcap.bounds != targetBounds {
-            endcap.bounds = targetBounds
-            endcap.frame.origin.y = 0
-        }
         refreshCornerRadii()
+        if let pose = lastMovePose {
+            applyMovePose(pose)
+        } else {
+            let targetExposed = hasOpaqueChapterSheet ? targetBounds : .zero
+            if exposed.frame != targetExposed { exposed.frame = targetExposed }
+            if endcap.frame != targetBounds { endcap.frame = targetBounds }
+        }
     }
 
     private func refreshCornerRadii() {
@@ -528,47 +550,85 @@ final class EBookEndcapChromeView: UIView {
         direction: Int = 1,
         reading: EBookSlideReadingDirection? = nil
     ) {
+        let pose = MovePose(
+            chapterX: chapterX,
+            endcapX: endcapX,
+            shade: shade,
+            progress: progress,
+            direction: direction,
+            reading: reading
+        )
+        lastMovePose = pose
+        applyMovePose(pose)
+    }
+
+    private func applyMovePose(_ pose: MovePose) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
 
-        let chapterTransform = CGAffineTransform(translationX: chapterX, y: 0)
-        chapter.transform = chapterTransform
-        // Clip the lower percentage to the uncovered part of the endcap so it
-        // never bleeds through a transparent chapter sheet.
-        exposed.frame = CGRect(x: chapterX > 0 ? 0 : bounds.width + chapterX, y: 0,
-                               width: abs(chapterX), height: bounds.height)
-        endcap.frame.origin.x = endcapX - exposed.frame.minX
-        endcap.alpha = 1 - min(1, max(0, shade))
+        let chapterTransform = CGAffineTransform(translationX: pose.chapterX, y: 0)
+        if chapter.transform != chapterTransform {
+            chapter.transform = chapterTransform
+        }
+        let absChapterX = abs(pose.chapterX)
+        let hasRevealedEndcap = absChapterX > 0.001
+        if exposed.isHidden == hasRevealedEndcap {
+            exposed.isHidden = !hasRevealedEndcap
+        }
+        if hasOpaqueChapterSheet {
+            // The opaque rounded chapter sheet naturally occludes the endcap
+            // along its continuous corner curves; avoid hard vertical clipping
+            // that could truncate the endcap label inside a 55pt corner cutout.
+            if exposed.frame != bounds { exposed.frame = bounds }
+            let targetEndcapFrame = CGRect(x: pose.endcapX, y: 0, width: bounds.width, height: bounds.height)
+            if endcap.frame != targetEndcapFrame { endcap.frame = targetEndcapFrame }
+        } else {
+            // Clip the lower percentage to the uncovered part of the endcap so it
+            // never bleeds through a transparent chapter sheet.
+            let exposedFrame = CGRect(
+                x: pose.chapterX > 0 ? 0 : bounds.width + pose.chapterX,
+                y: 0,
+                width: absChapterX,
+                height: bounds.height
+            )
+            if exposed.frame != exposedFrame { exposed.frame = exposedFrame }
+            let targetEndcapFrame = CGRect(
+                x: pose.endcapX - exposedFrame.minX,
+                y: 0,
+                width: bounds.width,
+                height: bounds.height
+            )
+            if endcap.frame != targetEndcapFrame { endcap.frame = targetEndcapFrame }
+        }
+        endcap.alpha = 1 - min(1, max(0, pose.shade))
 
         if hasOpaqueChapterSheet {
             let width = max(1, bounds.width)
             let resolvedProgress: Double = {
-                if let progress, progress.isFinite {
+                if let progress = pose.progress, progress.isFinite {
                     return min(1, max(0, progress))
                 }
-                let ratio = min(1, max(0, Double(abs(chapterX) / width)))
-                return direction < 0 ? (1 - ratio) : ratio
+                let ratio = min(1, max(0, Double(absChapterX / width)))
+                return pose.direction < 0 ? (1 - ratio) : ratio
             }()
-            let resolvedReading = reading ?? (chapterX >= 0 ? .rtl : .ltr)
-            let pose = EBookSlideGeometry.slideGeometry(
+            let resolvedReading = pose.reading ?? (pose.chapterX >= 0 ? .rtl : .ltr)
+            let slidePose = EBookSlideGeometry.slideGeometry(
                 value: resolvedProgress,
-                turn: direction,
+                turn: pose.direction,
                 reading: resolvedReading,
                 width: width
             )
-            let metrics = EBookSlideGeometry.edgeShadowMetrics(
-                pose: pose,
-                turn: direction,
+            edgeShadowView.applyPose(
+                slidePose,
+                turn: pose.direction,
                 reading: resolvedReading,
-                width: width
+                width: width,
+                translationX: pose.chapterX,
+                isNearBlackPaper: isNearBlackPaper
             )
-            edgeShadowView.transform = chapterTransform
-            edgeShadowView.setSide(isLeftSide: metrics.isLeftSide, isNearBlackPaper: isNearBlackPaper)
-            edgeShadowView.setOpacityFactor(metrics.opacity)
-            edgeShadowView.isHidden = !metrics.visible || metrics.opacity <= 0.001
         } else {
-            edgeShadowView.isHidden = true
+            edgeShadowView.hideForRest()
         }
     }
 }
@@ -691,6 +751,41 @@ internal final class SlideEdgeShadowView: UIView {
         currentOpacityFactor = clamped
         layer.shadowOpacity = currentIsNearBlackPaper ? 0 : (Self.dropShadowOpacity * clamped)
         hairlineLayer.opacity = clamped
+    }
+
+    func applyPose(
+        _ pose: EBookSlidePose,
+        turn: Int,
+        reading: EBookSlideReadingDirection,
+        width: CGFloat,
+        translationX: CGFloat? = nil,
+        isNearBlackPaper: Bool? = nil
+    ) {
+        let metrics = EBookSlideGeometry.edgeShadowMetrics(
+            pose: pose,
+            turn: turn,
+            reading: reading,
+            width: width
+        )
+        guard metrics.visible, metrics.opacity > 0.001 else {
+            hideForRest()
+            return
+        }
+        if isHidden { isHidden = false }
+        setSide(isLeftSide: metrics.isLeftSide, isNearBlackPaper: isNearBlackPaper)
+        let x = translationX ?? (turn > 0 ? pose.currentX : pose.neighborX)
+        let targetTransform = CGAffineTransform(translationX: x, y: 0)
+        if transform != targetTransform {
+            transform = targetTransform
+        }
+        if alpha != 1 { alpha = 1 }
+        setOpacityFactor(metrics.opacity)
+    }
+
+    func hideForRest() {
+        setOpacityFactor(0)
+        if alpha != 0 { alpha = 0 }
+        if !isHidden { isHidden = true }
     }
 
     private func rebuildShadowPath() {
@@ -895,7 +990,13 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
     private var explicitContainerCornerRadii: EBookSlideCornerRadii?
     private(set) var resolvedSheetCornerRadii: EBookSlideCornerRadii = .zero
     var onResolvedCornerRadiiChange: ((EBookSlideCornerRadii) -> Void)?
-    private var currentEdgeShadowIsLeftSide: Bool = false
+
+    internal var explicitCornerRadiiForEndcap: EBookSlideCornerRadii? {
+        if let explicitContainerCornerRadii {
+            return explicitContainerCornerRadii
+        }
+        return resolvedSheetCornerRadii.isZero ? nil : resolvedSheetCornerRadii
+    }
 
     var curtainImage: UIImage? { curtainImageView.image }
     var isCurtainHidden: Bool { curtainImageView.isHidden }
@@ -1078,9 +1179,9 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         overSheetView.isHidden = false
         edgeShadowView.isHidden = (kind == .rubberBand)
         edgeShadowView.alpha = 0
-        currentEdgeShadowIsLeftSide = (reading == .rtl)
+        edgeShadowView.setOpacityFactor(1)
         edgeShadowView.setSide(
-            isLeftSide: currentEdgeShadowIsLeftSide,
+            isLeftSide: reading == .rtl,
             isNearBlackPaper: isNearBlackPaper
         )
         let needsBoundsLayout = underSheetView.bounds.size != bounds.size
@@ -1337,13 +1438,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
             underSheetView.transform = .identity
             overSheetView.setOverlayAlphas(lift: 0, shade: 0)
             underSheetView.setOverlayAlphas(lift: 0, shade: 0)
-            edgeShadowView.setOpacityFactor(0)
-            if edgeShadowView.alpha != 0 {
-                edgeShadowView.alpha = 0
-            }
-            if !edgeShadowView.isHidden {
-                edgeShadowView.isHidden = true
-            }
+            edgeShadowView.hideForRest()
         } else {
             let pose = EBookSlideGeometry.slideGeometry(
                 value: progress,
@@ -1372,35 +1467,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
                     overSheetView.isHidden = shouldHideOver
                 }
             }
-            let shadow = EBookSlideGeometry.edgeShadowMetrics(
-                pose: pose,
-                turn: direction,
-                reading: reading,
-                width: width
-            )
-            if shadow.visible {
-                if edgeShadowView.isHidden {
-                    edgeShadowView.isHidden = false
-                }
-                if currentEdgeShadowIsLeftSide != shadow.isLeftSide {
-                    currentEdgeShadowIsLeftSide = shadow.isLeftSide
-                }
-                edgeShadowView.setSide(isLeftSide: shadow.isLeftSide)
-                let topSheetX = direction > 0 ? pose.currentX : pose.neighborX
-                edgeShadowView.transform = CGAffineTransform(translationX: topSheetX, y: 0)
-                if edgeShadowView.alpha != 1 {
-                    edgeShadowView.alpha = 1
-                }
-                edgeShadowView.setOpacityFactor(shadow.opacity)
-            } else {
-                edgeShadowView.setOpacityFactor(0)
-                if edgeShadowView.alpha != 0 {
-                    edgeShadowView.alpha = 0
-                }
-                if !edgeShadowView.isHidden {
-                    edgeShadowView.isHidden = true
-                }
-            }
+            edgeShadowView.applyPose(pose, turn: direction, reading: reading, width: width)
         }
         CATransaction.commit()
     }
@@ -1477,9 +1544,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         endCurl()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        edgeShadowView.setOpacityFactor(0)
-        edgeShadowView.alpha = 0
-        edgeShadowView.isHidden = true
+        edgeShadowView.hideForRest()
         offsetLiveUnderSheet(by: 0)
         if direction > 0 {
             overSheetView.configureLoadingSpinner(active: false)
@@ -1516,8 +1581,7 @@ internal final class SlideTransitionOverlayView: UIView, EBookSlideOverlayContro
         overSheetView.transform = .identity
         overSheetView.applyLabels(nil)
         overSheetView.configure(image: nil, paperColor: .clear, liftAlpha: 0, shadeAlpha: 0)
-        edgeShadowView.alpha = 0
-        edgeShadowView.isHidden = true
+        edgeShadowView.hideForRest()
         if curtainImageView.isHidden {
             isHidden = true
         }

@@ -371,7 +371,7 @@ final class EBookNativeSlideCoordinator {
         didSet {
 #if os(iOS)
             // Transfer ownership without publishing an idle frame during the endcap handoff.
-            if oldValue == nil, activeSession != nil, endcapChrome != nil {
+            if oldValue == nil, activeSession != nil, endcapState.isMoving {
                 clearEndcapChrome(reset: false)
             }
 #endif
@@ -489,49 +489,162 @@ final class EBookNativeSlideCoordinator {
     private var pendingForceStateSyncHarvest = false
     private var lastCoverLockedAt: CFTimeInterval = 0
 #if os(iOS)
-    private var endcapDocument: Double = 0
-    private var endcapSequence = -1
-    private var endcapChapterLabels: EBookSlideSheetLabels?
-    private var endcapChapterSnapshot: WebViewSnapshotPlatformImage?
-    private var lastSyncedSheetCornerRadii: EBookSlideCornerRadii?
-    private weak var lastSyncedSheetCornerRadiiWebView: EnhancedWKWebView?
-    private var lastSyncedSheetCornerRadiiDocument: Double?
-    private(set) var endcapChrome: EBookEndcapChromeView?
+    @MainActor
+    private struct SheetCornerRadiiSyncState {
+        private(set) var lastRadii: EBookSlideCornerRadii?
+        private(set) weak var lastWebView: EnhancedWKWebView?
+        private(set) var lastDocument: Double?
 
-    private func syncSheetCornerRadiiToWebView(
-        _ radii: EBookSlideCornerRadii,
-        in webView: EnhancedWKWebView? = nil,
-        force: Bool = false
-    ) {
-        guard let targetWebView = webView ?? host?.webView else { return }
-        if !force, lastSyncedSheetCornerRadii == radii, lastSyncedSheetCornerRadiiWebView === targetWebView {
-            return
+        mutating func reset() {
+            lastRadii = nil
+            lastWebView = nil
+            lastDocument = nil
         }
-        lastSyncedSheetCornerRadii = radii
-        lastSyncedSheetCornerRadiiWebView = targetWebView
-        let script = """
-        (() => {
-            const rootStyle = document.documentElement?.style;
-            if (!rootStyle) return;
-            rootStyle.setProperty('--mnb-sheet-corner-radius-tl', '\(max(0, radii.topLeft))px');
-            rootStyle.setProperty('--mnb-sheet-corner-radius-tr', '\(max(0, radii.topRight))px');
-            rootStyle.setProperty('--mnb-sheet-corner-radius-br', '\(max(0, radii.bottomRight))px');
-            rootStyle.setProperty('--mnb-sheet-corner-radius-bl', '\(max(0, radii.bottomLeft))px');
-        })();
-        """
-        targetWebView.evaluateJavaScript(script, completionHandler: nil)
+
+        @discardableResult
+        mutating func sync(
+            _ radii: EBookSlideCornerRadii,
+            in webView: EnhancedWKWebView,
+            document: Double? = nil,
+            force: Bool = false
+        ) -> Bool {
+            if !force,
+               lastRadii == radii,
+               lastWebView === webView,
+               (document == nil || lastDocument == document) {
+                return false
+            }
+            lastRadii = radii
+            lastWebView = webView
+            if let document {
+                lastDocument = document
+            }
+            let script = """
+            (() => {
+                const rootStyle = document.documentElement?.style;
+                if (!rootStyle) return;
+                rootStyle.setProperty('--mnb-sheet-corner-radius-tl', '\(max(0, radii.topLeft))px');
+                rootStyle.setProperty('--mnb-sheet-corner-radius-tr', '\(max(0, radii.topRight))px');
+                rootStyle.setProperty('--mnb-sheet-corner-radius-br', '\(max(0, radii.bottomRight))px');
+                rootStyle.setProperty('--mnb-sheet-corner-radius-bl', '\(max(0, radii.bottomLeft))px');
+            })();
+            """
+            webView.evaluateJavaScript(script, completionHandler: nil)
+            return true
+        }
+
+        @discardableResult
+        mutating func syncIfRelevant(
+            _ radii: EBookSlideCornerRadii,
+            in webView: EnhancedWKWebView,
+            document: Double? = nil,
+            force: Bool = false
+        ) -> Bool {
+            let hadNonZeroOnWebView = lastWebView === webView && lastRadii?.isZero == false
+            guard !radii.isZero || hadNonZeroOnWebView else {
+                if let document, lastWebView === webView {
+                    lastDocument = document
+                }
+                return false
+            }
+            return sync(radii, in: webView, document: document, force: force)
+        }
+    }
+
+    @MainActor
+    private struct EndcapSlideState {
+        private(set) var document: Double = 0
+        private(set) var sequence: Int = -1
+        var chapterLabels: EBookSlideSheetLabels?
+        var chapterSnapshot: WebViewSnapshotPlatformImage?
+        private(set) var chrome: EBookEndcapChromeView?
+
+        var isMoving: Bool { chrome != nil }
+
+        @discardableResult
+        mutating func clearChrome() -> Bool {
+            let wasMoving = chrome != nil
+            chrome?.removeFromSuperview()
+            chrome = nil
+            return wasMoving
+        }
+
+        @discardableResult
+        mutating func reset() -> Bool {
+            let wasMoving = clearChrome()
+            sequence = -1
+            document = 0
+            chapterLabels = nil
+            chapterSnapshot = nil
+            return wasMoving
+        }
+
+        mutating func invalidateSnapshot() {
+            chapterSnapshot = nil
+        }
+
+        mutating func beginDocumentIfNewer(_ newDocument: Double) -> (isNewer: Bool, wasMoving: Bool) {
+            guard newDocument > document else { return (false, false) }
+            let wasMoving = reset()
+            document = newDocument
+            return (true, wasMoving)
+        }
+
+        mutating func retireOnSettle(
+            sequence settledSeq: Int,
+            endcapVisible: Bool
+        ) -> (handled: Bool, wasMoving: Bool) {
+            guard settledSeq == sequence else { return (false, false) }
+            let wasMoving = clearChrome()
+            if !endcapVisible {
+                chapterLabels = nil
+                chapterSnapshot = nil
+            }
+            return (true, wasMoving)
+        }
+
+        mutating func installChrome(
+            _ overlay: EBookEndcapChromeView,
+            sequence newSequence: Int,
+            in container: UIView,
+            above webView: UIView
+        ) {
+            sequence = newSequence
+            chrome?.removeFromSuperview()
+            container.insertSubview(overlay, aboveSubview: webView)
+            chrome = overlay
+        }
+
+        mutating func retireMarkReadUndo() {
+            if chapterLabels?.markReadCanUnmark == true {
+                chapterLabels?.retireMarkReadUndo()
+            }
+            if var applied = chrome?.chapter.appliedLabels, applied.markReadCanUnmark {
+                applied.retireMarkReadUndo()
+                chrome?.chapter.applyLabels(applied)
+            }
+        }
+
+        func updateExplicitCornerRadii(_ radii: EBookSlideCornerRadii?) {
+            chrome?.setExplicitCornerRadii(radii)
+        }
+    }
+
+    private var endcapState = EndcapSlideState()
+    private var sheetCornerRadiiSync = SheetCornerRadiiSyncState()
+    internal var endcapChrome: EBookEndcapChromeView? { endcapState.chrome }
+    internal var lastSyncedSheetCornerRadiiForTesting: EBookSlideCornerRadii? { sheetCornerRadiiSync.lastRadii }
+
+    private func handleResolvedCornerRadiiChanged(_ radii: EBookSlideCornerRadii) {
+        if let overlay = overlayView as? SlideTransitionOverlayView {
+            endcapState.updateExplicitCornerRadii(overlay.explicitCornerRadiiForEndcap)
+        }
+        guard let targetWebView = host?.webView else { return }
+        sheetCornerRadiiSync.sync(radii, in: targetWebView)
     }
 
     private func clearEndcapChrome(reset: Bool) {
-        let wasMoving = endcapChrome != nil
-        endcapChrome?.removeFromSuperview()
-        endcapChrome = nil
-        if reset {
-            endcapSequence = -1
-            endcapDocument = 0
-            endcapChapterLabels = nil
-            endcapChapterSnapshot = nil
-        }
+        let wasMoving = reset ? endcapState.reset() : endcapState.clearChrome()
         if wasMoving && activeSession == nil { setSlideTransitionActivePublished(false) }
     }
 
@@ -547,19 +660,22 @@ final class EBookNativeSlideCoordinator {
                 context: knownState?.context,
                 requiredNavHidden: knownState?.liveNavHidden,
                 requiredTrackingSignature: knownState?.trackingSignature,
-                fallbackToCurtainImage: true,
+                fallbackToCurtainImage: false,
                 webView: webView
             )
             if resolution.isExactMatch, let image = resolution.image {
-                endcapChapterSnapshot = image
+                endcapState.chapterSnapshot = image
                 return (image, nil)
             }
+            if !overlayView.isCurtainHidden, let curtainImage = overlayView.curtainImage {
+                endcapState.chapterSnapshot = curtainImage
+                return (curtainImage, nil)
+            }
+            // Reject stale ring-buffer snapshots (mismatched navHidden or trackingSignature)
+            // and clear any older cached snapshot so we fall back cleanly to live WebView.
+            endcapState.invalidateSnapshot()
             if abs(chapterX) <= 0.5, let fallbackView = resolution.fallbackView as? UIView {
                 return (nil, fallbackView)
-            }
-            if let image = resolution.image {
-                endcapChapterSnapshot = image
-                return (image, nil)
             }
             return (nil, nil)
         }
@@ -569,58 +685,72 @@ final class EBookNativeSlideCoordinator {
            let entry = ringBuffer.matchingEntry(forPage: page, context: context),
            (knownState?.liveNavHidden == nil || knownState?.liveNavHidden == entry.key.capturedNavHidden),
            (knownState?.trackingSignature == nil || knownState?.trackingSignature == entry.key.trackingSignature) {
-            endcapChapterSnapshot = entry.image
+            endcapState.chapterSnapshot = entry.image
             return (entry.image, nil)
         }
-        return (endcapChapterSnapshot, nil)
+        return (endcapState.chapterSnapshot, nil)
     }
 
     private func handleEndcapSlide(_ body: [String: Any], in webView: EnhancedWKWebView) {
         guard webView === host?.webView,
               let document = (body["documentStartedAtMs"] as? NSNumber)?.doubleValue,
-              document.isFinite, document >= endcapDocument,
+              document.isFinite, document >= endcapState.document,
               let sequence = (body["seq"] as? NSNumber)?.intValue,
               let package = body["packageURL"] as? String,
               knownState == nil || knownState?.context.packageURL == package else { return }
-        if document > endcapDocument {
-            clearEndcapChrome(reset: true)
-            endcapDocument = document
-            if let overlay = overlayView as? SlideTransitionOverlayView,
-               !overlay.resolvedSheetCornerRadii.isZero,
-               lastSyncedSheetCornerRadiiDocument != document {
-                syncSheetCornerRadiiToWebView(overlay.resolvedSheetCornerRadii, in: webView, force: true)
-                lastSyncedSheetCornerRadiiDocument = document
+        let docTransition = endcapState.beginDocumentIfNewer(document)
+        if docTransition.isNewer {
+            if docTransition.wasMoving && activeSession == nil {
+                setSlideTransitionActivePublished(false)
+            }
+            if let overlay = overlayView as? SlideTransitionOverlayView {
+                let needsForce = sheetCornerRadiiSync.lastDocument != document
+                    || sheetCornerRadiiSync.lastWebView !== webView
+                sheetCornerRadiiSync.syncIfRelevant(
+                    overlay.resolvedSheetCornerRadii,
+                    in: webView,
+                    document: document,
+                    force: needsForce
+                )
             }
         }
         if body["phase"] as? String == "settled" {
-            guard sequence == endcapSequence else { return }
-            clearEndcapChrome(reset: false)
-            if body["endcapVisible"] as? Bool != true {
-                endcapChapterLabels = nil
-                endcapChapterSnapshot = nil
+            let result = endcapState.retireOnSettle(
+                sequence: sequence,
+                endcapVisible: body["endcapVisible"] as? Bool == true
+            )
+            if result.handled && result.wasMoving && activeSession == nil {
+                setSlideTransitionActivePublished(false)
             }
             return
         }
         guard activeSession == nil, body["phase"] as? String == "moving",
-              sequence > endcapSequence || (sequence == endcapSequence && endcapChrome != nil),
+              sequence > endcapState.sequence || (sequence == endcapState.sequence && endcapState.isMoving),
               let chapterX = (body["chapterOffsetX"] as? NSNumber)?.doubleValue, chapterX.isFinite,
               let endcapX = (body["endcapOffsetX"] as? NSNumber)?.doubleValue, endcapX.isFinite,
               let container = webView.superview else { return }
         let direction = body["direction"] as? Int ?? 1
         let reading = (body["reading"] as? String).flatMap(EBookSlideReadingDirection.init(rawValue:))
         let progress = (body["progress"] as? NSNumber)?.doubleValue
-        if sequence > endcapSequence {
+        if sequence > endcapState.sequence {
             guard let chrome = host?.slideChromeLabels else { return }
             let page = knownState?.pageIndex ?? 1
-            if direction == 1 || endcapChapterLabels == nil {
-                endcapChapterLabels = chrome.resolvedLabels(
+            if direction == 1 || endcapState.chapterLabels == nil {
+                let cachedRead = cachedPageReadState(
+                    forPage: page,
+                    context: knownState?.context,
+                    trackingSignature: knownState?.trackingSignature
+                )
+                endcapState.chapterLabels = chrome.resolvedLabels(
                     forPage: page, sourcePage: page, sectionIndex: knownState?.context.sectionIndex ?? 0,
                     totalSectionPages: knownState?.context.totalPages ?? 3, hasNextSection: false,
                     navHidden: knownState?.liveNavHidden ?? !chrome.showsTopLabels,
-                    kind: .sameSection, isCurrentSheet: true
+                    kind: .sameSection, isCurrentSheet: true,
+                    pageIsReadOverride: cachedRead?.isRead,
+                    pageCanUnmarkOverride: cachedRead?.canUnmark
                 )
             }
-            guard let labels = endcapChapterLabels else { return }
+            guard let labels = endcapState.chapterLabels else { return }
             let themeBackground = (body["themeBackground"] as? String).flatMap { $0.isEmpty ? nil : $0 }
                 ?? knownState?.themeBackground
             let paper = resolvePaperStyle(themeBackground: themeBackground, webView: webView)
@@ -630,11 +760,7 @@ final class EBookNativeSlideCoordinator {
                 page: page,
                 in: webView
             )
-            let explicitRadii: EBookSlideCornerRadii? = (overlayView as? SlideTransitionOverlayView)
-                .map(\.resolvedSheetCornerRadii)
-                .flatMap { $0.isZero ? nil : $0 }
-            endcapSequence = sequence
-            endcapChrome?.removeFromSuperview()
+            let explicitRadii = (overlayView as? SlideTransitionOverlayView)?.explicitCornerRadiiForEndcap
             let overlay = EBookEndcapChromeView(
                 frame: webView.frame,
                 labels: labels,
@@ -644,11 +770,12 @@ final class EBookNativeSlideCoordinator {
                 isNearBlackPaper: paper.isNearBlack,
                 explicitCornerRadii: explicitRadii
             )
-            container.insertSubview(overlay, aboveSubview: webView)
-            endcapChrome = overlay
+            endcapState.installChrome(overlay, sequence: sequence, in: container, above: webView)
             setSlideTransitionActivePublished(true)
+        } else if let overlay = endcapState.chrome, overlay.frame != webView.frame {
+            overlay.frame = webView.frame
         }
-        endcapChrome?.move(
+        endcapState.chrome?.move(
             chapterX: CGFloat(chapterX),
             endcapX: CGFloat(endcapX),
             shade: CGFloat((body["endcapShade"] as? NSNumber)?.doubleValue ?? 0),
@@ -932,7 +1059,7 @@ final class EBookNativeSlideCoordinator {
         self.notificationCenter = .default
         if let overlay = overlayView as? SlideTransitionOverlayView {
             overlay.onResolvedCornerRadiiChange = { [weak self] radii in
-                self?.syncSheetCornerRadiiToWebView(radii)
+                self?.handleResolvedCornerRadiiChanged(radii)
             }
             overlay.curlTouch = touchTracker
             notificationTokens.append(notificationCenter.addObserver(
@@ -1321,9 +1448,7 @@ final class EBookNativeSlideCoordinator {
         pendingHighlightTransition = nil
 #if os(iOS)
         clearEndcapChrome(reset: true)
-        lastSyncedSheetCornerRadii = nil
-        lastSyncedSheetCornerRadiiWebView = nil
-        lastSyncedSheetCornerRadiiDocument = nil
+        sheetCornerRadiiSync.reset()
 #endif
         cancelChapterPreparation()
         stopDisplayLink()
@@ -1399,7 +1524,7 @@ final class EBookNativeSlideCoordinator {
         Self.trace("invalidate reason=\(reason) resched=\(rescheduleHarvest) active=\(activeSession != nil) inFlight=\(inFlightJSCommitTask != nil) cached=[\(ringBuffer.cachedPagesSummaryForTrace)]")
 #if os(iOS)
         if !preserveEndcapSnapshot {
-            endcapChapterSnapshot = nil
+            endcapState.invalidateSnapshot()
         }
         if reason == "close" || reason == "destroy" {
             lastConsumedNativeTouchStartEpochMs = 0
@@ -1621,6 +1746,9 @@ final class EBookNativeSlideCoordinator {
         if pageUndoSequence != 0 {
             chromeLabelsAnchor?.chrome.retireMarkReadUndo()
             overlayView.retireMarkReadUndoAppearance()
+#if os(iOS)
+            endcapState.retireMarkReadUndo()
+#endif
         }
         pageReads.setUndoSequence(sequence)
     }
@@ -1641,12 +1769,15 @@ final class EBookNativeSlideCoordinator {
         }
         let packageURL = (body["packageURL"] as? String) ?? ""
 #if os(iOS)
-        if let overlay = overlayView as? SlideTransitionOverlayView,
-           !overlay.resolvedSheetCornerRadii.isZero,
-           knownState == nil
-               || knownState?.context.packageURL != packageURL
-               || lastSyncedSheetCornerRadiiWebView !== webView {
-            syncSheetCornerRadiiToWebView(overlay.resolvedSheetCornerRadii, in: webView, force: true)
+        if let overlay = overlayView as? SlideTransitionOverlayView {
+            let needsForce = knownState == nil
+                || knownState?.context.packageURL != packageURL
+                || sheetCornerRadiiSync.lastWebView !== webView
+            sheetCornerRadiiSync.syncIfRelevant(
+                overlay.resolvedSheetCornerRadii,
+                in: webView,
+                force: needsForce
+            )
         }
 #endif
         let sectionIndex = (body["sectionIndex"] as? NSNumber)?.intValue ?? 0
