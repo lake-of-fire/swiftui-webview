@@ -282,6 +282,89 @@ enum PendingRequestLoadDisposition: Equatable {
 }
 
 public class EnhancedWKWebView: WKWebView {
+    public struct StartupPreloadState {
+        public enum Phase: Equatable {
+            case pending
+            case committed
+            case finished
+            case failed
+        }
+
+        public let url: URL
+        public weak var navigation: WKNavigation?
+        public var phase: Phase
+
+        public var didCommit: Bool { phase == .committed || phase == .finished }
+        public var didFinish: Bool { phase == .finished }
+        public var didFail: Bool { phase == .failed }
+    }
+
+    public private(set) var startupPreload: StartupPreloadState?
+
+    public func beginStartupPreload(url: URL, navigation: WKNavigation?) {
+        startupPreload = StartupPreloadState(
+            url: url,
+            navigation: navigation,
+            phase: .pending
+        )
+    }
+
+    @discardableResult
+    public func recordStartupPreloadCommit(_ navigation: WKNavigation?) -> Bool {
+        guard var state = startupPreload,
+              let expectedNavigation = state.navigation,
+              let navigation,
+              navigation === expectedNavigation else {
+            return false
+        }
+        if state.phase == .pending {
+            state.phase = .committed
+            startupPreload = state
+        }
+        return true
+    }
+
+    @discardableResult
+    public func recordStartupPreloadFinish(_ navigation: WKNavigation?) -> Bool {
+        guard var state = startupPreload,
+              let expectedNavigation = state.navigation,
+              let navigation,
+              navigation === expectedNavigation else {
+            return false
+        }
+        if state.phase != .failed {
+            state.phase = .finished
+            startupPreload = state
+        }
+        return true
+    }
+
+    @discardableResult
+    public func recordStartupPreloadFailure(_ navigation: WKNavigation?) -> Bool {
+        guard var state = startupPreload else {
+            return false
+        }
+        if let navigation {
+            guard let expectedNavigation = state.navigation,
+                  navigation === expectedNavigation else {
+                return false
+            }
+        }
+        state.phase = .failed
+        startupPreload = state
+        return true
+    }
+
+    public func clearStartupPreload() {
+        startupPreload = nil
+    }
+
+    internal func takeStartupPreload() -> StartupPreloadState? {
+        defer { startupPreload = nil }
+        return startupPreload
+    }
+
+    var didIssueInitialNavigation = false
     var persistedUserScriptsSignature: String?
     var persistedAppliedContentRules: String?
     var persistedContentRulesApplicationGeneration: UInt64 = 0

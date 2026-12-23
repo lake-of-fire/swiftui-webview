@@ -32,6 +32,13 @@ public class WebViewCoordinator: NSObject {
     // Existence of the displayed committed document is independent from its
     // temporarily suspended callback admission during provisional navigation.
     private var hasCommittedDocument = false
+    private struct PendingStartupPreloadReconciliation {
+        weak var webView: EnhancedWKWebView?
+        weak var navigation: WKNavigation?
+        let didFinish: Bool
+        let expectedLoadGeneration: Int
+    }
+    private var pendingStartupPreloadReconciliation: PendingStartupPreloadReconciliation?
     private var pendingDocumentCallbackTasks = [UUID: WebViewPendingDocumentCallbackTask]()
     private var webViewBindingGeneration: UInt64 = 0
     private var paginationStateGeneration: UInt64 = 0
@@ -2150,8 +2157,18 @@ extension WebViewCoordinator: WKNavigationDelegate {
 
     @MainActor
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if let enhanced = webView as? EnhancedWKWebView,
+           enhanced.recordStartupPreloadFinish(navigation) {
+            return
+        }
         guard ownsWebView(webView),
               !navigator.isRetiredIssuedStagingNavigation(navigation, in: webView) else { return }
+        if let enhanced = webView as? EnhancedWKWebView {
+            flushPendingStartupPreloadReconciliationIfNeeded(
+                inlineBeforeFinishFor: navigation,
+                webView: enhanced
+            )
+        }
         let navigationDisposition = (webView as? EnhancedWKWebView)?
             .handleNavigationFinished(navigation) ?? .unknown
         if navigationDisposition == .stale {
@@ -2311,8 +2328,13 @@ extension WebViewCoordinator: WKNavigationDelegate {
 
     @MainActor
     public func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if let enhanced = webView as? EnhancedWKWebView,
+           enhanced.recordStartupPreloadFailure(navigation) {
+            return
+        }
         guard ownsWebView(webView),
               !navigator.isRetiredIssuedStagingNavigation(navigation, in: webView) else { return }
+        clearPendingStartupPreloadReconciliationIfNeeded(for: webView, navigation: navigation)
         let navigationDisposition = (webView as? EnhancedWKWebView)?
             .handleNavigationFailed(navigation) ?? .unknown
         if navigationDisposition == .stale {
@@ -2381,7 +2403,12 @@ extension WebViewCoordinator: WKNavigationDelegate {
     
     @MainActor
     public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        if let enhanced = webView as? EnhancedWKWebView,
+           enhanced.recordStartupPreloadFailure(nil) {
+            return
+        }
         guard ownsWebView(webView) else { return }
+        clearPendingStartupPreloadReconciliationIfNeeded(for: webView)
         navigator.retireIssuedNavigationForTerminatedWebView(webView)
 #if os(iOS)
         hostLayoutController?.invalidateEBookSlideController(reason: "webContentProcessTerminated")
@@ -2406,8 +2433,13 @@ extension WebViewCoordinator: WKNavigationDelegate {
     
     @MainActor
     public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        if let enhanced = webView as? EnhancedWKWebView,
+           enhanced.recordStartupPreloadFailure(navigation) {
+            return
+        }
         guard ownsWebView(webView),
               !navigator.isRetiredIssuedStagingNavigation(navigation, in: webView) else { return }
+        clearPendingStartupPreloadReconciliationIfNeeded(for: webView, navigation: navigation)
         let navigationDisposition = (webView as? EnhancedWKWebView)?
             .handleNavigationFailed(navigation) ?? .unknown
         if navigationDisposition == .stale {
@@ -2454,7 +2486,81 @@ extension WebViewCoordinator: WKNavigationDelegate {
     }
 
     @MainActor
+    private func clearPendingStartupPreloadReconciliationIfNeeded(
+        for webView: WKWebView,
+        navigation: WKNavigation? = nil
+    ) {
+        guard let pending = pendingStartupPreloadReconciliation,
+              pending.webView === webView,
+              navigation == nil || pending.navigation == nil || pending.navigation === navigation else {
+            return
+        }
+        pendingStartupPreloadReconciliation = nil
+    }
+
+    @MainActor
+    func scheduleStartupPreloadReconciliation(
+        webView: EnhancedWKWebView,
+        navigation: WKNavigation?,
+        didFinish: Bool,
+        expectedLoadGeneration: Int
+    ) {
+        pendingStartupPreloadReconciliation = PendingStartupPreloadReconciliation(
+            webView: webView,
+            navigation: navigation,
+            didFinish: didFinish,
+            expectedLoadGeneration: expectedLoadGeneration
+        )
+        DispatchQueue.main.async { [weak self] in
+            self?.flushPendingStartupPreloadReconciliationIfNeeded()
+        }
+    }
+
+    @MainActor
+    private func flushPendingStartupPreloadReconciliationIfNeeded(
+        inlineBeforeFinishFor finishedNavigation: WKNavigation? = nil,
+        webView finishedWebView: EnhancedWKWebView? = nil
+    ) {
+        guard let pending = pendingStartupPreloadReconciliation else { return }
+        if let finishedNavigation {
+            guard pending.webView === finishedWebView else { return }
+            guard let pendingNavigation = pending.navigation else {
+                pendingStartupPreloadReconciliation = nil
+                return
+            }
+            guard pendingNavigation === finishedNavigation else {
+                return
+            }
+        }
+        pendingStartupPreloadReconciliation = nil
+        guard let webView = pending.webView,
+              ownsWebView(webView),
+              !hasCommittedDocument,
+              navigator.pendingRequestLoadGeneration == pending.expectedLoadGeneration else {
+            return
+        }
+#if DEBUG
+        if ProcessInfo.processInfo.environment["MANABI_COLD_TRACE"] == "1" {
+            let uptime = String(format: "%.3f", ProcessInfo.processInfo.systemUptime)
+            NSLog("%@", "[COLD-PERF] t=\(uptime) webview.startupPreload.reconcile finished=\(pending.didFinish)")
+        }
+#endif
+        self.webView(webView, didCommit: pending.navigation)
+        if finishedNavigation == nil && pending.didFinish {
+            self.webView(webView, didFinish: pending.navigation)
+        }
+        webView.evaluateJavaScript(
+            "window.manabiRetryEbookViewerInitializedIfNeeded && window.manabiRetryEbookViewerInitializedIfNeeded()",
+            completionHandler: nil
+        )
+    }
+
+    @MainActor
     public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        if let enhanced = webView as? EnhancedWKWebView,
+           enhanced.recordStartupPreloadCommit(navigation) {
+            return
+        }
         guard !navigator.isRetiredIssuedStagingNavigation(navigation, in: webView) else { return }
         // A replacement binding remains pending until its first committed
         // document. The commit callback is that ownership boundary; claim it
