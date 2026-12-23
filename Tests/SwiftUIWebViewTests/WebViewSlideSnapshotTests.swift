@@ -7186,6 +7186,193 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         XCTAssertEqual(coordinator.endcapChrome?.chapter.appliedLabels?.markReadIsRead, false)
     }
 
+#if DEBUG
+    @MainActor
+    func testEndcapPaperColorFallbackNativeSheetSuppressionAndIdleSlideFence() {
+        let host = MockSlideHost()
+        host.enablesImmediateNativeIdleTouchSlide = true
+        let container = UIView(frame: host.webView.frame)
+        container.addSubview(host.webView)
+        let overlayView = SlideTransitionOverlayView(frame: container.bounds)
+        let snapshotImage = makeTestImage(color: .white)
+        overlayView.showCurtain(snapshotImage)
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(
+            host: host,
+            overlayView: overlayView,
+            touchTracker: tracker
+        )
+        defer { coordinator.teardown() }
+
+        let packageURL = "ebook://endcap-paper-and-fence"
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": true,
+            "packageURL": packageURL,
+            "sectionIndex": 0,
+            "pageIndex": 10,
+            "totalPages": 12,
+            "liveNavHidden": false,
+            "presentationSignature": "dark-gray",
+            "trackingSignature": "sig-1",
+            "themeBackground": "",
+            "reading": "ltr",
+            "hasPrevSection": false,
+            "hasNextSection": false,
+        ], webView: host.webView)
+        host.slideChromeLabels = EBookSlideChromeLabels(
+            bookTitleLabel: "Book", pagesLeftLabel: "",
+            showsTopLabels: true, showsPagesLeft: false, allowsTopLabelsWhenNavVisible: true,
+            usesPhoneTopLayout: true, bottomPercentText: "100%", currentPageNumber: 10,
+            totalBookPages: 10, topInset: 59, bottomPadding: 73, showsMarkReadButton: true
+        )
+
+        // 1. When themeBackground is nil/empty, resolvePaperStyle uses live webView underPageBackgroundColor
+        //    (e.g., Dark Gray #313234 keeps drop shadow active instead of falling back to pure-black systemBackground).
+        let darkGray = UIColor(red: 49.0 / 255.0, green: 50.0 / 255.0, blue: 52.0 / 255.0, alpha: 1)
+        host.webView.underPageBackgroundColor = darkGray
+        var motion: [String: Any] = [
+            "action": "endcapSlide",
+            "documentStartedAtMs": 60,
+            "seq": 1,
+            "direction": 1,
+            "reading": "ltr",
+            "progress": 0.4,
+            "packageURL": packageURL,
+            "phase": "moving",
+            "chapterOffsetX": -156.0,
+            "endcapOffsetX": 82.0,
+            "endcapShade": 0.18,
+            "themeBackground": NSNull(),
+        ]
+        coordinator.handleMessage(motion, webView: host.webView)
+        guard let chrome = coordinator.endcapChrome else {
+            return XCTFail("Expected active endcap chrome")
+        }
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        XCTAssertTrue(chrome.chapter.paperView.backgroundColor?.getRed(&r, green: &g, blue: &b, alpha: &a) == true)
+        XCTAssertEqual(r, 49.0 / 255.0, accuracy: 0.01)
+        XCTAssertEqual(g, 50.0 / 255.0, accuracy: 0.01)
+        XCTAssertEqual(b, 52.0 / 255.0, accuracy: 0.01)
+        XCTAssertGreaterThan(chrome.edgeShadowView.layer.shadowOpacity, 0)
+
+        // 2. Opaque native endcap sheet suppresses CSS backdrop hairline and fences idle touch slides & taps.
+        XCTAssertTrue(host.slideWebView.evaluatedJavaScripts.contains { $0.contains("mnbNativeEndcapSheet = '1'") })
+        XCTAssertTrue(coordinator.shouldSuppressUnhandledTap)
+        XCTAssertFalse(coordinator.canStartNativeIdleSlideNow())
+
+        // 3. Settling onto endcap clears the CSS suppression flag; reverse slide preserves cached themeBackground
+        //    across stateReady(enabled: false, reason: "book-endcap") even when webView color changes.
+        let beige = UIColor(red: 247.0 / 255.0, green: 240.0 / 255.0, blue: 216.0 / 255.0, alpha: 1)
+        motion["phase"] = "settled"
+        motion["endcapVisible"] = true
+        coordinator.handleMessage(motion, webView: host.webView)
+        XCTAssertTrue(host.slideWebView.evaluatedJavaScripts.last?.contains("delete document.documentElement?.dataset?.mnbNativeEndcapSheet") == true)
+        XCTAssertFalse(coordinator.shouldSuppressUnhandledTap)
+
+        // Verify Beige fallback when themeBackground is nil.
+        host.webView.underPageBackgroundColor = beige
+        coordinator.handleMessage(["action": "stateReady", "enabled": false, "reason": "book-endcap"], webView: host.webView)
+        motion["seq"] = 2
+        motion["direction"] = -1
+        motion["progress"] = 0.5
+        motion["phase"] = "moving"
+        motion["chapterOffsetX"] = -195.0
+        coordinator.handleMessage(motion, webView: host.webView)
+        XCTAssertTrue(coordinator.endcapChrome?.chapter.paperView.backgroundColor?.getRed(&r, green: &g, blue: &b, alpha: &a) == true)
+        XCTAssertEqual(r, 247.0 / 255.0, accuracy: 0.01)
+        XCTAssertEqual(g, 240.0 / 255.0, accuracy: 0.01)
+        XCTAssertEqual(b, 216.0 / 255.0, accuracy: 0.01)
+        XCTAssertTrue(coordinator.shouldSuppressUnhandledTap)
+
+        // Parked reverse handoff at chapterX == 0, progress == 1 releases the active-slide fence so
+        // the user can immediately swipe backward off the last real page.
+        motion["progress"] = 1.0
+        motion["chapterOffsetX"] = 0.0
+        coordinator.handleMessage(motion, webView: host.webView)
+        XCTAssertFalse(coordinator.shouldSuppressUnhandledTap)
+
+        // Re-enter active forward motion and verify didEnterBackground clears stale chrome and publishes false.
+        motion["phase"] = "settled"
+        motion["endcapVisible"] = false
+        coordinator.handleMessage(motion, webView: host.webView)
+        motion["seq"] = 3
+        motion["direction"] = 1
+        motion["progress"] = 0.35
+        motion["phase"] = "moving"
+        motion["chapterOffsetX"] = -136.5
+        coordinator.handleMessage(motion, webView: host.webView)
+        XCTAssertNotNil(coordinator.endcapChrome)
+        XCTAssertEqual(host.slideTransitionActiveEvents.last, true)
+        coordinator.invalidateAndPurge(reason: "didEnterBackground", rescheduleHarvest: false)
+        XCTAssertNil(coordinator.endcapChrome)
+        XCTAssertEqual(host.slideTransitionActiveEvents.last, false)
+        XCTAssertFalse(coordinator.shouldSuppressUnhandledTap)
+    }
+#endif
+
+    @MainActor
+    func testEndcapChromeFallbackSnapshotResizeAndLTRRTLMovePoses() {
+        let initialFrame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        let labels = EBookSlideSheetLabels(
+            topPrimaryText: "Book",
+            bottomPercentText: "100%",
+            topInset: 59,
+            bottomPadding: 24,
+            showsMarkReadButton: true
+        )
+        let fallbackSnapshot = UIView(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+        let chrome = EBookEndcapChromeView(
+            frame: initialFrame,
+            labels: labels,
+            chapterImage: nil,
+            chapterFallbackView: fallbackSnapshot,
+            paperColor: .white,
+            isNearBlackPaper: false,
+            explicitCornerRadii: EBookSlideCornerRadii(topLeft: 55, topRight: 55, bottomLeft: 55, bottomRight: 55)
+        )
+        XCTAssertTrue(chrome.hasOpaqueChapterSheet)
+        XCTAssertEqual(chrome.chapter.attachedFallbackSnapshot?.frame, initialFrame)
+
+        // Resizing EBookEndcapChromeView updates attachedFallbackSnapshot frame via layoutSubviews.
+        let resizedFrame = CGRect(x: 0, y: 0, width: 500, height: 900)
+        chrome.frame = resizedFrame
+        chrome.layoutIfNeeded()
+        chrome.chapter.layoutIfNeeded()
+        XCTAssertEqual(chrome.chapter.attachedFallbackSnapshot?.frame, resizedFrame)
+
+        // Verify LTR and RTL forward/reverse move poses at progress 0, 0.5, and 1.
+        for reading in [EBookSlideReadingDirection.ltr, .rtl] {
+            let sign: CGFloat = reading == .rtl ? 1 : -1
+            // Forward progress 0 -> rest (hidden shadow, hidden exposed)
+            chrome.move(chapterX: 0, endcapX: -sign * 175, shade: 0.35, progress: 0, direction: 1, reading: reading)
+            XCTAssertTrue(chrome.exposed.isHidden)
+            XCTAssertTrue(chrome.edgeShadowView.isHidden)
+            // Forward progress 0.5 -> moving (visible shadow on leading/trailing edge)
+            chrome.move(chapterX: sign * 250, endcapX: -sign * 87.5, shade: 0.175, progress: 0.5, direction: 1, reading: reading)
+            XCTAssertFalse(chrome.exposed.isHidden)
+            XCTAssertFalse(chrome.edgeShadowView.isHidden)
+            XCTAssertEqual(chrome.chapter.frame.minX, sign * 250, accuracy: 0.5)
+            XCTAssertEqual(chrome.edgeShadowView.frame.minX, sign * 250, accuracy: 0.5)
+            // Forward progress 1 -> settled on endcap (hidden shadow, visible exposed)
+            chrome.move(chapterX: sign * 500, endcapX: 0, shade: 0, progress: 1, direction: 1, reading: reading)
+            XCTAssertFalse(chrome.exposed.isHidden)
+            XCTAssertTrue(chrome.edgeShadowView.isHidden)
+            // Reverse progress 0 -> starting off-screen (hidden shadow, visible exposed)
+            chrome.move(chapterX: sign * 500, endcapX: 0, shade: 0, progress: 0, direction: -1, reading: reading)
+            XCTAssertFalse(chrome.exposed.isHidden)
+            XCTAssertTrue(chrome.edgeShadowView.isHidden)
+            // Reverse progress 0.5 -> sliding back in (visible shadow)
+            chrome.move(chapterX: sign * 250, endcapX: -sign * 87.5, shade: 0.175, progress: 0.5, direction: -1, reading: reading)
+            XCTAssertFalse(chrome.exposed.isHidden)
+            XCTAssertFalse(chrome.edgeShadowView.isHidden)
+            // Reverse progress 1 -> settled back on chapter (hidden shadow, hidden exposed)
+            chrome.move(chapterX: 0, endcapX: -sign * 175, shade: 0.35, progress: 1, direction: -1, reading: reading)
+            XCTAssertTrue(chrome.exposed.isHidden)
+            XCTAssertTrue(chrome.edgeShadowView.isHidden)
+        }
+    }
+
     @MainActor
     func testMarkReadFeedbackStaysFullSizeUntilUndoExpires() {
         for hidden in [false, true] {

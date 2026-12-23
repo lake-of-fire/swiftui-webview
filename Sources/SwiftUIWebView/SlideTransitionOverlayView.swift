@@ -17,6 +17,38 @@ internal extension UIColor {
         return UIColor(red: CGFloat(rgba.r), green: CGFloat(rgba.g), blue: CGFloat(rgba.b), alpha: 1)
     }
 
+    func manabiResolvedOpaqueSlideRGBA(traitCollection: UITraitCollection) -> EBookSlideRGBA? {
+        let resolved = resolvedColor(with: traitCollection)
+        if let components = resolved.cgColor.components,
+           resolved.cgColor.colorSpace?.name == CGColorSpace.displayP3,
+           components.count >= 4 {
+            let alpha = Double(components[3])
+            guard alpha > 0.01 else { return nil }
+            return EBookSlideRGBA(
+                r: Double(components[0]),
+                g: Double(components[1]),
+                b: Double(components[2]),
+                a: 1,
+                isDisplayP3: true
+            )
+        }
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        if resolved.getRed(&r, green: &g, blue: &b, alpha: &a) {
+            guard a > 0.01 else { return nil }
+            return EBookSlideRGBA(r: Double(r), g: Double(g), b: Double(b), a: 1)
+        }
+        var white: CGFloat = 0
+        if resolved.getWhite(&white, alpha: &a) {
+            guard a > 0.01 else { return nil }
+            let w = Double(white)
+            return EBookSlideRGBA(r: w, g: w, b: w, a: 1)
+        }
+        return nil
+    }
+
     func manabiResolvedPaperLuma(traitCollection: UITraitCollection) -> Double {
         let resolved = resolvedColor(with: traitCollection)
         var r: CGFloat = 0
@@ -486,7 +518,6 @@ final class EBookEndcapChromeView: UIView {
         edgeShadowView.hideForRest()
 
         if hasOpaqueChapterSheet {
-            chapter.setTransparentForLiveWebView(false)
             chapter.configure(
                 image: chapterImage,
                 fallbackView: chapterFallbackView,

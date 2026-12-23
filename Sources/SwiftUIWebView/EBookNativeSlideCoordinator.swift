@@ -557,15 +557,49 @@ final class EBookNativeSlideCoordinator {
         private(set) var sequence: Int = -1
         var chapterLabels: EBookSlideSheetLabels?
         var chapterSnapshot: WebViewSnapshotPlatformImage?
+        var themeBackground: String?
         private(set) var chrome: EBookEndcapChromeView?
+        private(set) var isActivelySliding: Bool = false
+        private weak var nativeSheetSuppressedWebView: EnhancedWKWebView?
 
         var isMoving: Bool { chrome != nil }
+
+        private mutating func setNativeEndcapSheetSuppressed(
+            _ suppressed: Bool,
+            in webView: EnhancedWKWebView?
+        ) {
+            if suppressed, let webView {
+                if let previous = nativeSheetSuppressedWebView, previous !== webView {
+                    previous.evaluateJavaScript(
+                        "delete document.documentElement?.dataset?.mnbNativeEndcapSheet;",
+                        completionHandler: nil
+                    )
+                }
+                if nativeSheetSuppressedWebView !== webView {
+                    nativeSheetSuppressedWebView = webView
+                    webView.evaluateJavaScript(
+                        "if (document.documentElement) { document.documentElement.dataset.mnbNativeEndcapSheet = '1'; }",
+                        completionHandler: nil
+                    )
+                }
+                return
+            }
+            if let previous = nativeSheetSuppressedWebView {
+                nativeSheetSuppressedWebView = nil
+                previous.evaluateJavaScript(
+                    "delete document.documentElement?.dataset?.mnbNativeEndcapSheet;",
+                    completionHandler: nil
+                )
+            }
+        }
 
         @discardableResult
         mutating func clearChrome() -> Bool {
             let wasMoving = chrome != nil
             chrome?.removeFromSuperview()
             chrome = nil
+            isActivelySliding = false
+            setNativeEndcapSheetSuppressed(false, in: nil)
             return wasMoving
         }
 
@@ -576,11 +610,13 @@ final class EBookNativeSlideCoordinator {
             document = 0
             chapterLabels = nil
             chapterSnapshot = nil
+            themeBackground = nil
             return wasMoving
         }
 
         mutating func invalidateSnapshot() {
             chapterSnapshot = nil
+            themeBackground = nil
         }
 
         mutating func beginDocumentIfNewer(_ newDocument: Double) -> (isNewer: Bool, wasMoving: Bool) {
@@ -599,6 +635,7 @@ final class EBookNativeSlideCoordinator {
             if !endcapVisible {
                 chapterLabels = nil
                 chapterSnapshot = nil
+                themeBackground = nil
             }
             return (true, wasMoving)
         }
@@ -607,12 +644,27 @@ final class EBookNativeSlideCoordinator {
             _ overlay: EBookEndcapChromeView,
             sequence newSequence: Int,
             in container: UIView,
-            above webView: UIView
+            above webView: EnhancedWKWebView
         ) {
             sequence = newSequence
             chrome?.removeFromSuperview()
             container.insertSubview(overlay, aboveSubview: webView)
             chrome = overlay
+            isActivelySliding = true
+            setNativeEndcapSheetSuppressed(overlay.hasOpaqueChapterSheet, in: webView)
+        }
+
+        mutating func updateMotion(direction: Int, chapterX: Double, progress: Double?) {
+            guard chrome != nil else {
+                isActivelySliding = false
+                return
+            }
+            // A reverse return parked at chapterX == 0 (progress == 1) is waiting for
+            // live controls to hydrate; allow immediate backward slides off that page.
+            let isParkedAtChapterRest = direction < 0
+                && abs(chapterX) <= 0.5
+                && (progress.map { $0 >= 0.999 } ?? true)
+            isActivelySliding = !isParkedAtChapterRest
         }
 
         mutating func retireMarkReadUndo() {
@@ -752,7 +804,11 @@ final class EBookNativeSlideCoordinator {
             }
             guard let labels = endcapState.chapterLabels else { return }
             let themeBackground = (body["themeBackground"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-                ?? knownState?.themeBackground
+                ?? knownState.flatMap { $0.themeBackground.isEmpty ? nil : $0.themeBackground }
+                ?? endcapState.themeBackground
+            if direction == 1 || endcapState.themeBackground == nil {
+                endcapState.themeBackground = themeBackground
+            }
             let paper = resolvePaperStyle(themeBackground: themeBackground, webView: webView)
             let snapshot = resolveEndcapChapterSnapshot(
                 direction: direction,
@@ -775,6 +831,7 @@ final class EBookNativeSlideCoordinator {
         } else if let overlay = endcapState.chrome, overlay.frame != webView.frame {
             overlay.frame = webView.frame
         }
+        endcapState.updateMotion(direction: direction, chapterX: chapterX, progress: progress)
         endcapState.chrome?.move(
             chapterX: CGFloat(chapterX),
             endcapX: CGFloat(endcapX),
@@ -1037,6 +1094,7 @@ final class EBookNativeSlideCoordinator {
     var shouldSuppressUnhandledTap: Bool {
         if activeSession != nil { return true }
 #if os(iOS)
+        if endcapState.isActivelySliding { return true }
         return touchTracker?.recentEndedTouch(
             withinMs: 80,
             minimumHorizontalTravel: EBookSlideGeometry.horizontalDragClaimThreshold,
@@ -1529,7 +1587,7 @@ final class EBookNativeSlideCoordinator {
         if reason == "close" || reason == "destroy" {
             lastConsumedNativeTouchStartEpochMs = 0
             clearEndcapChrome(reset: true)
-        } else if reason == "viewportResize" || reason == "viewDidDisappear" || reason == "pageTurnStyleInstant" {
+        } else if reason == "viewportResize" || reason == "viewDidDisappear" || reason == "didEnterBackground" || reason == "pageTurnStyleInstant" {
             clearEndcapChrome(reset: false)
         }
 #endif
@@ -3761,6 +3819,7 @@ final class EBookNativeSlideCoordinator {
         // Already-owned drags run this check at touch sampling frequency. Skip
         // lookup, selection and WebKit queries while a session owns the gesture.
         guard activeSession == nil,
+              !endcapState.isActivelySliding,
               let host,
               host.enablesImmediateNativeIdleTouchSlide,
               invalidation.purge == nil,
@@ -4032,7 +4091,21 @@ final class EBookNativeSlideCoordinator {
                 return parsed
             }
 #if os(iOS)
-            let luma = UIColor.systemBackground.manabiResolvedPaperLuma(traitCollection: webView.traitCollection)
+            let traits = webView.traitCollection
+            let liveCandidates: [UIColor?] = [
+                webView.underPageBackgroundColor,
+                webView.scrollView.backgroundColor,
+                webView.backgroundColor,
+            ]
+            for candidate in liveCandidates {
+                if let resolved = candidate?.manabiResolvedOpaqueSlideRGBA(traitCollection: traits) {
+                    return resolved
+                }
+            }
+            if let resolved = UIColor.systemBackground.manabiResolvedOpaqueSlideRGBA(traitCollection: traits) {
+                return resolved
+            }
+            let luma = UIColor.systemBackground.manabiResolvedPaperLuma(traitCollection: traits)
             return EBookSlideRGBA(r: luma, g: luma, b: luma, a: 1)
 #elseif os(macOS)
             let luma = NSColor.windowBackgroundColor.manabiResolvedPaperLuma(appearance: webView.effectiveAppearance)
