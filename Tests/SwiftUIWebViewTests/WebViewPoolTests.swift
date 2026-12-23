@@ -1317,4 +1317,104 @@ final class WebViewPoolTests: XCTestCase {
         wait(for: [commitReconciled, finishReconciled], timeout: 5.0)
         XCTAssertFalse(currentState.isLoading)
     }
+
+    @MainActor
+    func testSeedPreloadedStartupWebViewPreventsDuplicateWarmCreationAndRespectsTotalCountTarget() {
+        let pool = WebViewPool(warmUpCount: 1, keepAliveCount: 0)
+        pool.totalCountTarget = 1
+        pool.skipsResetLoadOnImmediateCheckout = true
+
+        let preloaded = EnhancedWKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        let targetURL = URL(string: "ebook://ebook/load/local/Books/budget.epub")!
+        let nav = preloaded.load(URLRequest(url: URL(string: "about:blank")!))
+        preloaded.beginStartupPreload(url: targetURL, navigation: nav)
+        pool.seedPreloadedStartupWebView(preloaded)
+
+        XCTAssertEqual(pool.retainedCount, 1)
+        XCTAssertEqual(pool.totalCount, 1)
+
+        var createdCount = 0
+        pool.setCreationClosureIfNeeded {
+            createdCount += 1
+            return EnhancedWKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        }
+        XCTAssertEqual(createdCount, 0)
+        XCTAssertEqual(pool.retainedCount, 1)
+        XCTAssertEqual(pool.totalCount, 1)
+
+        let adopted = pool.dequeue {
+            XCTFail("Expected preloaded startup web view to be adopted")
+            return EnhancedWKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        }
+        XCTAssertTrue(adopted === preloaded)
+        XCTAssertEqual(createdCount, 0)
+        XCTAssertEqual(pool.retainedCount, 0)
+        XCTAssertEqual(pool.leasedCount, 1)
+        XCTAssertEqual(pool.totalCount, 1)
+
+        // Seeding a preloaded view when a warm view is already retained trims the excess warm view.
+        let secondPool = WebViewPool(warmUpCount: 1, keepAliveCount: 0)
+        secondPool.totalCountTarget = 1
+        secondPool.setCreationClosureIfNeeded {
+            EnhancedWKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        }
+        XCTAssertEqual(secondPool.retainedCount, 1)
+        XCTAssertEqual(secondPool.totalCount, 1)
+
+        let secondPreloaded = EnhancedWKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        secondPool.seedPreloadedStartupWebView(secondPreloaded)
+        XCTAssertEqual(secondPool.retainedCount, 1)
+        XCTAssertEqual(secondPool.totalCount, 1)
+    }
+
+    @MainActor
+    func testStartupPreloadReconciliationSkipsDidFinishWhenCommitStartsNewNavigation() async {
+        let targetURL = URL(string: "ebook://ebook/load/local/Books/first.epub")!
+        let secondURL = URL(string: "ebook://ebook/load/local/Books/second.epub")!
+        let caller = WebViewScriptCaller()
+        let navigator = WebViewNavigator()
+        var currentState = WebViewState.empty
+        let stateBinding = SwiftUI.Binding(
+            get: { currentState },
+            set: { currentState = $0 }
+        )
+        var commitCount = 0
+        var finishCount = 0
+        let commitFired = expectation(description: "startup preload didCommit fired")
+        commitFired.assertForOverFulfill = false
+        let model = WebView(
+            navigator: navigator,
+            state: stateBinding,
+            scriptCaller: caller,
+            onNavigationCommitted: { _ in
+                commitCount += 1
+                if commitCount == 1 {
+                    navigator.load(URLRequest(url: secondURL))
+                    commitFired.fulfill()
+                }
+            },
+            onNavigationFinished: { _ in
+                finishCount += 1
+            }
+        )
+        let coordinator = model.makeCoordinatorForTesting()
+        let view = EnhancedWKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        coordinator.setWebView(view)
+        view.navigationDelegate = coordinator
+        navigator.webView = view
+
+        let nav = view.load(URLRequest(url: URL(string: "about:blank")!))
+        view.beginStartupPreload(url: targetURL, navigation: nav)
+        XCTAssertTrue(view.recordStartupPreloadCommit(nav))
+        XCTAssertTrue(view.recordStartupPreloadFinish(nav))
+        view.stopLoading()
+
+        navigator.load(URLRequest(url: targetURL))
+        XCTAssertNil(view.startupPreload)
+
+        await fulfillment(of: [commitFired], timeout: 5.0)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(commitCount, 1)
+        XCTAssertEqual(finishCount, 0)
+    }
 }
