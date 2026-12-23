@@ -291,7 +291,7 @@ public class EnhancedWKWebView: WKWebView {
         }
 
         public let url: URL
-        public weak var navigation: WKNavigation?
+        public let navigation: WKNavigation?
         public var phase: Phase
 
         public var didCommit: Bool { phase == .committed || phase == .finished }
