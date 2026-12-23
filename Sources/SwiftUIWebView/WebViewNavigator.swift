@@ -433,7 +433,7 @@ public class WebViewNavigator: NSObject, ObservableObject {
     }
 
     @MainActor private var contentRulesBypassGate = WebViewContentRulesBypassGate()
-    @MainActor private var pendingRequestLoadGeneration: Int = 0
+    @MainActor var pendingRequestLoadGeneration: Int = 0
     @MainActor private var pendingRequestLoadTask: Task<Void, Never>?
     @MainActor private var pendingRequestIssuingGeneration: Int?
     @MainActor private var attachFallbackLoadGeneration: Int = 0
@@ -663,6 +663,9 @@ public class WebViewNavigator: NSObject, ObservableObject {
               requestURL.absoluteString != "about:blank",
               webView.url?.absoluteString == "about:blank"
         else {
+            return false
+        }
+        if let enhanced = webView as? EnhancedWKWebView, !enhanced.didIssueInitialNavigation {
             return false
         }
 
@@ -1388,6 +1391,7 @@ public class WebViewNavigator: NSObject, ObservableObject {
         beginPooledContentUnkeyedNavigation(webView)
         let requestIdentity = pendingRequestIdentity
         pendingRequestNativeCallIdentity = requestIdentity
+        (webView as? EnhancedWKWebView)?.didIssueInitialNavigation = true
         let navigation: WKNavigation?
         if let url = request.url, url.isFileURL {
             navigation = webView.loadFileURL(
@@ -1666,6 +1670,41 @@ public class WebViewNavigator: NSObject, ObservableObject {
         beginReaderLoadTrace(for: request)
         guard pendingRequestLoadGeneration == generation else { return }
         if let webView = webView {
+            if let enhanced = webView as? EnhancedWKWebView,
+               let preload = enhanced.takeStartupPreload() {
+                if let requestURL = request.url,
+                   preload.url == requestURL && !preload.didFail {
+                    enhanced.didIssueInitialNavigation = true
+                    cancelPendingRequestLoadTask()
+                    cancelAttachFallbackLoadTask()
+                    pendingRequest = nil
+                    pendingRequestNavigation = nil
+                    if preload.didCommit {
+                        readerLoadCommittedAt = readerLoadCommittedAt ?? Date()
+                        readerLoadProvisionalStartedAt = readerLoadProvisionalStartedAt ?? readerLoadCommittedAt
+                    }
+#if DEBUG
+                    if ProcessInfo.processInfo.environment["MANABI_COLD_TRACE"] == "1" {
+                        let uptime = String(format: "%.3f", ProcessInfo.processInfo.systemUptime)
+                        NSLog("%@", "[COLD-PERF] t=\(uptime) webview.startupPreload.consumed committed=\(preload.didCommit) finished=\(preload.didFinish)")
+                    }
+#endif
+                    if preload.didCommit {
+                        (enhanced.navigationDelegate as? WebViewCoordinator)?.scheduleStartupPreloadReconciliation(
+                            webView: enhanced,
+                            navigation: preload.navigation,
+                            didFinish: preload.didFinish,
+                            expectedLoadGeneration: generation
+                        )
+                    }
+                    if !preload.didFinish {
+                        startReaderLoadHeartbeatIfNeeded()
+                    }
+                    return
+                }
+                enhanced.stopLoading()
+                enhanced.cancelPendingPooledContentNavigation()
+            }
             clearPoolContentState(on: webView)
             issuePendingRequestLoad(
                 request, on: webView, restartIfSameURL: false,

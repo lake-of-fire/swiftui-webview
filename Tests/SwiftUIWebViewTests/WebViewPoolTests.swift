@@ -182,6 +182,38 @@ final class WebViewPoolTests: XCTestCase {
         pool.enqueue(webView)
     }
 
+    func testTotalCountTargetOneCreatesOnlySingleWebViewAcrossWarmupDequeueAndAttach() {
+        let prewarmer = WebViewPrewarmer(
+            warmUpCount: 1,
+            keepAliveCount: 0,
+            totalCountTarget: 1,
+            skipsResetLoadOnImmediateCheckout: true,
+            defaultResetURL: URL(string: "about:blank")
+        )
+        var factoryCalls = 0
+        let factory: () -> EnhancedWKWebView = {
+            factoryCalls += 1
+            return EnhancedWKWebView(
+                frame: .zero,
+                configuration: WKWebViewConfiguration()
+            )
+        }
+
+        prewarmer.pool.setCreationClosureIfNeeded(factory)
+        let webView = prewarmer.pool.dequeue(createIfNeeded: factory)
+        #if os(iOS)
+        prewarmer.pool.attachWarmShelfIfNeeded(to: nil)
+        #else
+        prewarmer.pool.prepareIfPossible()
+        #endif
+
+        XCTAssertEqual(factoryCalls, 1)
+        XCTAssertEqual(prewarmer.pool.leasedCount, 1)
+        XCTAssertEqual(prewarmer.pool.retainedCount, 0)
+        prewarmer.pool.enqueue(webView)
+        XCTAssertEqual(prewarmer.pool.retainedCount, 1)
+    }
+
     func testDequeueUsesCurrentCheckoutFactoryWhenProactiveTopUpIsNeeded() {
         let pool = WebViewPool(warmUpCount: 1)
         var warmingFactoryCalls = 0
@@ -853,5 +885,156 @@ final class WebViewPoolTests: XCTestCase {
         XCTAssertEqual(pool.leasedCount, 0)
         XCTAssertEqual(pool.totalCount, 1)
         XCTAssertEqual(createdCount, 3)
+    }
+
+    @MainActor
+    func testWebViewProcessPrewarmerLifecycleAndAutoRelease() async throws {
+        defer { WebViewProcessPrewarmer.releaseIfNeeded() }
+        WebViewProcessPrewarmer.releaseIfNeeded()
+        XCTAssertFalse(WebViewProcessPrewarmer.isPrewarmActiveForTesting)
+
+        WebViewProcessPrewarmer.prewarmProcessPoolIfNeeded(
+            releaseAfterNanoseconds: 10_000_000_000
+        )
+        XCTAssertTrue(WebViewProcessPrewarmer.isPrewarmActiveForTesting)
+
+        // Calling again while active is idempotent.
+        WebViewProcessPrewarmer.prewarmProcessPoolIfNeeded(
+            releaseAfterNanoseconds: 10_000_000_000
+        )
+        XCTAssertTrue(WebViewProcessPrewarmer.isPrewarmActiveForTesting)
+
+        WebViewProcessPrewarmer.releaseIfNeeded()
+        XCTAssertFalse(WebViewProcessPrewarmer.isPrewarmActiveForTesting)
+
+        // Short timeout auto-releases cleanly.
+        WebViewProcessPrewarmer.prewarmProcessPoolIfNeeded(
+            releaseAfterNanoseconds: 50_000_000
+        )
+        XCTAssertTrue(WebViewProcessPrewarmer.isPrewarmActiveForTesting)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertFalse(WebViewProcessPrewarmer.isPrewarmActiveForTesting)
+    }
+
+    @MainActor
+    func testSeedPreloadedStartupWebViewIsAdoptedOnceWithoutReset() {
+        let pool = WebViewPool(warmUpCount: 0, keepAliveCount: 0)
+        pool.totalCountTarget = 1
+        pool.skipsResetLoadOnImmediateCheckout = true
+        let preloaded = EnhancedWKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        let targetURL = URL(string: "ebook://ebook/load/local/Books/sample.epub")!
+        let nav = preloaded.load(URLRequest(url: URL(string: "about:blank")!))
+        preloaded.beginStartupPreload(url: targetURL, navigation: nav)
+        XCTAssertTrue(preloaded.recordStartupPreloadCommit(nav))
+        pool.seedPreloadedStartupWebView(preloaded)
+
+        let adopted = pool.dequeue {
+            XCTFail("Expected preloaded startup web view to be adopted")
+            return EnhancedWKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        }
+        XCTAssertTrue(adopted === preloaded)
+        XCTAssertEqual(adopted.startupPreload?.url, targetURL)
+        XCTAssertEqual(adopted.startupPreload?.didCommit, true)
+        XCTAssertEqual(pool.leasedCount, 1)
+
+        // Second dequeue must not reuse the single-shot preloaded slot.
+        let replacement = EnhancedWKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        let second = pool.dequeue { replacement }
+        XCTAssertTrue(second === replacement)
+    }
+
+    @MainActor
+    func testRemoveAllInvalidateAndReplaceClearPreloadedStartupWebView() {
+        let pool = WebViewPool(warmUpCount: 0, keepAliveCount: 0)
+        var dequeuedIDs = [ObjectIdentifier]()
+        pool.onDequeue = { dequeuedIDs.append(ObjectIdentifier($0)) }
+
+        let first = EnhancedWKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        let firstNav = first.load(URLRequest(url: URL(string: "about:blank")!))
+        first.beginStartupPreload(url: URL(string: "ebook://ebook/load/local/Books/first.epub")!, navigation: firstNav)
+        XCTAssertTrue(first.recordStartupPreloadCommit(firstNav))
+        let second = EnhancedWKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        let secondNav = second.load(URLRequest(url: URL(string: "about:blank")!))
+        second.beginStartupPreload(url: URL(string: "ebook://ebook/load/local/Books/second.epub")!, navigation: secondNav)
+        XCTAssertTrue(second.recordStartupPreloadCommit(secondNav))
+
+        pool.seedPreloadedStartupWebView(first)
+        pool.seedPreloadedStartupWebView(second)
+        XCTAssertEqual(dequeuedIDs, [ObjectIdentifier(first)])
+        XCTAssertNil(first.startupPreload)
+
+        pool.removeAll()
+        XCTAssertEqual(dequeuedIDs, [ObjectIdentifier(first), ObjectIdentifier(second)])
+        XCTAssertNil(second.startupPreload)
+
+        let fallback = EnhancedWKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        let dequeued = pool.dequeue { fallback }
+        XCTAssertTrue(dequeued === fallback)
+
+        let third = EnhancedWKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        third.beginStartupPreload(url: URL(string: "ebook://ebook/load/local/Books/third.epub")!, navigation: nil)
+        pool.seedPreloadedStartupWebView(third)
+        pool.invalidate()
+        XCTAssertEqual(
+            dequeuedIDs,
+            [
+                ObjectIdentifier(first),
+                ObjectIdentifier(second),
+                ObjectIdentifier(fallback),
+                ObjectIdentifier(third),
+            ]
+        )
+        XCTAssertNil(third.startupPreload)
+    }
+
+    @MainActor
+    func testStartupPreloadStateTransitionsAndInvalidatedPoolSeedCleanup() {
+        let webView = EnhancedWKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        let otherWebView = EnhancedWKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        let url = URL(string: "ebook://ebook/load/local/Books/state.epub")!
+        let nav = webView.load(URLRequest(url: URL(string: "about:blank")!))
+        let wrongNav = otherWebView.load(URLRequest(url: URL(string: "about:blank")!))
+
+        webView.beginStartupPreload(url: url, navigation: nav)
+        XCTAssertEqual(webView.startupPreload?.phase, .pending)
+        XCTAssertFalse(webView.recordStartupPreloadCommit(wrongNav))
+        XCTAssertEqual(webView.startupPreload?.phase, .pending)
+
+        XCTAssertTrue(webView.recordStartupPreloadCommit(nav))
+        XCTAssertEqual(webView.startupPreload?.phase, .committed)
+        XCTAssertEqual(webView.startupPreload?.didCommit, true)
+        XCTAssertEqual(webView.startupPreload?.didFinish, false)
+
+        XCTAssertTrue(webView.recordStartupPreloadFinish(nav))
+        XCTAssertEqual(webView.startupPreload?.phase, .finished)
+        XCTAssertEqual(webView.startupPreload?.didFinish, true)
+
+        XCTAssertTrue(webView.recordStartupPreloadFailure(nil))
+        XCTAssertEqual(webView.startupPreload?.phase, .failed)
+        XCTAssertEqual(webView.startupPreload?.didFail, true)
+        XCTAssertTrue(webView.recordStartupPreloadFinish(nav))
+        XCTAssertEqual(webView.startupPreload?.phase, .failed)
+
+        webView.clearStartupPreload()
+        XCTAssertNil(webView.startupPreload)
+
+        // A nil navigation must not match nil === nil for commit/finish, while nil failure still terminates.
+        webView.beginStartupPreload(url: url, navigation: nil)
+        XCTAssertFalse(webView.recordStartupPreloadCommit(nil))
+        XCTAssertFalse(webView.recordStartupPreloadFinish(nil))
+        XCTAssertEqual(webView.startupPreload?.phase, .pending)
+        XCTAssertTrue(webView.recordStartupPreloadFailure(nil))
+        XCTAssertEqual(webView.startupPreload?.phase, .failed)
+        webView.clearStartupPreload()
+
+        // Seeding into an invalidated pool must immediately release & clear state.
+        let pool = WebViewPool(warmUpCount: 0, keepAliveCount: 0)
+        var released = [ObjectIdentifier]()
+        pool.invalidate()
+        pool.onDequeue = { released.append(ObjectIdentifier($0)) }
+        webView.beginStartupPreload(url: url, navigation: nav)
+        pool.seedPreloadedStartupWebView(webView)
+        XCTAssertNil(webView.startupPreload)
+        XCTAssertEqual(released, [ObjectIdentifier(webView)])
     }
 }

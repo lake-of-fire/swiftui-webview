@@ -1649,7 +1649,31 @@ extension WebView {
         }
         (sourceWebView as? EnhancedWKWebView)?.persistedUserScriptsSignature = installedScriptsSignature
     }
-    
+
+    @MainActor
+    public static func installStartupUserScripts(
+        _ userScripts: [WebViewUserScript],
+        forDomain domain: URL?,
+        on webView: EnhancedWKWebView
+    ) {
+        let userContentController = webView.configuration.userContentController
+        var scripts = userScripts
+        if let domain = domain?.domainURL.host {
+            scripts = scripts.filter { $0.allowedDomains.isEmpty || $0.allowedDomains.contains(domain) }
+        } else {
+            scripts = scripts.filter { $0.allowedDomains.isEmpty }
+        }
+        let allScripts = systemScripts + scripts
+        let installedScriptsSignature = allScripts
+            .map(\.configurationSignatureComponent)
+            .joined(separator: "||")
+        userContentController.removeAllUserScripts()
+        for var script in allScripts {
+            userContentController.addUserScript(script.webKitUserScript)
+        }
+        webView.persistedUserScriptsSignature = installedScriptsSignature
+    }
+
     @MainActor static let systemScripts = [
         WebViewTrustedUserActionBroker.userScript,
         WebViewBackgroundStatusUserScript().userScript,

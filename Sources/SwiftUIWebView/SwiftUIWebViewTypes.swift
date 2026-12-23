@@ -300,7 +300,48 @@ func readerLoadObjectIDString(_ value: AnyObject?) -> String {
     return String(describing: ObjectIdentifier(value))
 }
 
-@MainActor let webViewProcessPool = WKProcessPool()
+@MainActor public let webViewProcessPool = WKProcessPool()
+
+/// Early-boots WebKit's shared `WKProcessPool` XPC processes (WebContent /
+/// Networking) before the main reader `WKWebView` is mounted, then releases the
+/// zero-frame helper view once startup completes or the timeout elapses.
+@MainActor
+public enum WebViewProcessPrewarmer {
+    private static var prewarmWebView: WKWebView?
+    private static var autoReleaseTask: Task<Void, Never>?
+
+    public static func prewarmProcessPoolIfNeeded(
+        releaseAfterNanoseconds: UInt64 = 5_000_000_000
+    ) {
+        guard prewarmWebView == nil else { return }
+        let configuration = WKWebViewConfiguration()
+        configuration.processPool = webViewProcessPool
+        let webView = WKWebView(frame: .zero, configuration: configuration)
+        webView.loadHTMLString("", baseURL: nil)
+        prewarmWebView = webView
+        autoReleaseTask?.cancel()
+        autoReleaseTask = Task { @MainActor in
+            do {
+                try await Task.sleep(nanoseconds: releaseAfterNanoseconds)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            Self.releaseIfNeeded()
+        }
+    }
+
+    public static func releaseIfNeeded() {
+        autoReleaseTask?.cancel()
+        autoReleaseTask = nil
+        prewarmWebView?.stopLoading()
+        prewarmWebView = nil
+    }
+
+    internal static var isPrewarmActiveForTesting: Bool {
+        prewarmWebView != nil
+    }
+}
 
 @globalActor
 public actor WebViewActor {
