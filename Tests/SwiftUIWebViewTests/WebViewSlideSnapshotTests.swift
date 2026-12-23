@@ -5243,7 +5243,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
 
 #if DEBUG
     @MainActor
-    func testDebugCurlUsesOneRTLCommitAndHoldsTheDestinationUntilSynchronization() async throws {
+    func testPageCurlUsesOneRTLCommitAndHoldsTheDestinationUntilSynchronization() async throws {
         let host = MockSlideHost()
         host.enablesImmediateNativeIdleTouchSlide = true
         let overlay = SlideTransitionOverlayView(frame: host.webView.bounds)
@@ -7371,6 +7371,82 @@ final class WebViewSlideSnapshotTests: XCTestCase {
             XCTAssertTrue(chrome.exposed.isHidden)
             XCTAssertTrue(chrome.edgeShadowView.isHidden)
         }
+    }
+
+    @MainActor
+    func testEndcapChromeWorksCleanlyWhenPageCurlIsEnabled() {
+        let host = MockSlideHost()
+        let container = UIView(frame: host.webView.frame)
+        container.addSubview(host.webView)
+        let overlayView = SlideTransitionOverlayView(frame: container.bounds)
+        overlayView.curlEnabled = true
+        let radii = EBookSlideCornerRadii(topLeft: 55, topRight: 55, bottomLeft: 55, bottomRight: 55)
+        overlayView.setExplicitContainerCornerRadii(radii)
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 20, height: 20))
+        let snapshotImage = renderer.image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 20, height: 20))
+        }
+        overlayView.showCurtain(snapshotImage)
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(
+            host: host,
+            overlayView: overlayView,
+            touchTracker: tracker
+        )
+        defer { coordinator.teardown() }
+        host.slideChromeLabels = EBookSlideChromeLabels(
+            bookTitleLabel: "Book", pagesLeftLabel: "",
+            showsTopLabels: true, showsPagesLeft: false, allowsTopLabelsWhenNavVisible: true,
+            usesPhoneTopLayout: true, bottomPercentText: "100%", currentPageNumber: 10,
+            totalBookPages: 10, topInset: 59, bottomPadding: 73, showsMarkReadButton: true
+        )
+
+        var motion: [String: Any] = [
+            "action": "endcapSlide",
+            "documentStartedAtMs": 20,
+            "seq": 1,
+            "direction": 1,
+            "reading": "rtl",
+            "progress": 0.25,
+            "packageURL": "book",
+            "phase": "moving",
+            "chapterOffsetX": 97.5,
+            "endcapOffsetX": -102.375,
+            "endcapShade": 0.21,
+        ]
+        coordinator.handleMessage(motion, webView: host.webView)
+        XCTAssertEqual(coordinator.endcapChrome?.hasOpaqueChapterSheet, true)
+        XCTAssertEqual(coordinator.endcapChrome?.edgeShadowView.isHidden, false)
+        XCTAssertNil(overlayView.curlSurface)
+
+        motion["phase"] = "settled"
+        motion["endcapVisible"] = true
+        coordinator.handleMessage(motion, webView: host.webView)
+        XCTAssertNil(coordinator.endcapChrome)
+        XCTAssertTrue(overlayView.curlEnabled)
+
+        coordinator.handleMessage(
+            ["action": "stateReady", "enabled": false, "reason": "book-endcap"],
+            webView: host.webView
+        )
+        motion["seq"] = 2
+        motion["direction"] = -1
+        motion["progress"] = 0.5
+        motion["phase"] = "moving"
+        motion["chapterOffsetX"] = 195.0
+        motion["endcapOffsetX"] = -68.0
+        motion["themeBackground"] = "rgb(49, 50, 52)"
+        coordinator.handleMessage(motion, webView: host.webView)
+        XCTAssertEqual(coordinator.endcapChrome?.hasOpaqueChapterSheet, true)
+        XCTAssertEqual(coordinator.endcapChrome?.edgeShadowView.isHidden, false)
+        XCTAssertNil(overlayView.curlSurface)
+
+        motion["phase"] = "settled"
+        motion["endcapVisible"] = false
+        coordinator.handleMessage(motion, webView: host.webView)
+        XCTAssertNil(coordinator.endcapChrome)
+        XCTAssertTrue(overlayView.curlEnabled)
     }
 
     @MainActor
