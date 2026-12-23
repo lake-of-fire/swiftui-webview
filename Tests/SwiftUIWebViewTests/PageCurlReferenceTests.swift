@@ -306,5 +306,46 @@ final class PageCurlReferenceTests: XCTestCase {
         overlay.releaseCurlResourcesIfIdle()
         XCTAssertNil(overlay.curlRenderer)
     }
+
+    @MainActor
+    func testCurlSurfaceUsesSnapshotImageColorSpaceAndUpdatesOnReplacePage() throws {
+        guard MTLCreateSystemDefaultDevice() != nil,
+              let renderer = CurlRenderer(),
+              let p3Space = CGColorSpace(name: CGColorSpace.displayP3),
+              let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
+            throw XCTSkip("Metal or RGB color spaces unavailable")
+        }
+
+        func solidImage(colorSpace: CGColorSpace) throws -> UIImage {
+            let color = try XCTUnwrap(CGColor(colorSpace: colorSpace, components: [0.95, 0.9, 0.8, 1]))
+            let context = try XCTUnwrap(CGContext(
+                data: nil,
+                width: 8,
+                height: 8,
+                bitsPerComponent: 8,
+                bytesPerRow: 32,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            context.setFillColor(color)
+            context.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+            return UIImage(cgImage: try XCTUnwrap(context.makeImage()))
+        }
+
+        let p3Image = try solidImage(colorSpace: p3Space)
+        let srgbImage = try solidImage(colorSpace: srgbSpace)
+        let surface = try XCTUnwrap(EBookCurlSurface(
+            bounds: CGRect(x: 0, y: 0, width: 200, height: 300),
+            renderer: renderer,
+            image: p3Image,
+            paper: .init(r: 1, g: 1, b: 1, a: 1, isDisplayP3: false),
+            startY: 150
+        ))
+        let metalLayer = try XCTUnwrap(surface.layer as? CAMetalLayer)
+        XCTAssertEqual(metalLayer.colorspace?.name, CGColorSpace.displayP3)
+
+        XCTAssertTrue(surface.replacePage(srgbImage))
+        XCTAssertEqual(metalLayer.colorspace?.name, CGColorSpace.sRGB)
+    }
 }
 #endif

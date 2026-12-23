@@ -19,6 +19,7 @@ final class EBookCurlSurface: UIView {
 
     private let renderer: CurlRenderer
     private let paper: SIMD4<Float>
+    private let paperIsDisplayP3: Bool
     private let startY: CGFloat
     private var page: MTLTexture
     private var labels: MTLTexture?
@@ -33,11 +34,19 @@ final class EBookCurlSurface: UIView {
     // Tests can observe actual submissions without running another render loop.
     var observeSubmission: ((CAMetalDrawable, MTLCommandBuffer) -> Void)?
 
+    private static func resolvedColorSpace(for image: UIImage, paperIsDisplayP3: Bool) -> CGColorSpace? {
+        if let imageColorSpace = image.cgImage?.colorSpace, imageColorSpace.model == .rgb {
+            return imageColorSpace
+        }
+        return CGColorSpace(name: paperIsDisplayP3 ? CGColorSpace.displayP3 : CGColorSpace.sRGB)
+    }
+
     init?(bounds: CGRect, renderer: CurlRenderer, image: UIImage, paper: EBookSlideRGBA, startY: CGFloat) {
         guard bounds.width > 1, bounds.height > 1, let page = renderer.textures.load(image) else { return nil }
         self.renderer = renderer
         self.page = page
         self.paper = SIMD4(Float(paper.r), Float(paper.g), Float(paper.b), Float(paper.luma))
+        self.paperIsDisplayP3 = paper.isDisplayP3
         self.startY = startY
         currentY = startY
         super.init(frame: bounds)
@@ -47,7 +56,7 @@ final class EBookCurlSurface: UIView {
         metal.device = renderer.device
         metal.pixelFormat = .bgra8Unorm
         metal.isOpaque = false
-        metal.colorspace = CGColorSpace(name: paper.isDisplayP3 ? CGColorSpace.displayP3 : CGColorSpace.sRGB)
+        metal.colorspace = Self.resolvedColorSpace(for: image, paperIsDisplayP3: paper.isDisplayP3)
         metal.drawableSize = CGSize(width: page.width, height: page.height)
     }
 
@@ -56,6 +65,7 @@ final class EBookCurlSurface: UIView {
     func replacePage(_ image: UIImage) -> Bool {
         guard let updated = renderer.textures.load(image) else { return false }
         page = updated
+        metal.colorspace = Self.resolvedColorSpace(for: image, paperIsDisplayP3: paperIsDisplayP3)
         metal.drawableSize = CGSize(width: page.width, height: page.height)
         return true
     }
@@ -90,10 +100,18 @@ final class EBookCurlSurface: UIView {
         if !sheet.markReadContainerView.isHidden {
             sheet.markReadHost?.view.layoutIfNeeded()
         }
-        let width = min(bounds.width, ceil(views.map { $0.bounds.width }.max() ?? 0) + 2)
+        let markReadShadowPad: CGFloat = 14
+        let requiredWidth = views.map { view -> CGFloat in
+            let extra = view === sheet.markReadContainerView ? markReadShadowPad * 2 : 0
+            return view.bounds.width + extra
+        }.max() ?? 0
+        let width = min(bounds.width, ceil(requiredWidth) + 2)
         let x = (bounds.width - width) * 0.5
-        let stripHeight = ceil(max(top.map { $0.frame.maxY }.max() ?? 0,
-                              bottom.map { bounds.height - $0.frame.minY }.max() ?? 0)) + 1
+        let bottomRequiredHeight = bottom.map { view -> CGFloat in
+            let extra = view === sheet.markReadContainerView ? markReadShadowPad : 0
+            return (bounds.height - view.frame.minY) + extra
+        }.max() ?? 0
+        let stripHeight = ceil(max(top.map { $0.frame.maxY }.max() ?? 0, bottomRequiredHeight)) + 1
         // In a short landscape or split window, the strips can overlap.
         // Packing the entire height makes the shader’s two halves contiguous.
         let height = min(stripHeight, bounds.height / 2)
