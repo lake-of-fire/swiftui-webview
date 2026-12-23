@@ -34,7 +34,7 @@ public class WebViewCoordinator: NSObject {
     private var hasCommittedDocument = false
     private struct PendingStartupPreloadReconciliation {
         weak var webView: EnhancedWKWebView?
-        weak var navigation: WKNavigation?
+        let navigation: WKNavigation?
         let didFinish: Bool
         let expectedLoadGeneration: Int
     }

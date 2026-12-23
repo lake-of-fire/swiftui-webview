@@ -1271,4 +1271,50 @@ final class WebViewPoolTests: XCTestCase {
             XCTAssertEqual(harness.reasons(), [.webContentProcessTerminated])
         }
     }
+
+    @MainActor
+    func testStartupPreloadFinishedReconcilesCommitAndFinish() {
+        let targetURL = URL(string: "ebook://ebook/load/local/Books/reconcile.epub")!
+        let caller = WebViewScriptCaller()
+        let navigator = WebViewNavigator()
+        var currentState = WebViewState.empty
+        let stateBinding = SwiftUI.Binding(
+            get: { currentState },
+            set: { currentState = $0 }
+        )
+        let commitReconciled = expectation(description: "startup preload didCommit reconciled")
+        commitReconciled.assertForOverFulfill = false
+        let finishReconciled = expectation(description: "startup preload didFinish reconciled")
+        finishReconciled.assertForOverFulfill = false
+        let model = WebView(
+            navigator: navigator,
+            state: stateBinding,
+            scriptCaller: caller,
+            onNavigationCommitted: { _ in
+                commitReconciled.fulfill()
+            },
+            onNavigationFinished: { _ in
+                finishReconciled.fulfill()
+            }
+        )
+        let coordinator = model.makeCoordinatorForTesting()
+        let view = EnhancedWKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        coordinator.setWebView(view)
+        view.navigationDelegate = coordinator
+        navigator.webView = view
+
+        do {
+            let nav = view.load(URLRequest(url: URL(string: "about:blank")!))
+            view.beginStartupPreload(url: targetURL, navigation: nav)
+            XCTAssertTrue(view.recordStartupPreloadCommit(nav))
+            XCTAssertTrue(view.recordStartupPreloadFinish(nav))
+            view.stopLoading()
+
+            navigator.load(URLRequest(url: targetURL))
+            XCTAssertNil(view.startupPreload)
+        }
+
+        wait(for: [commitReconciled, finishReconciled], timeout: 5.0)
+        XCTAssertFalse(currentState.isLoading)
+    }
 }
