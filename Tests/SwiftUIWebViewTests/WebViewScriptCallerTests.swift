@@ -196,135 +196,81 @@ private final class NavigationPublicationProbeWebView: EnhancedWKWebView {
 
 @MainActor
 final class WebViewScriptCallerTests: XCTestCase {
-    func testMainFrameResponseStaysWithTheStartedNavigationAcrossSameURLPolicies() throws {
-        var documents = WebViewMainFrameDocuments()
-        let url = try XCTUnwrap(URL(string: "https://example.org/book.pdf"))
-        let first = NSObject(), second = NSObject()
-        var request = URLRequest(url: url)
-        request.setValue("first", forHTTPHeaderField: "X-Document")
-        documents.allow(request, type: .linkActivated)
-        documents.start(first)
-        documents.respond(URLResponse(url: url, mimeType: "application/pdf",
-                                      expectedContentLength: 10, textEncodingName: nil))
-        documents.beginPolicy()
-        request.setValue("second", forHTTPHeaderField: "X-Document")
-        documents.allow(request, type: .reload)
-        guard case let .committed(old, _, original, _, mime, _) = documents.commit(first, url: url, item: nil)
-        else { return XCTFail("Missing first commit") }
-        XCTAssertEqual(original?.value(forHTTPHeaderField: "X-Document"), "first")
-        XCTAssertEqual(mime, "application/pdf")
-        documents.start(second)
-        documents.failProvisional(first)
-        documents.respond(try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
-                                                       headerFields: ["Content-Type": "text/html"])))
-        guard case let .committed(id, _, next, type, html, status) = documents.commit(second, url: url, item: nil)
-        else { return XCTFail("Missing second commit") }
-        XCTAssertNotEqual(id, old)
-        XCTAssertEqual(next?.value(forHTTPHeaderField: "X-Document"), "second")
-        XCTAssertEqual(type, .reload)
-        XCTAssertEqual(html, "text/html")
-        XCTAssertEqual(status, 200)
-        XCTAssertNil(documents.failCommitted(first))
-        guard case let .retired(retired)? = documents.reset() else { return XCTFail("Missing retirement") }
-        XCTAssertEqual(retired, id)
-        XCTAssertNil(documents.reset())
+    private struct CachedFrameFixture {
+        let view: WKWebView
+        let main: WKFrameInfo
+        let firstChild: WKFrameInfo
+        let secondChild: WKFrameInfo
     }
 
-    func testMainFrameRejectsCancelledFormAndUnownedResponseEvidence() throws {
-        let url = try XCTUnwrap(URL(string: "https://example.org/book.pdf"))
-        let response = URLResponse(url: url, mimeType: "application/pdf", expectedContentLength: 10, textEncodingName: nil)
-        for scenario in ["cancelled", "form", "unowned", "failed", "detached", "no-response", "ambiguous"] {
-            var documents = WebViewMainFrameDocuments()
-            let navigation = NSObject()
-            documents.allow(URLRequest(url: url), type: scenario == "form" ? .formSubmitted : .other)
-            if scenario == "cancelled" { documents.beginPolicy() }
-            if scenario == "ambiguous" {
-                documents.beginPolicy()
-                documents.allow(URLRequest(url: url), type: .reload)
-            }
-            documents.start(navigation)
-            if scenario != "no-response" { documents.respond(response) }
-            if scenario == "failed" { documents.failProvisional(navigation) }
-            if scenario == "detached" { _ = documents.reset() }
-            let owner = scenario == "unowned" ? NSObject() : navigation
-            guard case let .committed(_, _, original, _, mime, _) = documents.commit(owner, url: url, item: nil)
-            else { return XCTFail("Missing commit") }
-            XCTAssertNil(original, scenario)
-            XCTAssertNil(mime, scenario)
-        }
-    }
-
-    func testMainFrameRejectsLateResponsesOverlappingStartsAndRedirectLoops() throws {
-        let url = try XCTUnwrap(URL(string: "https://example.org/download"))
-        let pdf = URLResponse(url: url, mimeType: "application/pdf", expectedContentLength: 10, textEncodingName: nil)
-        let first = NSObject(), second = NSObject()
-        for scenario in ["legacy-overlap", "late-response", "wrong-start", "redirect-loop", "missing-handle"] {
-            var documents = WebViewMainFrameDocuments()
-            let legacy = scenario == "legacy-overlap"
-            if legacy || scenario == "late-response" {
-                documents.allow(URLRequest(url: url), type: .other, navigation: legacy ? nil : first)
-                documents.start(first)
-            }
-            documents.beginPolicy()
-            documents.allow(URLRequest(url: url), type: .reload,
-                            navigation: legacy ? nil : (scenario == "wrong-start" ? first : second))
-            documents.start(second)
-            if scenario == "redirect-loop" { documents.redirect(second) }
-            documents.respond(pdf, navigation: legacy || scenario == "missing-handle" ? nil
-                              : (scenario == "late-response" ? first : second))
-            guard case let .committed(_, _, request, _, mime, _) = documents.commit(second, url: url, item: nil)
-            else { return XCTFail("Missing commit") }
-            XCTAssertNil(request, scenario)
-            XCTAssertNil(mime, scenario)
-        }
-    }
-
-    func testMainFrameBoundResponseSurvivesStaleRedirectAndLegacyFragmentDoesNotConsumeReload() throws {
-        let base = try XCTUnwrap(URL(string: "https://example.org/download"))
-        let url = try XCTUnwrap(URL(string: "https://example.org/download#page=2"))
-        let pdf = URLResponse(url: url, mimeType: "application/pdf", expectedContentLength: 10, textEncodingName: nil)
-        let first = NSObject(), second = NSObject()
-        for legacy in [false, true] {
-            var documents = WebViewMainFrameDocuments()
-            documents.allow(URLRequest(url: url), type: .linkActivated,
-                            navigation: legacy ? nil : first, currentURL: base)
-            if !legacy { documents.start(first) }
-            documents.beginPolicy()
-            documents.allow(URLRequest(url: url), type: .reload, navigation: legacy ? nil : second)
-            documents.start(second)
-            documents.respond(pdf, navigation: legacy ? nil : second)
-            documents.redirect(first)
-            documents.respond(URLResponse(url: url, mimeType: "text/html", expectedContentLength: 10,
-                                          textEncodingName: nil), navigation: first)
-            guard case let .committed(_, _, request, type, mime, _) = documents.commit(second, url: url, item: nil)
-            else { return XCTFail("Missing commit") }
-            XCTAssertEqual(request?.url, url)
-            XCTAssertEqual(type, .reload)
-            XCTAssertEqual(mime, "application/pdf")
-        }
-    }
-
-    func testMainFrameOptOutRetiresOnceWithBoundStore() {
-        let model = WebView(navigator: WebViewNavigator(), state: .constant(.empty), scriptCaller: WebViewScriptCaller())
-        let coordinator = model.makeCoordinatorForTesting()
+    private static var cachedFrameFixture: CachedFrameFixture?
+    private static let sharedNavigationReceiptSource: WKWebView = {
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
-        let webView = EnhancedWKWebView(frame: .zero, configuration: configuration)
-        coordinator.scheduleWebViewBinding(webView, paginationReason: "test.opt-out")
-        var committed: UUID?
-        var retired = [UUID]()
-        coordinator.onMainFrameDocument = { event, store in
-            XCTAssertTrue(store === configuration.websiteDataStore)
-            switch event {
-            case let .committed(id, _, _, _, _, _): committed = id
-            case let .retired(id): retired.append(id)
-            }
+        configuration.processPool = webViewProcessPool
+        return WKWebView(frame: .zero, configuration: configuration)
+    }()
+
+    private static func mintNavigationReceipt(html: String, baseURL: URL? = nil) throws -> WKNavigation {
+        let navigation = try XCTUnwrap(sharedNavigationReceiptSource.loadHTMLString(html, baseURL: baseURL))
+        sharedNavigationReceiptSource.stopLoading()
+        return navigation
+    }
+
+    private func sharedFrameFixture() async throws -> CachedFrameFixture {
+        if let cached = Self.cachedFrameFixture {
+            return cached
         }
-        coordinator.webView(webView, didCommit: nil)
-        coordinator.onMainFrameDocument = nil
-        coordinator.tearDownBindingsForDetachedWebView(webView)
-        XCTAssertNotNil(committed)
-        XCTAssertEqual(retired, [committed].compactMap { $0 })
+        let configuration = WKWebViewConfiguration()
+        configuration.processPool = webViewProcessPool
+        let messageHandler = FrameProbeMessageHandler()
+        configuration.userContentController.add(messageHandler, name: "frameProbe")
+        defer {
+            configuration.userContentController.removeScriptMessageHandler(forName: "frameProbe")
+        }
+        let webView = WKWebView(
+            frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+            configuration: configuration
+        )
+        let frameExpectation = expectation(description: "shared main and child frame registrations")
+        frameExpectation.expectedFulfillmentCount = 3
+        var mainFrame: WKFrameInfo?
+        var childFrames = [WKFrameInfo]()
+        messageHandler.onMessage = { message in
+            if message.frameInfo.isMainFrame {
+                guard mainFrame == nil else { return }
+                mainFrame = message.frameInfo
+            } else {
+                guard childFrames.count < 2 else { return }
+                childFrames.append(message.frameInfo)
+            }
+            frameExpectation.fulfill()
+        }
+        let childDocument = "<script>window.webkit.messageHandlers.frameProbe.postMessage('ready')</script>"
+        let srcdoc = childDocument
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+        webView.loadHTMLString(
+            """
+            <script>window.webkit.messageHandlers.frameProbe.postMessage('ready')</script>
+            <iframe srcdoc="\(srcdoc)"></iframe>
+            <iframe srcdoc="\(srcdoc)"></iframe>
+            """,
+            // Use a browser-supported document origin for the runtime fixture;
+            // the canonical EPUB identity is supplied explicitly to the frame
+            // registry below, so this does not depend on an installed custom
+            // URL-scheme handler in the XCTest host.
+            baseURL: URL(string: "https://example.com/container.xhtml")
+        )
+        await fulfillment(of: [frameExpectation], timeout: 10)
+        XCTAssertEqual(childFrames.count, 2)
+        let fixture = CachedFrameFixture(
+            view: webView,
+            main: try XCTUnwrap(mainFrame),
+            firstChild: childFrames[0],
+            secondChild: childFrames[1]
+        )
+        Self.cachedFrameFixture = fixture
+        return fixture
     }
 
     func testHTTPClientContextCapturesBoundHTTPOnlyCookiesAndUserAgent() async throws {
@@ -1447,6 +1393,34 @@ final class WebViewScriptCallerTests: XCTestCase {
             CGPoint(x: 408, y: 52)
         )
     }
+
+    @MainActor
+    func testViewCoordinateOriginInWindowDoesNotDoubleCountFullSizeContentViewChrome() {
+        let window = NSWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 1_250, height: 850),
+            styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        let contentView = NSView(frame: CGRect(x: 0, y: 0, width: 1_250, height: 850))
+        window.contentView = contentView
+
+        let toolbarInset: CGFloat = 52
+        let subviewBelowToolbar = NSView(
+            frame: CGRect(x: 408, y: 0, width: 842, height: 850 - toolbarInset)
+        )
+        contentView.addSubview(subviewBelowToolbar)
+
+        let originBelowToolbar = viewCoordinateOriginInWindow(subviewBelowToolbar)
+        XCTAssertEqual(originBelowToolbar?.x ?? -1, 408, accuracy: 0.5)
+        XCTAssertEqual(originBelowToolbar?.y ?? -1, toolbarInset, accuracy: 0.5)
+
+        let fullHeightSubview = NSView(frame: CGRect(x: 0, y: 0, width: 1_250, height: 850))
+        contentView.addSubview(fullHeightSubview)
+        let originFullHeight = viewCoordinateOriginInWindow(fullHeightSubview)
+        XCTAssertEqual(originFullHeight?.x ?? -1, 0, accuracy: 0.5)
+        XCTAssertEqual(originFullHeight?.y ?? -1, 0, accuracy: 0.5)
+    }
 #endif
 
 #if os(iOS)
@@ -1688,9 +1662,8 @@ final class WebViewScriptCallerTests: XCTestCase {
         coordinator.scheduleWebViewBinding(mounted, paginationReason: "test.superseded-provisional")
         coordinator.webView(mounted, didCommit: nil)
         let frameGeneration = caller.frameContextGenerationForTesting
-        let receipts = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
-        let first = try XCTUnwrap(receipts.loadHTMLString("<p>first</p>", baseURL: nil))
-        let replacement = try XCTUnwrap(receipts.loadHTMLString("<p>replacement</p>", baseURL: nil))
+        let first = try Self.mintNavigationReceipt(html: "<p>first</p>")
+        let replacement = try Self.mintNavigationReceipt(html: "<p>replacement</p>")
         mounted.beginUnkeyedNavigation(navigation: first)
         coordinator.webView(mounted, didStartProvisionalNavigation: first)
         mounted.beginUnkeyedNavigation(navigation: replacement)
@@ -2211,39 +2184,9 @@ final class WebViewScriptCallerTests: XCTestCase {
     }
 
     func testExactRuntimeFrameResolutionAlsoRequiresCanonicalDocumentURL() async throws {
-        let configuration = WKWebViewConfiguration()
-        let messageHandler = FrameProbeMessageHandler()
-        configuration.userContentController.add(messageHandler, name: "frameProbe")
-        let webView = WKWebView(
-            frame: CGRect(x: 0, y: 0, width: 320, height: 480),
-            configuration: configuration
-        )
-        let frameExpectation = expectation(description: "child frame registration")
-        var childFrame: WKFrameInfo?
-        messageHandler.onMessage = { message in
-            guard !message.frameInfo.isMainFrame else { return }
-            childFrame = message.frameInfo
-            frameExpectation.fulfill()
-        }
-        let childDocument = """
-        <script>
-        window.webkit.messageHandlers.frameProbe.postMessage('ready')
-        </script>
-        """
-        let srcdoc = childDocument
-            .replacingOccurrences(of: "&", with: "&amp;")
-            .replacingOccurrences(of: "\"", with: "&quot;")
-        webView.loadHTMLString(
-            "<iframe srcdoc=\"\(srcdoc)\"></iframe>",
-            // Use a browser-supported document origin for the runtime fixture;
-            // the canonical EPUB identity is supplied explicitly to the frame
-            // registry below, so this does not depend on an installed custom
-            // URL-scheme handler in the XCTest host.
-            baseURL: URL(string: "https://example.com/container.xhtml")
-        )
-
-        await fulfillment(of: [frameExpectation], timeout: 3)
-        let frame = try XCTUnwrap(childFrame)
+        let fixture = try await sharedFrameFixture()
+        defer { withExtendedLifetime(fixture.view) {} }
+        let frame = fixture.firstChild
         let caller = WebViewScriptCaller()
         let requestURL = try XCTUnwrap(frame.request.url)
         XCTAssertTrue(caller.addMultiTargetFrame(
@@ -2329,33 +2272,9 @@ final class WebViewScriptCallerTests: XCTestCase {
 
 
     func testReregisteringExactFrameUnderNewRuntimeUUIDRemovesOldAlias() async throws {
-        let configuration = WKWebViewConfiguration()
-        let messageHandler = FrameProbeMessageHandler()
-        configuration.userContentController.add(messageHandler, name: "frameProbe")
-        let webView = WKWebView(
-            frame: CGRect(x: 0, y: 0, width: 320, height: 480),
-            configuration: configuration
-        )
-        let frameExpectation = expectation(description: "child frame registration")
-        var childFrame: WKFrameInfo?
-        messageHandler.onMessage = { message in
-            guard !message.frameInfo.isMainFrame else { return }
-            childFrame = message.frameInfo
-            frameExpectation.fulfill()
-        }
-        let childDocument = """
-        <script>window.webkit.messageHandlers.frameProbe.postMessage('ready')</script>
-        """
-        let srcdoc = childDocument
-            .replacingOccurrences(of: "&", with: "&amp;")
-            .replacingOccurrences(of: "\"", with: "&quot;")
-        webView.loadHTMLString(
-            "<iframe srcdoc=\"\(srcdoc)\"></iframe>",
-            baseURL: URL(string: "https://example.com/container.xhtml")
-        )
-
-        await fulfillment(of: [frameExpectation], timeout: 3)
-        let frame = try XCTUnwrap(childFrame)
+        let fixture = try await sharedFrameFixture()
+        defer { withExtendedLifetime(fixture.view) {} }
+        let frame = fixture.firstChild
         let caller = WebViewScriptCaller()
         let documentURL = URL(string: "ebook://book/chapter.xhtml")!
 
@@ -2381,36 +2300,10 @@ final class WebViewScriptCallerTests: XCTestCase {
     }
 
     func testReplacingSameURLRegistrationOwnsExactFrameInstance() async throws {
-        let configuration = WKWebViewConfiguration()
-        let messageHandler = FrameProbeMessageHandler()
-        configuration.userContentController.add(messageHandler, name: "frameProbe")
-        let webView = WKWebView(
-            frame: CGRect(x: 0, y: 0, width: 320, height: 480),
-            configuration: configuration
-        )
-        let frameExpectation = expectation(description: "two child frame registrations")
-        frameExpectation.expectedFulfillmentCount = 2
-        var childFrames = [WKFrameInfo]()
-        messageHandler.onMessage = { message in
-            guard !message.frameInfo.isMainFrame else { return }
-            childFrames.append(message.frameInfo)
-            frameExpectation.fulfill()
-        }
-        let childDocument = """
-        <script>window.webkit.messageHandlers.frameProbe.postMessage('ready')</script>
-        """
-        let srcdoc = childDocument
-            .replacingOccurrences(of: "&", with: "&amp;")
-            .replacingOccurrences(of: "\"", with: "&quot;")
-        webView.loadHTMLString(
-            "<iframe srcdoc=\"\(srcdoc)\"></iframe><iframe srcdoc=\"\(srcdoc)\"></iframe>",
-            baseURL: URL(string: "https://example.com/container.xhtml")
-        )
-
-        await fulfillment(of: [frameExpectation], timeout: 3)
-        XCTAssertEqual(childFrames.count, 2)
-        let firstFrame = childFrames[0]
-        let replacementFrame = childFrames[1]
+        let fixture = try await sharedFrameFixture()
+        defer { withExtendedLifetime(fixture.view) {} }
+        let firstFrame = fixture.firstChild
+        let replacementFrame = fixture.secondChild
         XCTAssertFalse(firstFrame === replacementFrame)
 
         let caller = WebViewScriptCaller()
@@ -2480,30 +2373,9 @@ final class WebViewScriptCallerTests: XCTestCase {
     }
 
     func testRemovingAllRegisteredFramesAlsoClearsMainFrameFallback() async throws {
-        let configuration = WKWebViewConfiguration()
-        let messageHandler = FrameProbeMessageHandler()
-        configuration.userContentController.add(messageHandler, name: "frameProbe")
-        let webView = WKWebView(
-            frame: CGRect(x: 0, y: 0, width: 320, height: 480),
-            configuration: configuration
-        )
-        let frameExpectation = expectation(description: "main frame registration")
-        var mainFrame: WKFrameInfo?
-        messageHandler.onMessage = { message in
-            guard message.frameInfo.isMainFrame else { return }
-            mainFrame = message.frameInfo
-            frameExpectation.fulfill()
-        }
-        webView.loadHTMLString(
-            "<script>window.webkit.messageHandlers.frameProbe.postMessage('ready')</script>",
-            baseURL: URL(string: "https://example.com/container.xhtml")
-        )
-
-        // A full test run creates many WebContent processes before reaching
-        // this fixture. Keep requiring a real main-frame message, but allow
-        // process startup to settle under that accumulated simulator load.
-        await fulfillment(of: [frameExpectation], timeout: 10)
-        let frame = try XCTUnwrap(mainFrame)
+        let fixture = try await sharedFrameFixture()
+        defer { withExtendedLifetime(fixture.view) {} }
+        let frame = fixture.main
         let caller = WebViewScriptCaller()
         XCTAssertTrue(caller.addMultiTargetFrame(
             frame,
@@ -2520,16 +2392,6 @@ final class WebViewScriptCallerTests: XCTestCase {
         XCTAssertNil(caller.mainFrameInfo)
         XCTAssertNil(caller.frame(for: frame.request.url))
         XCTAssertNil(caller.frame(for: URL(string: "ebook://book/unregistered.xhtml")))
-    }
-
-    func testSelectionMessageDecodesClearSeparatelyFromMalformedPayload() throws {
-        XCTAssertTrue(WebViewCoordinator.textSelectionValue(from: NSNull()) == nil)
-        XCTAssertTrue(WebViewCoordinator.textSelectionValue(from: [:]) == nil)
-        XCTAssertTrue(WebViewCoordinator.textSelectionValue(from: ["text": 42]) == nil)
-        let text = try XCTUnwrap(WebViewCoordinator.textSelectionValue(from: ["text": "選択"]))
-        XCTAssertEqual(text, "選択")
-        let clear = try XCTUnwrap(WebViewCoordinator.textSelectionValue(from: ["text": NSNull()]))
-        XCTAssertNil(clear)
     }
 
     func testMultiTargetEvaluationIncludesMainDocumentResult() async throws {
@@ -2817,18 +2679,14 @@ final class WebViewScriptCallerTests: XCTestCase {
         )
         coordinator.setWebView(currentWebView)
 
-        let receiptSource = WKWebView(
-            frame: .zero,
-            configuration: WKWebViewConfiguration()
-        )
-        let staleNavigation = try XCTUnwrap(receiptSource.loadHTMLString(
-            "<html><body>stale</body></html>",
+        let staleNavigation = try Self.mintNavigationReceipt(
+            html: "<html><body>stale</body></html>",
             baseURL: URL(string: "https://example.com/stale")
-        ))
-        let latestNavigation = try XCTUnwrap(receiptSource.loadHTMLString(
-            "<html><body>latest</body></html>",
+        )
+        let latestNavigation = try Self.mintNavigationReceipt(
+            html: "<html><body>latest</body></html>",
             baseURL: URL(string: "https://example.com/latest")
-        ))
+        )
         let latestContentID = WebViewPoolContentID("latest")
         currentWebView.beginUnkeyedNavigation(navigation: staleNavigation)
         currentWebView.beginKeyedNavigation(
@@ -2870,14 +2728,10 @@ final class WebViewScriptCallerTests: XCTestCase {
         )
         coordinator.setWebView(currentWebView)
 
-        let receiptSource = WKWebView(
-            frame: .zero,
-            configuration: WKWebViewConfiguration()
-        )
-        let cancelledNavigation = try XCTUnwrap(receiptSource.loadHTMLString(
-            "<html><body>cancelled</body></html>",
+        let cancelledNavigation = try Self.mintNavigationReceipt(
+            html: "<html><body>cancelled</body></html>",
             baseURL: URL(string: "https://example.com/cancelled")
-        ))
+        )
         currentWebView.beginUnkeyedNavigation(navigation: cancelledNavigation)
         currentWebView.cancelPendingPooledContentNavigation()
 
@@ -2907,22 +2761,18 @@ final class WebViewScriptCallerTests: XCTestCase {
         )
         coordinator.setWebView(currentWebView)
 
-        let receiptSource = WKWebView(
-            frame: .zero,
-            configuration: WKWebViewConfiguration()
-        )
-        let staleProvisionalNavigation = try XCTUnwrap(receiptSource.loadHTMLString(
-            "<html><body>stale provisional</body></html>",
+        let staleProvisionalNavigation = try Self.mintNavigationReceipt(
+            html: "<html><body>stale provisional</body></html>",
             baseURL: URL(string: "https://example.com/stale-provisional")
-        ))
-        let staleCommittedNavigation = try XCTUnwrap(receiptSource.loadHTMLString(
-            "<html><body>stale committed</body></html>",
+        )
+        let staleCommittedNavigation = try Self.mintNavigationReceipt(
+            html: "<html><body>stale committed</body></html>",
             baseURL: URL(string: "https://example.com/stale-committed")
-        ))
-        let latestNavigation = try XCTUnwrap(receiptSource.loadHTMLString(
-            "<html><body>latest</body></html>",
+        )
+        let latestNavigation = try Self.mintNavigationReceipt(
+            html: "<html><body>latest</body></html>",
             baseURL: URL(string: "https://example.com/latest")
-        ))
+        )
         let latestContentID = WebViewPoolContentID("latest")
         currentWebView.beginUnkeyedNavigation(navigation: staleProvisionalNavigation)
         currentWebView.beginUnkeyedNavigation(navigation: staleCommittedNavigation)
@@ -3770,6 +3620,41 @@ final class WebViewScriptCallerTests: XCTestCase {
         withExtendedLifetime(host) {}
     }
 
+    func testDisablingShouldLoadFallbackOnAttachCancelsScheduledAttachFallback() async throws {
+        let navigator = WebViewNavigator()
+        let fallbackURL = try XCTUnwrap(URL(
+            string: "https://fallback.invalid/blank"
+        ))
+        navigator.attachFallbackURL = fallbackURL
+        navigator.attachFallbackDelayNanoseconds = 30_000_000
+        let webViewModel = WebView(
+            navigator: navigator,
+            state: .constant(.empty)
+        )
+        let coordinator = webViewModel.makeCoordinatorForTesting()
+        let webView = RecordingLoadWebView(
+            frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+            configuration: WKWebViewConfiguration()
+        )
+#if os(macOS)
+        let host = NSView(frame: webView.frame)
+        host.addSubview(webView)
+#elseif os(iOS)
+        let host = UIView(frame: webView.frame)
+        host.addSubview(webView)
+#endif
+
+        coordinator.setWebView(webView)
+        navigator.shouldLoadFallbackOnAttach = false
+        try await Task.sleep(nanoseconds: 80_000_000)
+
+        XCTAssertTrue(
+            webView.loadedRequests.allSatisfy { $0.url != fallbackURL },
+            "Disabling shouldLoadFallbackOnAttach must cancel an already-scheduled attach fallback load."
+        )
+        withExtendedLifetime(host) {}
+    }
+
     func testStartedAttachFallbackClearsPendingPooledContentIdentity() async throws {
         let navigator = WebViewNavigator()
         let fallbackURL = try XCTUnwrap(URL(
@@ -3786,14 +3671,9 @@ final class WebViewScriptCallerTests: XCTestCase {
             frame: CGRect(x: 0, y: 0, width: 320, height: 480),
             configuration: WKWebViewConfiguration()
         )
-        let navigationSource = WKWebView(
-            frame: .zero,
-            configuration: WKWebViewConfiguration()
+        let pendingNavigation = try Self.mintNavigationReceipt(
+            html: "<p>pending keyed content</p>"
         )
-        let pendingNavigation = try XCTUnwrap(navigationSource.loadHTMLString(
-            "<p>pending keyed content</p>",
-            baseURL: nil
-        ))
         webView.beginKeyedNavigation(
             contentID: WebViewPoolContentID("pending-keyed-content"),
             navigation: pendingNavigation
@@ -3812,7 +3692,6 @@ final class WebViewScriptCallerTests: XCTestCase {
         XCTAssertEqual(webView.loadedRequests.last?.url, fallbackURL)
         XCTAssertNil(webView.poolPendingContentID)
         XCTAssertNil(webView.poolReadyContentID)
-        withExtendedLifetime(navigationSource) {}
         withExtendedLifetime(host) {}
     }
 
@@ -3828,18 +3707,8 @@ final class WebViewScriptCallerTests: XCTestCase {
             frame: CGRect(x: 0, y: 0, width: 320, height: 480),
             configuration: WKWebViewConfiguration()
         )
-        let navigationSource = WKWebView(
-            frame: .zero,
-            configuration: WKWebViewConfiguration()
-        )
-        let staleNavigation = try XCTUnwrap(navigationSource.loadHTMLString(
-            "<p>stale</p>",
-            baseURL: nil
-        ))
-        let currentNavigation = try XCTUnwrap(navigationSource.loadHTMLString(
-            "<p>current</p>",
-            baseURL: nil
-        ))
+        let staleNavigation = try Self.mintNavigationReceipt(html: "<p>stale</p>")
+        let currentNavigation = try Self.mintNavigationReceipt(html: "<p>current</p>")
         let currentContentID = WebViewPoolContentID("current-content")
 
         coordinator.setWebView(webView)
@@ -3862,7 +3731,6 @@ final class WebViewScriptCallerTests: XCTestCase {
 
         XCTAssertEqual(navigator.nativeLookupHitTesting.targetCount, 1)
         XCTAssertEqual(webView.poolPendingContentID, currentContentID)
-        withExtendedLifetime(navigationSource) {}
     }
 
     func testUnavailableHistoryNavigationPreservesPooledReadyIdentity() {

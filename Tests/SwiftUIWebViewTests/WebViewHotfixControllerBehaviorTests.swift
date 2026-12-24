@@ -6,12 +6,6 @@ import XCTest
 @testable import SwiftUIWebView
 
 @MainActor
-private final class HotfixPageThemeWebView: WKWebView {
-    var pageThemeColor: UIColor?
-    override var themeColor: UIColor? { pageThemeColor }
-}
-
-@MainActor
 private final class HotfixSafeAreaWindow: UIWindow {
     override var safeAreaInsets: UIEdgeInsets { UIEdgeInsets(top: 24, left: 6, bottom: 20, right: 6) }
 }
@@ -20,7 +14,6 @@ private final class HotfixSafeAreaWindow: UIWindow {
 @MainActor
 private final class HotfixPendingNavigationDelegate: NSObject, WKNavigationDelegate {
     let reachedPolicy: XCTestExpectation
-    var finishedNavigation: XCTestExpectation?
     var decision: ((WKNavigationActionPolicy) -> Void)?
     private var additionalDecisions: [(WKNavigationActionPolicy) -> Void] = []
     private var didReachPolicy = false
@@ -35,23 +28,13 @@ private final class HotfixPendingNavigationDelegate: NSObject, WKNavigationDeleg
             reachedPolicy.fulfill()
         }
     }
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        let expectation = finishedNavigation
-        finishedNavigation = nil
-        expectation?.fulfill()
-    }
-
-    func allow() { resolve(.allow) }
-
-    func cancel() { resolve(.cancel) }
-
-    private func resolve(_ policy: WKNavigationActionPolicy) {
+    func cancel() {
         let handler = decision
         decision = nil
         let additional = additionalDecisions
         additionalDecisions = []
-        handler?(policy)
-        additional.forEach { $0(policy) }
+        handler?(.cancel)
+        additional.forEach { $0(.cancel) }
     }
 }
 
@@ -149,6 +132,7 @@ private final class HotfixReaderRequestBoundary: NSObject, WKNavigationDelegate,
     func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {}
 }
 
+
 @MainActor
 private final class HotfixStreamingRequestBoundary: NSObject, WKNavigationDelegate, WKURLSchemeHandler {
     let committed: XCTestExpectation
@@ -177,6 +161,7 @@ private final class HotfixStreamingRequestBoundary: NSObject, WKNavigationDelega
 
 @MainActor
 final class WebViewHotfixControllerBehaviorTests: XCTestCase {
+
     func testDeferredSameURLPostPreservesBodyAndHeadersOnAttachment() async throws {
         var request = URLRequest(url: URL(string: "pending-request://fixture/document")!)
         request.httpMethod = "POST"
@@ -744,75 +729,6 @@ final class WebViewHotfixControllerBehaviorTests: XCTestCase {
         XCTAssertEqual(touchStarts, 0, "UIKit hit testing alone does not deliver a touch stream")
     }
 
-    func testQueuedInitialKVOUsesCurrentNativeLoadingProgress() async throws {
-        let navigator = WebViewNavigator()
-        navigator.shouldLoadFallbackOnAttach = false
-        let web = EnhancedWKWebView(frame: .zero, configuration: .init())
-        var state = WebViewState.empty
-        state.loadingProgress = 0.42
-
-        let currentProgress = expectation(description: "the held native load publishes positive progress")
-        let staleProgress = expectation(description: "stale KVO cannot replace current native progress")
-        staleProgress.isInverted = true
-        var currentPublication: XCTestExpectation? = currentProgress
-        var stalePublication: XCTestExpectation? = staleProgress
-        var idlePublication: XCTestExpectation?
-        let model = WebView(navigator: navigator, state: Binding(
-            get: { state },
-            set: { newState in
-                let oldProgress = state.loadingProgress
-                state = newState
-                guard newState.loadingProgress != oldProgress else { return }
-                if web.isLoading {
-                    guard let progress = newState.loadingProgress, progress == web.estimatedProgress else {
-                        stalePublication?.fulfill()
-                        stalePublication = nil
-                        return
-                    }
-                    if progress > 0 {
-                        currentPublication?.fulfill()
-                        currentPublication = nil
-                    }
-                } else if newState.loadingProgress == nil {
-                    idlePublication?.fulfill()
-                    idlePublication = nil
-                }
-            }
-        ))
-
-        let coordinator = model.makeCoordinatorForTesting()
-        let reachedPolicy = expectation(description: "WebKit holds the load at its native policy boundary")
-        let delegate = HotfixPendingNavigationDelegate(reachedPolicy)
-        web.navigationDelegate = delegate
-        defer {
-            delegate.cancel()
-            coordinator.tearDownBindingsForDetachedWebView(web)
-            web.navigationDelegate = nil
-        }
-
-        XCTAssertFalse(web.isLoading)
-        XCTAssertEqual(web.estimatedProgress, 0)
-        coordinator.setWebView(web)
-        // Starting the real load in the same actor turn leaves the idle initial
-        // receipts queued while the same WebView already reports a pending load.
-        let pageURL = try XCTUnwrap(URL(string: "https://controller.example/progress"))
-        XCTAssertNotNil(web.loadHTMLString("<main>Current native load</main>", baseURL: pageURL))
-        XCTAssertTrue(web.isLoading, "Native loading must change before the queued KVO handlers run")
-        await fulfillment(of: [reachedPolicy, currentProgress], timeout: 10)
-        await fulfillment(of: [staleProgress], timeout: 0.2)
-        stalePublication = nil
-        XCTAssertEqual(state.loadingProgress, web.estimatedProgress)
-
-        let finished = expectation(description: "WebKit finishes the held HTML navigation")
-        let cleared = expectation(description: "normal native completion publishes idle progress")
-        delegate.finishedNavigation = finished
-        idlePublication = cleared
-        delegate.allow()
-        await fulfillment(of: [finished, cleared], timeout: 10)
-        XCTAssertFalse(web.isLoading)
-        XCTAssertNil(state.loadingProgress)
-    }
-
     func testPendingInternalLoaderSuppressesActualInitialKVOPublicationsUntilSuperseded() async {
         let navigator = WebViewNavigator()
         navigator.shouldLoadFallbackOnAttach = false
@@ -1060,9 +976,6 @@ final class WebViewHotfixControllerBehaviorTests: XCTestCase {
         scroll.contentOffset = .zero
         controller.obscuredInsets = UIEdgeInsets(top: 40, left: 10, bottom: 30, right: 12)
         XCTAssertEqual(scroll.contentInset.top, 40)
-        if #available(iOS 26.0, *) {
-            XCTAssertEqual(controller.webView.obscuredContentInsets, scroll.contentInset)
-        }
         XCTAssertEqual(scroll.contentOffset.y, -scroll.adjustedContentInset.top, accuracy: 1)
         XCTAssertEqual(scroll.contentOffset.x, -scroll.adjustedContentInset.left, accuracy: 1)
         scroll.contentOffset = CGPoint(x: 60, y: 400)
@@ -1084,37 +997,43 @@ final class WebViewHotfixControllerBehaviorTests: XCTestCase {
         XCTAssertLessThan(scroll.contentInset.left + scroll.contentInset.right, controller.webView.bounds.width)
     }
 
-    func testPageBackgroundUsesPublicThemeColorAndConfiguredFallback() throws {
-        let colorSpace = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
-        func assertColor(_ actual: UIColor?, equals expected: UIColor,
-                         line: UInt = #line) throws {
-            let actual = try XCTUnwrap(actual?.cgColor.converted(
-                to: colorSpace, intent: .relativeColorimetric, options: nil), line: line)
-            let expected = try XCTUnwrap(expected.cgColor.converted(
-                to: colorSpace, intent: .relativeColorimetric, options: nil), line: line)
-            let actualComponents = try XCTUnwrap(actual.components, line: line)
-            let expectedComponents = try XCTUnwrap(expected.components, line: line)
-            XCTAssertEqual(actualComponents.count, expectedComponents.count, line: line)
-            for (actual, expected) in zip(actualComponents, expectedComponents) {
-                XCTAssertEqual(actual, expected, accuracy: 0.00001, line: line)
-            }
+    func testInsetLayoutWithScrollDelegatePreservesPinnedAndRestoredOffsets() {
+        let (window, controller) = host()
+        let navigator = WebViewNavigator()
+        navigator.shouldLoadFallbackOnAttach = false
+        let model = WebView(navigator: navigator, state: .constant(.empty))
+        let coordinator = model.makeCoordinatorForTesting()
+        let webView = controller.webView
+        let scrollView = webView.scrollView
+        coordinator.setWebView(webView)
+        scrollView.delegate = coordinator
+        defer {
+            coordinator.onScrollBottomStateChanged = nil
+            coordinator.tearDownBindingsForDetachedWebView(webView)
+            window.isHidden = true
+            window.rootViewController = nil
         }
+        scrollView.contentSize = CGSize(width: 640, height: 2000)
+        scrollView.contentOffset = CGPoint(x: -scrollView.adjustedContentInset.left,
+                                           y: -scrollView.adjustedContentInset.top)
+        var publications = 0
+        coordinator.onScrollBottomStateChanged = { _ in publications += 1 }
+        coordinator.lastPublishedScrollBottomState = nil
+        controller.obscuredInsets = UIEdgeInsets(top: 40, left: 10, bottom: 30, right: 12)
+        controller.view.setNeedsLayout()
+        controller.view.layoutIfNeeded()
+        XCTAssertGreaterThan(publications, 0)
+        XCTAssertEqual(scrollView.contentOffset.y, -scrollView.adjustedContentInset.top, accuracy: 1)
 
-        let webView = HotfixPageThemeWebView(frame: .zero)
-        let configuration = WebViewConfig(
-            backgroundColor: .red, usesSampledPageTopColorForUnderPageBackground: true
-        )
-        webView.pageThemeColor = .blue
-        webView.applyUnderPageBackgroundColor(config: configuration)
-        try assertColor(webView.underPageBackgroundColor, equals: UIColor.blue)
-        try assertColor(webView.resolvedUnderPageBackgroundColor(config: configuration), equals: UIColor.blue)
-
-        webView.applyUnderPageBackgroundColor(config: configuration, allowSampledPageTopColor: false)
-        try assertColor(webView.underPageBackgroundColor, equals: UIColor(Color.red))
-        webView.pageThemeColor = nil
-        webView.applyUnderPageBackgroundColor(config: configuration)
-        try assertColor(webView.underPageBackgroundColor, equals: UIColor(Color.red))
-        try assertColor(webView.resolvedUnderPageBackgroundColor(config: configuration), equals: UIColor(Color.red))
+        scrollView.contentOffset = CGPoint(x: 60, y: 400)
+        for top in stride(from: CGFloat(50), through: 90, by: 10) {
+            coordinator.lastPublishedScrollBottomState = nil
+            controller.obscuredInsets = UIEdgeInsets(top: top, left: 20, bottom: 40, right: 22)
+            controller.view.setNeedsLayout()
+            controller.view.layoutIfNeeded()
+            XCTAssertEqual(scrollView.contentOffset.x, 60, accuracy: 1)
+            XCTAssertEqual(scrollView.contentOffset.y, 400, accuracy: 1)
+        }
     }
 
     func testZeroLayoutDefersClearanceUntilUsableViewport() {

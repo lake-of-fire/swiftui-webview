@@ -486,6 +486,10 @@ enum WebViewTrustedUserActionBroker {
                     'button.mnb-tracking-button[data-completion-action="restart"]'
                 )) {
                     register(control, ['startOver']);
+                } else if (control.matches('button.toc-chapter-action-button')) {
+                    register(control, ['ebookTOCChapterAction']);
+                } else if (control.matches('button.manabi-book-endcap-action')) {
+                    register(control, ['ebookBookAction', 'ebookFinishBookRequest']);
                 } else if (control.matches('button.mnb-tracking-button')) {
                     register(
                         control,
@@ -511,7 +515,10 @@ enum WebViewTrustedUserActionBroker {
                     + ' #mnb-tracking-section-subscription-preview-inline-notice-unlock,'
                     + ' #mnb-tracking-section-subscription-preview-inline-notice-disable-highlights,'
                     + ' #nav-primary-text, #nav-hidden-primary-text,'
-                    + ' #nav-title-location-label, button.mnb-tracking-button'
+                    + ' #nav-title-location-label,'
+                    + ' button.toc-chapter-action-button,'
+                    + ' button.manabi-book-endcap-action,'
+                    + ' button.mnb-tracking-button'
                 )?.forEach(registerControl);
             };
             const installRegistry = () => {

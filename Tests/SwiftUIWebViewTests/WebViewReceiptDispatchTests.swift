@@ -17,6 +17,8 @@ private struct CapturedReceiptLifetime: Sendable {
 
 @MainActor
 final class WebViewReceiptDispatchTests: XCTestCase {
+    private static let webViewPool = WebViewTestPool()
+
     func testOrdinaryReceiptKeepsItsPreDispatchLifetime() async throws {
         try await assertReceiptLifetime(usesBrokerDeferral: false)
     }
@@ -114,10 +116,7 @@ final class WebViewReceiptDispatchTests: XCTestCase {
         let navigator = WebViewNavigator()
         let model = WebView(navigator: navigator, state: .constant(.empty))
         let coordinator = model.makeCoordinatorForTesting(messageHandlers: handlers)
-        let view = EnhancedWKWebView(
-            frame: CGRect(x: 0, y: 0, width: 320, height: 480),
-            configuration: WKWebViewConfiguration()
-        )
+        let view = Self.webViewPool.reusableSingle()
         coordinator.setWebView(view)
         coordinator.reconcileMessageHandlers(
             on: view, requiredHandlers: [name], environmentHandlerNames: [name]
@@ -126,7 +125,9 @@ final class WebViewReceiptDispatchTests: XCTestCase {
         defer {
             view.stopLoading()
             coordinator.tearDownBindingsForDetachedWebView(view)
+            view.configuration.userContentController.removeScriptMessageHandler(forName: name)
             view.navigationDelegate = nil
+            view.resetPooledContentNavigation()
         }
         let script = "<script>window.webkit.messageHandlers.\(name).postMessage(\(payload))</script>"
         let html = inChildFrame ? "<iframe srcdoc=\"\(script)\"></iframe>" : script

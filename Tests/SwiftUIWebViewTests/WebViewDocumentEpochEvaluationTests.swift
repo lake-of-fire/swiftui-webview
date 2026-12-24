@@ -15,13 +15,6 @@ private final class DocumentEpochSource {
     }
 }
 
-private final class DocumentEpochFrameProbe: NSObject, WKScriptMessageHandler {
-    var receive: ((WKScriptMessage) -> Void)?
-    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-        receive?(message)
-    }
-}
-
 @MainActor
 final class WebViewDocumentEpochEvaluationTests: XCTestCase {
     private enum Route: CaseIterable { case primary, required, duplicate, optional, strict }
@@ -34,11 +27,13 @@ final class WebViewDocumentEpochEvaluationTests: XCTestCase {
         let source: DocumentEpochSource
     }
 
+    private static let webViewPool = WebViewTestPool()
+
     private func fixture(committed: Bool = true) -> Fixture {
         let navigator = WebViewNavigator(), caller = WebViewScriptCaller()
         let model = WebView(navigator: navigator, state: .constant(.empty))
         let coordinator = model.makeCoordinatorForTesting()
-        let view = EnhancedWKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480), configuration: WKWebViewConfiguration())
+        let view = Self.webViewPool.reusableSingle()
         let source = DocumentEpochSource()
         coordinator.updateScriptCaller(caller)
         coordinator.setWebView(view)
@@ -129,24 +124,9 @@ final class WebViewDocumentEpochEvaluationTests: XCTestCase {
         XCTAssertEqual(f.source.calls, 2)
     }
 
-    private func childFrames(in view: WKWebView) async throws -> [WKFrameInfo] {
-        let received = expectation(description: "two real child frames")
-        received.expectedFulfillmentCount = 2
-        var frames: [String: WKFrameInfo] = [:]
-        let probe = DocumentEpochFrameProbe()
-        probe.receive = { message in
-            guard let id = message.body as? String, frames[id] == nil else { return }
-            frames[id] = message.frameInfo
-            received.fulfill()
-        }
-        view.configuration.userContentController.add(probe, name: "documentEpoch")
-        defer { view.configuration.userContentController.removeScriptMessageHandler(forName: "documentEpoch") }
-        view.loadHTMLString("""
-            <iframe srcdoc="<script>window.webkit.messageHandlers.documentEpoch.postMessage('one')</script>"></iframe>
-            <iframe srcdoc="<script>window.webkit.messageHandlers.documentEpoch.postMessage('two')</script>"></iframe>
-            """, baseURL: URL(string: "https://example.invalid/document-epoch"))
-        await fulfillment(of: [received], timeout: 10)
-        return [try XCTUnwrap(frames["one"]), try XCTUnwrap(frames["two"])]
+    private func childFrames(in _: WKWebView) async throws -> [WKFrameInfo] {
+        let shared = try await WebViewSharedFrameFixture.frames(in: self)
+        return [shared.first, shared.second]
     }
 
     func testLaterChildNavigationRejectsWholeOptionalAndStrictAggregate() async throws {

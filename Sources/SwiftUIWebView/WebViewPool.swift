@@ -14,7 +14,7 @@ public struct WebViewPoolContentID: Equatable, Hashable, Sendable {
 }
 
 /// Classifies a delegate receipt without rejecting untracked WebKit navigation.
-/// Only an exact known or displaced receipt can be proven stale.
+/// Only an exact previously admitted receipt can be proven stale.
 internal enum WebViewNavigationCallbackDisposition: Equatable {
     case current
     case stale
@@ -36,9 +36,6 @@ internal struct WebViewPoolContentNavigationGate<Navigation: AnyObject> {
     }
 
     private var knownNavigations = [WeakNavigation]()
-    // A native load can return after its issuing navigator lost the physical
-    // host. Record that exact callback without replacing the host's newer state.
-    private var displacedNavigations = [WeakNavigation]()
     private var latestNavigation: WeakNavigation?
     private var pendingNavigation: PendingNavigation?
     private(set) var readyContentID: WebViewPoolContentID?
@@ -86,25 +83,11 @@ internal struct WebViewPoolContentNavigationGate<Navigation: AnyObject> {
         readyContentID = nil
     }
 
-    mutating func recordDisplacedNavigation(_ navigation: Navigation) {
-        displacedNavigations.removeAll { $0.value == nil }
-        if !isDisplacedNavigation(navigation) {
-            displacedNavigations.append(WeakNavigation(navigation))
-        }
-    }
-
-    func isDisplacedNavigation(_ navigation: Navigation) -> Bool {
-        displacedNavigations.contains { $0.value === navigation }
-    }
-
     mutating func navigationCallbackDisposition(
         for navigation: Navigation?
     ) -> WebViewNavigationCallbackDisposition {
         guard let navigation else { return .unknown }
         compactKnownNavigations()
-        if isDisplacedNavigation(navigation) {
-            return .stale
-        }
         if latestNavigation?.value === navigation {
             return .current
         }
@@ -123,7 +106,7 @@ internal struct WebViewPoolContentNavigationGate<Navigation: AnyObject> {
 
     @discardableResult
     mutating func handleNavigationFinished(_ navigation: Navigation?) -> Bool {
-        guard let navigation, !isDisplacedNavigation(navigation) else { return false }
+        guard let navigation else { return false }
         defer { removeKnownNavigation(navigation) }
         guard let pendingNavigation,
               pendingNavigation.navigation === navigation else {
@@ -136,7 +119,7 @@ internal struct WebViewPoolContentNavigationGate<Navigation: AnyObject> {
 
     @discardableResult
     mutating func handleNavigationFailed(_ navigation: Navigation?) -> Bool {
-        guard let navigation, !isDisplacedNavigation(navigation) else { return false }
+        guard let navigation else { return false }
         defer { removeKnownNavigation(navigation) }
         guard let pendingNavigation,
               pendingNavigation.navigation === navigation else {
@@ -187,7 +170,6 @@ internal struct WebViewPoolContentNavigationGate<Navigation: AnyObject> {
 
     private mutating func compactKnownNavigations() {
         knownNavigations.removeAll { $0.value == nil }
-        displacedNavigations.removeAll { $0.value == nil }
         if latestNavigation?.value == nil {
             latestNavigation = nil
         }
@@ -208,6 +190,8 @@ public final class WebViewPrewarmer: ObservableObject {
     public init(
         warmUpCount: Int = 0,
         keepAliveCount: Int = 0,
+        totalCountTarget: Int? = nil,
+        skipsResetLoadOnImmediateCheckout: Bool = false,
         defaultResetURL: URL? = nil,
         debugLabel: String? = nil
     ) {
@@ -215,8 +199,12 @@ public final class WebViewPrewarmer: ObservableObject {
             warmUpCount: warmUpCount,
             keepAliveCount: keepAliveCount
         )
+        pool.skipsResetLoadOnImmediateCheckout = skipsResetLoadOnImmediateCheckout
         pool.defaultResetURL = defaultResetURL
         pool.debugLabel = debugLabel
+        if let totalCountTarget {
+            pool.totalCountTarget = totalCountTarget
+        }
     }
 }
 
@@ -246,12 +234,31 @@ public final class WebViewPool: ObservableObject {
         }
     }
 
+    private final class RetainedWebViewsStorage: @unchecked Sendable {
+        var objects = [EnhancedWKWebView]()
+        var preloadedStartupWebView: EnhancedWKWebView?
+        var onDequeue: ((EnhancedWKWebView) -> Void)?
+    }
+
+    private let retainedStorage = RetainedWebViewsStorage()
+
     public var onEnqueue: ((EnhancedWKWebView) -> Void)?
-    public var onDequeue: ((EnhancedWKWebView) -> Void)?
+    public var onDequeue: ((EnhancedWKWebView) -> Void)? {
+        get { retainedStorage.onDequeue }
+        set { retainedStorage.onDequeue = newValue }
+    }
     public var defaultResetURL: URL?
+    public var skipsResetLoadOnImmediateCheckout = false
     public var debugLabel: String?
 
-    private var warmedUpObjects = [EnhancedWKWebView]()
+    private var warmedUpObjects: [EnhancedWKWebView] {
+        get { retainedStorage.objects }
+        set { retainedStorage.objects = newValue }
+    }
+    private var preloadedStartupWebView: EnhancedWKWebView? {
+        get { retainedStorage.preloadedStartupWebView }
+        set { retainedStorage.preloadedStartupWebView = newValue }
+    }
     private var leasedObjectIdentifiers = Set<ObjectIdentifier>()
     private var creationClosure: (() -> EnhancedWKWebView)?
     private var isInvalidated = false
@@ -264,8 +271,16 @@ public final class WebViewPool: ObservableObject {
         return max(0, warmUpCount) + max(0, keepAliveCount)
     }
 
+    private var preloadedStartupCount: Int {
+        preloadedStartupWebView == nil ? 0 : 1
+    }
+
+    private var targetWarmedObjectsCount: Int {
+        max(0, targetRetainedCount - preloadedStartupCount)
+    }
+
     public var retainedCount: Int {
-        warmedUpObjects.count
+        warmedUpObjects.count + preloadedStartupCount
     }
 
     public var leasedCount: Int {
@@ -285,13 +300,41 @@ public final class WebViewPool: ObservableObject {
 #endif
     }
 
+    @MainActor
+    private static func releasePreloadedStartupWebView(
+        _ webView: EnhancedWKWebView,
+        onDequeue: ((EnhancedWKWebView) -> Void)?
+    ) {
+#if os(iOS)
+        WarmWebViewShelf.shared.remove(webView)
+#endif
+        onDequeue?(webView)
+        webView.resetForReuse(resetURL: nil)
+    }
+
+    @MainActor
+    private static func drainStorage(_ storage: RetainedWebViewsStorage) {
+        if let preloaded = storage.preloadedStartupWebView {
+            storage.preloadedStartupWebView = nil
+            releasePreloadedStartupWebView(preloaded, onDequeue: storage.onDequeue)
+        }
+        for webView in storage.objects {
+            storage.onDequeue?(webView)
+            webView.resetForReuse(resetURL: nil)
+        }
+        storage.objects.removeAll()
+    }
+
     deinit {
-        MainActor.assumeIsolated {
-            for webView in warmedUpObjects {
-                onDequeue?(webView)
-                webView.resetForReuse(resetURL: nil)
+        let storage = retainedStorage
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                Self.drainStorage(storage)
             }
-            warmedUpObjects.removeAll()
+        } else {
+            Task { @MainActor in
+                Self.drainStorage(storage)
+            }
         }
     }
 
@@ -323,7 +366,7 @@ public final class WebViewPool: ObservableObject {
             return
         }
         log(event: "prepare.begin")
-        while warmedUpObjects.count < targetRetainedCount {
+        while warmedUpObjects.count < targetWarmedObjectsCount {
             retainNewWebView(
                 using: creationClosure,
                 event: "prepare.created"
@@ -348,7 +391,7 @@ public final class WebViewPool: ObservableObject {
 
     private func rebalanceRetainedObjects() {
         guard !isInvalidated else { return }
-        while warmedUpObjects.count > targetRetainedCount {
+        while warmedUpObjects.count > targetWarmedObjectsCount {
             let webView = warmedUpObjects.removeLast()
             onDequeue?(webView)
             webView.resetForReuse(resetURL: defaultResetURL)
@@ -361,6 +404,18 @@ public final class WebViewPool: ObservableObject {
     }
 
 #if os(iOS)
+    public static func attachWarmShelfIfNeeded(to window: UIWindow?) {
+        WarmWebViewShelf.shared.attach(to: window)
+    }
+
+    public static func addToWarmShelf(_ webView: WKWebView, keepVisibleForPreload: Bool = false) {
+        WarmWebViewShelf.shared.add(webView, keepVisibleForPreload: keepVisibleForPreload)
+    }
+
+    public static func removeFromWarmShelf(_ webView: WKWebView) {
+        WarmWebViewShelf.shared.remove(webView)
+    }
+
     public func attachWarmShelfIfNeeded(to window: UIWindow?) {
         WarmWebViewShelf.shared.attach(to: window)
         prepareIfPossible()
@@ -371,6 +426,20 @@ public final class WebViewPool: ObservableObject {
         dequeue(preferredContentID: nil, createIfNeeded: createIfNeeded)
     }
 
+    /// Seeds a single pre-navigated startup `EnhancedWKWebView` so the very
+    /// next `dequeue` adopts it directly without resetting or reloading it.
+    public func seedPreloadedStartupWebView(_ webView: EnhancedWKWebView) {
+        guard !isInvalidated else {
+            Self.releasePreloadedStartupWebView(webView, onDequeue: onDequeue)
+            return
+        }
+        if let existing = preloadedStartupWebView, existing !== webView {
+            Self.releasePreloadedStartupWebView(existing, onDequeue: onDequeue)
+        }
+        preloadedStartupWebView = webView
+        rebalanceRetainedObjects()
+    }
+
     public func dequeue(
         preferredContentID: WebViewPoolContentID?,
         createIfNeeded: @escaping () -> EnhancedWKWebView
@@ -378,6 +447,24 @@ public final class WebViewPool: ObservableObject {
         guard !isInvalidated else {
             log(event: "dequeue.unpooled.invalidated")
             return createIfNeeded()
+        }
+        if let preloaded = preloadedStartupWebView {
+            preloadedStartupWebView = nil
+#if os(iOS)
+            WarmWebViewShelf.shared.remove(preloaded)
+#endif
+            leasedObjectIdentifiers.insert(ObjectIdentifier(preloaded))
+            onDequeue?(preloaded)
+            rebalanceRetainedObjects()
+            preloaded.isHidden = false
+            log(
+                event: "dequeue",
+                extra: [
+                    "source": "preloaded.startup",
+                    "webView": webViewIdentifier(preloaded)
+                ]
+            )
+            return preloaded
         }
         // `createIfNeeded` belongs only to this checkout. Retaining an arbitrary
         // caller fallback here can capture its SwiftUI view, navigator, bindings,
@@ -391,6 +478,20 @@ public final class WebViewPool: ObservableObject {
         if warmedUpObjects.isEmpty,
            targetRetainedCount > 0,
            creationClosure != nil {
+            if skipsResetLoadOnImmediateCheckout {
+                let webView = createIfNeeded()
+                leasedObjectIdentifiers.insert(ObjectIdentifier(webView))
+                onDequeue?(webView)
+                webView.isHidden = false
+                log(
+                    event: "dequeue",
+                    extra: [
+                        "source": "new.skipReset",
+                        "webView": webViewIdentifier(webView)
+                    ]
+                )
+                return webView
+            }
             retainNewWebView(
                 using: createIfNeeded,
                 event: "dequeue.seededCurrent"
@@ -414,7 +515,9 @@ public final class WebViewPool: ObservableObject {
             // fallback is the exact construction contract for this checkout and
             // may carry newer configuration or URL-scheme-handler ownership.
             webView = createIfNeeded()
-            webView.warmUpIfNeeded(resetURL: defaultResetURL)
+            if !skipsResetLoadOnImmediateCheckout {
+                webView.warmUpIfNeeded(resetURL: defaultResetURL)
+            }
             source = "new"
         }
         leasedObjectIdentifiers.insert(ObjectIdentifier(webView))
@@ -434,11 +537,12 @@ public final class WebViewPool: ObservableObject {
         let effectiveResetURL = resetURL ?? defaultResetURL
         let webViewID = ObjectIdentifier(webView)
         leasedObjectIdentifiers.remove(webViewID)
-        guard !warmedUpObjects.contains(where: { $0 === webView }) else {
+        guard preloadedStartupWebView !== webView,
+              !warmedUpObjects.contains(where: { $0 === webView }) else {
             log(event: "enqueue.skip.duplicate", extra: ["webView": String(describing: webViewID)])
             return
         }
-        if warmedUpObjects.count < targetRetainedCount {
+        if warmedUpObjects.count < targetWarmedObjectsCount {
             webView.resetForReuse(resetURL: effectiveResetURL)
             warmedUpObjects.append(webView)
             onEnqueue?(webView)
@@ -457,6 +561,10 @@ public final class WebViewPool: ObservableObject {
 
     public func removeAll(resetURL: URL? = nil) {
         let effectiveResetURL = resetURL ?? defaultResetURL
+        if let preloaded = preloadedStartupWebView {
+            preloadedStartupWebView = nil
+            Self.releasePreloadedStartupWebView(preloaded, onDequeue: onDequeue)
+        }
         for webView in warmedUpObjects {
             onDequeue?(webView)
             webView.resetForReuse(resetURL: effectiveResetURL)
@@ -511,11 +619,15 @@ public final class WebViewPool: ObservableObject {
 
 private extension EnhancedWKWebView {
     func resetForReuse(resetURL: URL?) {
+        clearStartupPreload()
         cancelPendingPooledContentNavigation()
         stopLoading()
         if let resetURL {
+            didIssueInitialNavigation = true
             let navigation = load(URLRequest(url: resetURL))
             beginUnkeyedNavigation(navigation: navigation)
+        } else {
+            didIssueInitialNavigation = false
         }
     }
 
@@ -533,33 +645,81 @@ final class WarmWebViewShelf {
     static let shared = WarmWebViewShelf()
     private(set) var hostView: UIView = {
         let view = UIView(frame: .zero)
-        view.isHidden = true
+        view.isHidden = false
         view.isUserInteractionEnabled = false
+        view.accessibilityElementsHidden = true
+        view.clipsToBounds = true
         return view
     }()
+    private weak var activeStartupPreloadWebView: WKWebView?
 
     private init() {}
 
     func attach(to window: UIWindow?) {
         guard let window else { return }
-        if hostView.superview == nil {
-            window.addSubview(hostView)
-            hostView.frame = CGRect(x: -1000, y: -1000, width: 1, height: 1)
+        if hostView.superview == nil || hostView.window == nil {
+            window.insertSubview(hostView, at: 0)
         }
+        updateHostLayout()
     }
 
-    func add(_ webView: WKWebView) {
-        guard webView.superview !== hostView else { return }
-        hostView.addSubview(webView)
-        webView.isHidden = true
-        webView.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
+    func add(_ webView: WKWebView, keepVisibleForPreload: Bool = false) {
+        if webView.superview !== hostView {
+            hostView.addSubview(webView)
+        }
+        if keepVisibleForPreload {
+            activeStartupPreloadWebView = webView
+            webView.isHidden = false
+            webView.alpha = 1
+            updateHostLayout()
+        } else {
+            webView.isHidden = true
+            webView.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
+            if activeStartupPreloadWebView === webView {
+                activeStartupPreloadWebView = nil
+                updateHostLayout()
+            }
+        }
     }
 
     func remove(_ webView: WKWebView) {
         if webView.superview === hostView {
             webView.removeFromSuperview()
         }
+        if activeStartupPreloadWebView === webView {
+            activeStartupPreloadWebView = nil
+            updateHostLayout()
+        } else if activeStartupPreloadWebView == nil && (hostView.alpha != 1 || !hostView.clipsToBounds) {
+            updateHostLayout()
+        }
+        webView.alpha = 1
         webView.isHidden = false
+    }
+
+    private func updateHostLayout() {
+        if let preload = activeStartupPreloadWebView, preload.superview !== hostView {
+            activeStartupPreloadWebView = nil
+        }
+        if let preload = activeStartupPreloadWebView,
+           let window = hostView.window ?? (hostView.superview as? UIWindow) {
+            if window.subviews.first !== hostView {
+                window.insertSubview(hostView, at: 0)
+            }
+            hostView.frame = window.bounds
+            hostView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            hostView.clipsToBounds = false
+            hostView.alpha = 0.01
+            hostView.isHidden = false
+            preload.frame = hostView.bounds
+            preload.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            preload.alpha = 1
+            preload.isHidden = false
+        } else {
+            hostView.autoresizingMask = []
+            hostView.frame = CGRect(x: -10000, y: -10000, width: 1, height: 1)
+            hostView.clipsToBounds = true
+            hostView.alpha = 1
+        }
     }
 }
 #endif

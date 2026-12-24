@@ -37,6 +37,8 @@ private final class ReceiptOwnershipState {
 /// restores only the old scheduler and verifies assertion failures, not timeouts.
 @MainActor
 final class WebViewReceiptOwnershipTests: XCTestCase {
+    private static let webViewPool = WebViewTestPool()
+
     func testOrdinaryStaleReceiptRejectsWhileFreshLifetimeSucceeds() async throws {
         try await assertFreshSuccess(brokerDeferred: false)
     }
@@ -198,10 +200,7 @@ final class WebViewReceiptOwnershipTests: XCTestCase {
         navigator.shouldLoadFallbackOnAttach = false
         let model = WebView(navigator: navigator, state: .constant(.empty))
         let coordinator = model.makeCoordinatorForTesting(messageHandlers: handlers)
-        let view = EnhancedWKWebView(
-            frame: CGRect(x: 0, y: 0, width: 320, height: 480),
-            configuration: WKWebViewConfiguration()
-        )
+        let view = Self.webViewPool.acquire()
         coordinator.setWebView(view)
         coordinator.reconcileMessageHandlers(
             on: view, requiredHandlers: [name], environmentHandlerNames: [name]
@@ -223,12 +222,14 @@ final class WebViewReceiptOwnershipTests: XCTestCase {
         defer {
             view.stopLoading()
             coordinator.tearDownBindingsForDetachedWebView(view)
+            view.configuration.userContentController.removeScriptMessageHandler(forName: name)
             view.navigationDelegate = nil
 #if os(iOS)
             window.isHidden = true
             view.removeFromSuperview()
             window.rootViewController = nil
 #endif
+            Self.webViewPool.release(view)
         }
         try await operation(view)
     }

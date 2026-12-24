@@ -34,27 +34,8 @@ final class WebViewAggregateFrameResultTests: XCTestCase {
     private enum Change { case remove, replace, removeThenError }
 
     private func fixture() async throws -> Fixture {
-        let ready = expectation(description: "three real child frames")
-        ready.expectedFulfillmentCount = 3
-        var handles: [String: WKFrameInfo] = [:]
-        let probe = AggregateFrameProbe()
-        probe.receive = { message in
-            guard let name = message.body as? String, handles[name] == nil else { return }
-            handles[name] = message.frameInfo
-            ready.fulfill()
-        }
-        let configuration = WKWebViewConfiguration()
-        configuration.userContentController.add(probe, name: "aggregateProbe")
-        defer { configuration.userContentController.removeScriptMessageHandler(forName: "aggregateProbe") }
-        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480), configuration: configuration)
-        view.loadHTMLString("""
-            <iframe srcdoc="<script>window.webkit.messageHandlers.aggregateProbe.postMessage('a')</script>"></iframe>
-            <iframe srcdoc="<script>window.webkit.messageHandlers.aggregateProbe.postMessage('b')</script>"></iframe>
-            <iframe srcdoc="<script>window.webkit.messageHandlers.aggregateProbe.postMessage('replacement')</script>"></iframe>
-            """, baseURL: URL(string: "https://example.invalid/aggregate"))
-        await fulfillment(of: [ready], timeout: 10)
-        return Fixture(view: view, first: try XCTUnwrap(handles["a"]),
-                       second: try XCTUnwrap(handles["b"]), replacement: try XCTUnwrap(handles["replacement"]))
+        let shared = try await WebViewSharedFrameFixture.frames(in: self)
+        return Fixture(view: shared.view, first: shared.first, second: shared.second, replacement: shared.third)
     }
 
     private func caller(_ source: AggregateFrameSource, _ fixture: Fixture) -> WebViewScriptCaller {

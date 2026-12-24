@@ -10,11 +10,12 @@ import WebKit
 @MainActor
 final class WebViewNativeLookupHitTestStoreTests: XCTestCase {
 #if os(macOS)
-    func testMacHostRoutesBlankPointToWebViewWhileClaimingSegmentPoint() {
+    func testMacHostPassesPointerEventsToWebKitAndRecognizesSegmentClicks() throws {
         let webView = EnhancedWKWebView(
             frame: CGRect(x: 0, y: 0, width: 320, height: 480),
             configuration: WKWebViewConfiguration()
         )
+        let originalRecognizers = webView.gestureRecognizers
         let host = WebViewHostNSView(webView: webView)
         let window = NSWindow(
             contentRect: CGRect(x: 0, y: 0, width: 320, height: 480),
@@ -23,6 +24,7 @@ final class WebViewNativeLookupHitTestStoreTests: XCTestCase {
             defer: false
         )
         window.contentView = host
+        defer { host.teardownNativeLookupHitTest(); window.contentView = nil }
         host.layoutSubtreeIfNeeded()
 
         let store = WebViewNativeLookupHitTestStore()
@@ -36,16 +38,29 @@ final class WebViewNativeLookupHitTestStoreTests: XCTestCase {
         XCTAssertEqual(host.frame.size, CGSize(width: 320, height: 480))
         XCTAssertEqual(webView.frame.size, host.frame.size)
         XCTAssertTrue(store.containsClaimableTarget(at: CGPoint(x: 16, y: 16)))
-        let overlay = host.subviews.last
-        XCTAssertTrue(overlay?.hitTest(CGPoint(x: 16, y: 16)) === overlay)
-
+        // WebKit receives raw pointer events, including drags on text. The
+        // recognizer attached to WebKit owns the native lookup interaction.
+        let overlay = try XCTUnwrap(host.subviews.last)
+        XCTAssertNil(overlay.hitTest(CGPoint(x: 16, y: 16)))
         let segmentPoint = host.convert(CGPoint(x: 16, y: 16), to: host.superview)
-        let segmentHit = host.hitTest(segmentPoint)
-        XCTAssertNotNil(segmentHit)
-        XCTAssertFalse(
-            segmentHit === webView || segmentHit?.isDescendant(of: webView) == true,
-            "A segment hit should be claimed by the native overlay; subviews=\(host.subviews.map { "\(type(of: $0)):\($0.frame)" })"
-        )
+        let segmentHit = try XCTUnwrap(host.hitTest(segmentPoint))
+        XCTAssertTrue(segmentHit === webView || segmentHit.isDescendant(of: webView))
+        let addedClicks = webView.gestureRecognizers.compactMap { $0 as? NSClickGestureRecognizer }
+            .filter { click in !originalRecognizers.contains { $0 === click } }
+        XCTAssertEqual(addedClicks.count, 1)
+        let click = try XCTUnwrap(addedClicks.first)
+        XCTAssertFalse(click.delaysPrimaryMouseButtonEvents)
+        XCTAssertEqual(click.numberOfClicksRequired, 1)
+        let event = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: host.convert(CGPoint(x: 16, y: 16), to: nil),
+            modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+        ))
+        let location = overlay.convert(event.locationInWindow, from: nil)
+        XCTAssertEqual(location, CGPoint(x: 16, y: 16))
+        XCTAssertEqual(store.hitTarget(at: location, in: overlay.bounds.size)?.elementID, "visible-word")
+        click.mouseDown(with: event)
+        XCTAssertEqual(store.activeNativeTouchElementID, "visible-word")
 
         let blankPoint = host.convert(CGPoint(x: 200, y: 300), to: host.superview)
         let blankHit = host.hitTest(blankPoint)
@@ -53,17 +68,10 @@ final class WebViewNativeLookupHitTestStoreTests: XCTestCase {
             blankHit === webView || blankHit?.isDescendant(of: webView) == true,
             "A blank click must reach WebKit instead of the native segment overlay"
         )
-        if let target = store.hitTarget(at: CGPoint(x: 16, y: 16)) {
-            store.beginNativeTouchStream(on: target)
-            let blankAfterLookup = host.hitTest(blankPoint)
-            XCTAssertTrue(
-                blankAfterLookup === webView || blankAfterLookup?.isDescendant(of: webView) == true,
-                "An active native touch stream must not make the blank area claimable"
-            )
-        } else {
-            XCTFail("Expected the visible segment target")
-        }
-        window.contentView = nil
+        host.cancelNativeLookupForSlidePageTurn()
+        XCTAssertNil(store.activeNativeTouchElementID)
+        let hitAfterCancellation = try XCTUnwrap(host.hitTest(blankPoint))
+        XCTAssertTrue(hitAfterCancellation === webView || hitAfterCancellation.isDescendant(of: webView))
     }
 #endif
 
@@ -148,45 +156,66 @@ final class WebViewNativeLookupHitTestStoreTests: XCTestCase {
         store.onActiveLookupBlankTap = { closeCount += 1 }
 
         XCTAssertFalse(store.closeActiveLookupFromBlankTapIfNeeded())
+        XCTAssertFalse(store.shouldSuppressUnhandledTapForNativeLookup)
 
         store.activeLookupElementID = { "segment" }
         XCTAssertTrue(store.closeActiveLookupFromBlankTapIfNeeded())
         XCTAssertEqual(closeCount, 1)
+        XCTAssertTrue(
+            store.shouldSuppressUnhandledTapForNativeLookup,
+            "Dismissing an active lookup via blank tap must suppress the paired unhandled tap from also toggling navigation chrome"
+        )
 
         store.updateWebTextSelection(active: true)
         XCTAssertFalse(store.closeActiveLookupFromBlankTapIfNeeded())
         XCTAssertEqual(closeCount, 1)
     }
 
-    func testNativeBlankDismissalConsumesOnlyItsPairedWebTap() {
+    @MainActor
+    func testLookupPresentedWithoutElementIDAndActiveTargetDismissalSuppressPagination() {
         let store = WebViewNativeLookupHitTestStore()
-        store.activeLookupElementID = { "segment" }
-        var suppressedDuringDismissal = false
-        store.onActiveLookupBlankTap = { [weak store] in
-            suppressedDuringDismissal = store?.shouldSuppressUnhandledTapForNativeLookup == true
-        }
-        store.updateWebTextSelection(active: true)
-        XCTAssertFalse(store.closeActiveLookupFromBlankTapIfNeeded())
-        XCTAssertFalse(store.shouldSuppressUnhandledTapForNativeLookup)
-        store.updateWebTextSelection(active: false)
-        XCTAssertTrue(store.closeActiveLookupFromBlankTapIfNeeded())
-        XCTAssertTrue(suppressedDuringDismissal)
-        var replacementDismissals = 0
-        store.activeLookupElementID = { "replacement" }
-        store.onActiveLookupBlankTap = { replacementDismissals += 1 }
-        XCTAssertTrue(store.handleUnhandledWebTap())
-        XCTAssertEqual(replacementDismissals, 0)
-        XCTAssertTrue(store.handleUnhandledWebTap())
-        XCTAssertEqual(replacementDismissals, 1)
-
-        // A dismissal initiated by the web tap itself has no second event to consume.
+        var closeCount = 0
+        var activeTargetDismissCount = 0
+        var jsSuppressCount = 0
         store.activeLookupElementID = { nil }
-        XCTAssertFalse(store.handleUnhandledWebTap())
-        store.activeLookupElementID = { "another" }
-        XCTAssertFalse(store.shouldSuppressUnhandledTapForNativeLookup)
+        store.isLookupPresented = { true }
+        store.onActiveLookupBlankTap = { closeCount += 1 }
+        store.onActiveTargetTouchDown = { _ in activeTargetDismissCount += 1 }
+        store.onLookupDismissedForPaginationSuppression = { jsSuppressCount += 1 }
+
+        XCTAssertTrue(store.hasActiveLookupForInteraction)
+        XCTAssertTrue(store.shouldSuppressSideButtonPageTurnForNativeLookup)
         XCTAssertTrue(store.closeActiveLookupFromBlankTapIfNeeded())
-        store.removeAllTargets()
-        XCTAssertFalse(store.shouldSuppressUnhandledTapForNativeLookup)
+        XCTAssertEqual(closeCount, 1)
+        XCTAssertEqual(jsSuppressCount, 1)
+
+        // Even after lookup reports dismissed, cooldown keeps suppression active.
+        store.isLookupPresented = { false }
+        XCTAssertFalse(store.hasActiveLookupForInteraction)
+        XCTAssertTrue(store.shouldSuppressUnhandledTapForNativeLookup)
+        XCTAssertTrue(store.shouldSuppressSideButtonPageTurnForNativeLookup)
+
+        let freshStore = WebViewNativeLookupHitTestStore()
+        var freshTargetDismissCount = 0
+        var freshSuppressCount = 0
+        freshStore.onActiveTargetTouchDown = { _ in freshTargetDismissCount += 1 }
+        freshStore.onLookupDismissedForPaginationSuppression = { freshSuppressCount += 1 }
+        let target = WebViewNativeLookupHitTarget(
+            elementID: "word-1",
+            rects: [CGRect(x: 10, y: 20, width: 40, height: 20)]
+        )
+        freshStore.dismissActiveLookupFromActiveTargetTap(target)
+        XCTAssertEqual(freshTargetDismissCount, 1)
+        XCTAssertEqual(freshSuppressCount, 1)
+        XCTAssertTrue(freshStore.shouldSuppressUnhandledTapForNativeLookup)
+        XCTAssertTrue(freshStore.shouldSuppressSideButtonPageTurnForNativeLookup)
+
+        let touchstartStore = WebViewNativeLookupHitTestStore()
+        var touchstartSuppressCount = 0
+        touchstartStore.onLookupDismissedForPaginationSuppression = { touchstartSuppressCount += 1 }
+        touchstartStore.suppressPaginationAfterLookupDismissal()
+        XCTAssertEqual(touchstartSuppressCount, 1)
+        XCTAssertTrue(touchstartStore.shouldSuppressSideButtonPageTurnForNativeLookup)
     }
 
     func testLookupInteractionOwnershipRejectsAReplacedLookup() {
@@ -882,6 +911,57 @@ final class WebViewNativeLookupHitTestStoreTests: XCTestCase {
         XCTAssertEqual(swipe, CGPoint(x: -30, y: 4))
         XCTAssertEqual(completedHandoffElementID, "segment")
         XCTAssertFalse(store.shouldPassThroughForWebTextSelection)
+    }
+
+    @MainActor
+    func testRemoveAllTargetsClearsLookupDismissalSuppressionWindows() {
+        let store = WebViewNativeLookupHitTestStore()
+        store.suppressPaginationAfterLookupDismissal(duration: 0.7)
+
+        XCTAssertTrue(store.shouldSuppressUnhandledTapForNativeLookup)
+        XCTAssertTrue(store.shouldSuppressSideButtonPageTurnForNativeLookup)
+        XCTAssertTrue(store.isLookupDismissalPaginationSuppressed)
+
+        store.removeAllTargets()
+
+        XCTAssertFalse(store.shouldSuppressUnhandledTapForNativeLookup)
+        XCTAssertFalse(store.shouldSuppressSideButtonPageTurnForNativeLookup)
+        XCTAssertFalse(store.isLookupDismissalPaginationSuppressed)
+    }
+
+    @MainActor
+    func testLookupDismissalSuppressionDoesNotTriggerOnNormalWordTouch() {
+        let store = WebViewNativeLookupHitTestStore()
+        let target = WebViewNativeLookupHitTarget(
+            elementID: "word-1",
+            rects: [CGRect(x: 10, y: 20, width: 40, height: 20)]
+        )
+        store.updateTargets([target])
+        store.beginNativeTouchStream(on: target)
+
+        XCTAssertTrue(store.shouldSuppressUnhandledTapForNativeLookup)
+        XCTAssertFalse(store.isLookupDismissalPaginationSuppressed)
+
+        store.activeLookupElementID = { "word-1" }
+        XCTAssertTrue(store.isLookupDismissalPaginationSuppressed)
+
+        store.activeLookupElementID = { nil }
+        store.suppressPaginationAfterLookupDismissal(duration: 0.7)
+        XCTAssertTrue(store.isLookupDismissalPaginationSuppressed)
+    }
+
+    @MainActor
+    func testSuppressPaginationWithoutJSNotificationArmsNativeSuppressionOnly() {
+        let store = WebViewNativeLookupHitTestStore()
+        var notifyCount = 0
+        store.onLookupDismissedForPaginationSuppression = { notifyCount += 1 }
+
+        store.suppressPaginationAfterLookupDismissal(duration: 0.7, notifyJS: false)
+
+        XCTAssertEqual(notifyCount, 0)
+        XCTAssertTrue(store.isLookupDismissalPaginationSuppressed)
+        XCTAssertTrue(store.shouldSuppressSideButtonPageTurnForNativeLookup)
+        XCTAssertTrue(store.shouldSuppressUnhandledTapForNativeLookup)
     }
 
     #if os(iOS)
