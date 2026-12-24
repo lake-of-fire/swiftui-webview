@@ -477,6 +477,7 @@ extension EBookNativeSlideCoordinator {
     func handleTouchesBegan() {
         currentTouchOwnedByNativeChain = false
         currentTouchBeganWhileSlideDisabled = (knownState?.enabled != true)
+            || (host?.isNativeLookupPresentedForSlide == true)
         if activeSession?.isLiveUnderneathRevealed == true {
             touchTracker?.authorizeOffscreenShiftedSublayerTouchForChaining()
         }

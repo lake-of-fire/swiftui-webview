@@ -1805,7 +1805,7 @@ extension WebViewCoordinator: WKScriptMessageHandler {
             newState.pageIconURL = imageURL
             webView.state = newState
         } else if message.name == "swiftUIWebViewUnhandledTap" {
-            let hasActiveLookup = navigator.nativeLookupHitTesting.activeLookupElementID?() != nil
+            let hasActiveLookup = navigator.nativeLookupHitTesting.hasActiveLookupForInteraction
             let navigationPayload = message.body as? [String: Any]
             let requestedHideNavigation = navigationPayload?["hideNavigationDueToScroll"] as? Bool
             let isNavigationStateMessage = requestedHideNavigation != nil

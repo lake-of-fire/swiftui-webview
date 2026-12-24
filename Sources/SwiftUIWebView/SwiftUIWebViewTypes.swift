@@ -1659,6 +1659,7 @@ public final class WebViewNativeLookupHitTestStore {
     private var nativeTouchElementID: String?
     private var nativeTouchEntryID: UUID?
     private var suppressUnhandledTapUntil: TimeInterval = 0
+    private var suppressSidePaginationUntil: TimeInterval = 0
     private var webTextSelectionActive = false
     private var webTextSelectionTextLength = 0
     private var webTextSelectionUpdatedAt: TimeInterval?
@@ -1682,6 +1683,8 @@ public final class WebViewNativeLookupHitTestStore {
     public var onExternalTouchInteractionCancelled: (@MainActor (String) -> Void)?
     public var onSegmentSwipe: (@MainActor (CGFloat, CGFloat) -> Void)?
     public var activeLookupElementID: (@MainActor () -> String?)?
+    public var isLookupPresented: (@MainActor () -> Bool)?
+    public var onLookupDismissedForPaginationSuppression: (@MainActor () -> Void)?
     public var activeLookupInteractionID: (@MainActor () -> UUID?)?
     public var activeLookupTargetMatches: (@MainActor (WebViewNativeLookupHitTarget) -> Bool)?
     public var activeElementID: String?
@@ -1708,6 +1711,18 @@ public final class WebViewNativeLookupHitTestStore {
     public var activeNativeTouchElementID: String? { nativeTouchElementID }
     public var shouldSuppressUnhandledTapForNativeLookup: Bool {
         nativeTouchElementID != nil || Date().timeIntervalSinceReferenceDate < suppressUnhandledTapUntil
+    }
+
+    @MainActor
+    public var hasActiveLookupForInteraction: Bool {
+        isLookupPresented?() ?? (activeLookupElementID?() != nil)
+    }
+
+    @MainActor
+    public var shouldSuppressSideButtonPageTurnForNativeLookup: Bool {
+        hasActiveLookupForInteraction
+            || shouldSuppressUnhandledTapForNativeLookup
+            || Date().timeIntervalSinceReferenceDate < suppressSidePaginationUntil
     }
 
     public var webTextSelectionDiagnostics: [String: Any] {
@@ -1936,16 +1951,30 @@ public final class WebViewNativeLookupHitTestStore {
     }
 
     @MainActor
+    public func suppressPaginationAfterLookupDismissal(duration: TimeInterval = 0.7) {
+        let now = Date().timeIntervalSinceReferenceDate
+        suppressSidePaginationUntil = max(suppressSidePaginationUntil, now + duration)
+        suppressUnhandledTapUntil = max(suppressUnhandledTapUntil, now + min(duration, 0.5))
+        onLookupDismissedForPaginationSuppression?()
+    }
+
+    @MainActor
+    public func dismissActiveLookupFromActiveTargetTap(_ target: WebViewNativeLookupHitTarget) {
+        suppressPaginationAfterLookupDismissal()
+        onActiveTargetTouchDown?(target)
+    }
+
+    @MainActor
     public func closeActiveLookupFromBlankTap() {
         guard !webTextSelectionActive else { return }
-        suppressUnhandledTapUntil = Date().timeIntervalSinceReferenceDate + 0.5
+        suppressPaginationAfterLookupDismissal()
         onActiveLookupBlankTap?()
     }
 
     @MainActor
     @discardableResult
     public func closeActiveLookupFromBlankTapIfNeeded() -> Bool {
-        guard activeLookupElementID?() != nil,
+        guard hasActiveLookupForInteraction,
               !shouldPassThroughForWebTextSelection else {
             return false
         }

@@ -678,7 +678,7 @@ private final class NativeLookupHitTestTapGestureRecognizer: UIGestureRecognizer
         guard self.store === store, self.coordinateView === coordinateView,
               view != nil, state == .possible else { return }
         guard let target = hitTarget else {
-            let canDismissActiveLookup = store?.activeLookupElementID?() != nil
+            let canDismissActiveLookup = store?.hasActiveLookupForInteraction == true
                 && store?.shouldPassThroughForWebTextSelection != true
             if canDismissActiveLookup {
                 touchStartPoint = point
@@ -909,7 +909,7 @@ private final class NativeLookupHitTestTapGestureRecognizer: UIGestureRecognizer
             return
         }
         if touchStartWasActiveTarget {
-            store?.onActiveTargetTouchDown?(target)
+            store?.dismissActiveLookupFromActiveTargetTap(target)
         } else {
             let coordinateViewWindowOrigin = coordinateView.convert(CGPoint.zero, to: nil)
             guard store?.handleTap(
@@ -1020,7 +1020,7 @@ private final class NativeLookupHitTestTapGestureRecognizer: UIGestureRecognizer
             return
         }
         if touchStartWasActiveTarget {
-            store?.onActiveTargetTouchDown?(target)
+            store?.dismissActiveLookupFromActiveTargetTap(target)
             touchStartOverlay?.clearPressedTarget()
             return
         }
@@ -1518,6 +1518,13 @@ public class WebViewController: UIViewController {
             nativeLookupHitTestOverlayView.clearPressedTarget()
             nativeLookupHitTestGestureRecognizer.cancelForExternalInteraction(reason: reason)
         }
+        store.onLookupDismissedForPaginationSuppression = { [weak self, weak store] in
+            guard let self, self.nativeLookupHitTestStore === store, !self.isWebViewUnloaded else { return }
+            self.webView.evaluateJavaScript(
+                "globalThis.__manabiSuppressSidePaginationUntilMs = Math.max(typeof globalThis.__manabiSuppressSidePaginationUntilMs === 'number' ? globalThis.__manabiSuppressSidePaginationUntilMs : 0, Date.now() + 700);",
+                completionHandler: nil
+            )
+        }
     }
 
     @MainActor
@@ -1801,13 +1808,13 @@ public class WebViewController: UIViewController {
 
     @MainActor
     var isNativeLookupPresentedForSlide: Bool {
-        nativeLookupHitTestStore?.activeLookupElementID?() != nil
+        nativeLookupHitTestStore?.hasActiveLookupForInteraction == true
     }
 
     @MainActor
     var shouldSuppressSideButtonPageTurnForLookup: Bool {
-        isNativeLookupPresentedForSlide
-            || nativeLookupHitTestStore?.shouldSuppressUnhandledTapForNativeLookup == true
+        nativeLookupHitTestStore?.shouldSuppressSideButtonPageTurnForNativeLookup == true
+            || isNativeLookupPresentedForSlide
     }
 
     @MainActor

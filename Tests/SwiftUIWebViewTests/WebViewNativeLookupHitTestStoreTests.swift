@@ -171,6 +171,53 @@ final class WebViewNativeLookupHitTestStoreTests: XCTestCase {
         XCTAssertEqual(closeCount, 1)
     }
 
+    @MainActor
+    func testLookupPresentedWithoutElementIDAndActiveTargetDismissalSuppressPagination() {
+        let store = WebViewNativeLookupHitTestStore()
+        var closeCount = 0
+        var activeTargetDismissCount = 0
+        var jsSuppressCount = 0
+        store.activeLookupElementID = { nil }
+        store.isLookupPresented = { true }
+        store.onActiveLookupBlankTap = { closeCount += 1 }
+        store.onActiveTargetTouchDown = { _ in activeTargetDismissCount += 1 }
+        store.onLookupDismissedForPaginationSuppression = { jsSuppressCount += 1 }
+
+        XCTAssertTrue(store.hasActiveLookupForInteraction)
+        XCTAssertTrue(store.shouldSuppressSideButtonPageTurnForNativeLookup)
+        XCTAssertTrue(store.closeActiveLookupFromBlankTapIfNeeded())
+        XCTAssertEqual(closeCount, 1)
+        XCTAssertEqual(jsSuppressCount, 1)
+
+        // Even after lookup reports dismissed, cooldown keeps suppression active.
+        store.isLookupPresented = { false }
+        XCTAssertFalse(store.hasActiveLookupForInteraction)
+        XCTAssertTrue(store.shouldSuppressUnhandledTapForNativeLookup)
+        XCTAssertTrue(store.shouldSuppressSideButtonPageTurnForNativeLookup)
+
+        let freshStore = WebViewNativeLookupHitTestStore()
+        var freshTargetDismissCount = 0
+        var freshSuppressCount = 0
+        freshStore.onActiveTargetTouchDown = { _ in freshTargetDismissCount += 1 }
+        freshStore.onLookupDismissedForPaginationSuppression = { freshSuppressCount += 1 }
+        let target = WebViewNativeLookupHitTarget(
+            elementID: "word-1",
+            rects: [CGRect(x: 10, y: 20, width: 40, height: 20)]
+        )
+        freshStore.dismissActiveLookupFromActiveTargetTap(target)
+        XCTAssertEqual(freshTargetDismissCount, 1)
+        XCTAssertEqual(freshSuppressCount, 1)
+        XCTAssertTrue(freshStore.shouldSuppressUnhandledTapForNativeLookup)
+        XCTAssertTrue(freshStore.shouldSuppressSideButtonPageTurnForNativeLookup)
+
+        let touchstartStore = WebViewNativeLookupHitTestStore()
+        var touchstartSuppressCount = 0
+        touchstartStore.onLookupDismissedForPaginationSuppression = { touchstartSuppressCount += 1 }
+        touchstartStore.suppressPaginationAfterLookupDismissal()
+        XCTAssertEqual(touchstartSuppressCount, 1)
+        XCTAssertTrue(touchstartStore.shouldSuppressSideButtonPageTurnForNativeLookup)
+    }
+
     func testLookupInteractionOwnershipRejectsAReplacedLookup() {
         let store = WebViewNativeLookupHitTestStore()
         let firstLookupID = UUID()

@@ -772,7 +772,7 @@ private final class NativeLookupHitTestClickGestureRecognizer: NSClickGestureRec
 
         let didComplete: Bool
         if mouseDownWasActiveTarget {
-            interactionStore.onActiveTargetTouchDown?(target)
+            interactionStore.dismissActiveLookupFromActiveTargetTap(target)
             didComplete = true
         } else {
             let point = location(in: coordinateView)
@@ -910,13 +910,13 @@ public final class WebViewHostNSView: NSView, EBookNativeSlideHost {
 
     @MainActor
     var isNativeLookupPresentedForSlide: Bool {
-        nativeLookupHitTestStore?.activeLookupElementID?() != nil
+        nativeLookupHitTestStore?.hasActiveLookupForInteraction == true
     }
 
     @MainActor
     var shouldSuppressSideButtonPageTurnForLookup: Bool {
-        isNativeLookupPresentedForSlide
-            || nativeLookupHitTestStore?.shouldSuppressUnhandledTapForNativeLookup == true
+        nativeLookupHitTestStore?.shouldSuppressSideButtonPageTurnForNativeLookup == true
+            || isNativeLookupPresentedForSlide
     }
 
     @MainActor
@@ -978,6 +978,13 @@ public final class WebViewHostNSView: NSView, EBookNativeSlideHost {
             guard let self, nativeLookupHitTestStore === store else { return }
             nativeLookupHitTestOverlayView.clearPressedTarget()
             nativeLookupHitTestGestureRecognizer.cancelForExternalInteraction(reason: reason)
+        }
+        store.onLookupDismissedForPaginationSuppression = { [weak self, weak store] in
+            guard let self, self.nativeLookupHitTestStore === store, !self.isWebViewUnloaded else { return }
+            self.webView.evaluateJavaScript(
+                "globalThis.__manabiSuppressSidePaginationUntilMs = Math.max(typeof globalThis.__manabiSuppressSidePaginationUntilMs === 'number' ? globalThis.__manabiSuppressSidePaginationUntilMs : 0, Date.now() + 700);",
+                completionHandler: nil
+            )
         }
     }
 

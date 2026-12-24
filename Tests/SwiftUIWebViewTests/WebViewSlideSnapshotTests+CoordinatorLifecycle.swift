@@ -2142,6 +2142,92 @@ extension WebViewSlideSnapshotTests {
         XCTAssertEqual(coordinator.activeSessionSeqForTesting, 13)
         coordinator.handleMessage(["action": "cancel", "seq": 13], webView: host.webView)
     }
+
+    @MainActor
+    func testTouchStartedDuringLookupCannotTriggerSlideBeginAfterDismissal() async {
+        let host = MockSlideHost()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let overlay = SlideTransitionOverlayView(frame: window.bounds)
+        window.rootViewController = UIViewController()
+        window.rootViewController?.view.addSubview(host.webView)
+        window.rootViewController?.view.addSubview(overlay)
+        window.makeKeyAndVisible()
+        overlay.curlEnabled = false
+
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(
+            host: host,
+            overlayView: overlay,
+            touchTracker: tracker
+        )
+        defer {
+            coordinator.teardown()
+            window.isHidden = true
+        }
+
+        var cancelledSeqs: [Int] = []
+        coordinator.callAsyncJSOverrideForTesting = { body, args in
+            if body.contains("manabiCompleteNativeSlideTurn"),
+               args["committed"] == nil,
+               let seq = args["seq"] as? Int {
+                cancelledSeqs.append(seq)
+            }
+            return ["ok": true]
+        }
+
+        coordinator.handleMessage([
+            "action": "stateReady",
+            "enabled": true,
+            "sectionIndex": 1,
+            "pageIndex": 2,
+            "totalPages": 6,
+            "reading": "ltr",
+            "hasPrevSection": true,
+            "hasNextSection": true,
+        ], webView: host.webView)
+
+        func touchBeginMessage(seq: Int, deferredTouchFlick: Bool = false) -> [String: Any] {
+            [
+                "action": "begin",
+                "seq": seq,
+                "direction": 1,
+                "reading": "ltr",
+                "kind": "sameSection",
+                "sectionIndex": 1,
+                "page": 2,
+                "targetPage": 3,
+                "totalPages": 6,
+                "isTouch": true,
+                "deferredTouchFlick": deferredTouchFlick,
+                "hasPrevSection": true,
+                "hasNextSection": true,
+            ]
+        }
+
+        // Touch begins while lookup is presented, then lookup closes before begin arrives.
+        host.isNativeLookupPresentedForSlide = true
+        tracker.beginSyntheticTouchForTesting(x: 340, y: 400, timeMs: 0, startUptime: 10.0)
+        host.isNativeLookupPresentedForSlide = false
+        coordinator.handleMessage(touchBeginMessage(seq: 21), webView: host.webView)
+        await Task.yield()
+        await Task.yield()
+        XCTAssertNil(coordinator.activeSessionSeqForTesting)
+        XCTAssertEqual(cancelledSeqs, [21])
+
+        // Even after that touch ends, a deferred flick replayed from it is rejected.
+        tracker.endSyntheticTouchForTesting(x: 332, y: 400, timeMs: 40, nowUptime: 10.04)
+        coordinator.handleMessage(touchBeginMessage(seq: 22, deferredTouchFlick: true), webView: host.webView)
+        await Task.yield()
+        await Task.yield()
+        XCTAssertNil(coordinator.activeSessionSeqForTesting)
+        XCTAssertEqual(cancelledSeqs, [21, 22])
+
+        // A brand-new touch started after lookup dismissal is admitted normally.
+        tracker.beginSyntheticTouchForTesting(x: 340, y: 400, timeMs: 200, startUptime: 10.2)
+        coordinator.handleMessage(touchBeginMessage(seq: 23), webView: host.webView)
+        XCTAssertEqual(coordinator.activeSessionSeqForTesting, 23)
+        coordinator.handleMessage(["action": "cancel", "seq": 23], webView: host.webView)
+    }
 #endif
 
 }

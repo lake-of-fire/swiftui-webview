@@ -751,6 +751,20 @@ extension EBookNativeSlideCoordinator {
             return
         }
 
+        #if os(iOS)
+        let endedTouchStartedWhileSlideDisabled = touchTracker?.hasActiveTouch != true
+            && lastEndedTouchBeganWhileSlideDisabled
+        #else
+        let endedTouchStartedWhileSlideDisabled = false
+        #endif
+        if (isTouchHint || isDeferredTouchFlick),
+           (host?.isNativeLookupPresentedForSlide == true
+            || currentTouchBeganWhileSlideDisabled
+            || endedTouchStartedWhileSlideDisabled) {
+            dispatchJSCancelOnly(seq: seq)
+            return
+        }
+
         guard !inputInterruptedDuringCommit else {
             dispatchJSCancelOnly(seq: seq)
             return
