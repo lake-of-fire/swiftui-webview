@@ -346,6 +346,63 @@ final class WebViewURLTransitionIntentTests: XCTestCase {
         XCTAssertEqual(state.isProvisionallyNavigating, retirement != nil || !blocksHost)
     }
 
+    func testExplicitAllowSwitchesDocumentStartScriptsAcrossSchemes() async throws {
+        let capture = LoaderPolicyActionCapture()
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.setURLSchemeHandler(capture, forURLScheme: "ebook")
+        let source = EnhancedWKWebView(frame: .zero, configuration: configuration)
+        source.navigationDelegate = capture
+        defer {
+            source.stopLoading()
+            source.navigationDelegate = nil
+        }
+        let webURL = try XCTUnwrap(URL(string: "https://fixture.invalid/article"))
+        let ebookURL = try XCTUnwrap(URL(string: "ebook://ebook/load/book.epub"))
+        var actions: [WKNavigationAction] = []
+        for url in [webURL, ebookURL] {
+            let captured = expectation(description: "Capture \(url.scheme ?? "") navigation")
+            capture.receive = { action in
+                actions.append(action)
+                captured.fulfill()
+            }
+            XCTAssertNotNil(source.load(URLRequest(url: url)))
+            await fulfillment(of: [captured], timeout: 10)
+        }
+        source.navigationDelegate = nil
+        let webAction = try XCTUnwrap(actions.first)
+        let ebookAction = try XCTUnwrap(actions.last)
+        XCTAssertEqual(ebookAction.request.url, ebookURL)
+        XCTAssertEqual(webAction.request.url, webURL)
+
+        let ebookOnly = WebViewUserScript(
+            source: "window.__ebookOnly = true;", injectionTime: .atDocumentStart,
+            forMainFrameOnly: false, allowedSchemes: ["ebook"]
+        )
+        let webOnly = WebViewUserScript(
+            source: "window.__webOnly = true;", injectionTime: .atDocumentStart,
+            forMainFrameOnly: false, excludedSchemes: ["ebook"]
+        )
+        let model = WebView(
+            config: WebViewConfig(userScripts: [ebookOnly, webOnly]),
+            navigator: WebViewNavigator(),
+            state: .constant(.empty),
+            onNavigationAction: { _ in .allow }
+        )
+        let coordinator = model.makeCoordinatorForTesting()
+        coordinator.setWebView(source)
+        defer { coordinator.tearDownBindingsForDetachedWebView(source) }
+
+        for action in [webAction, ebookAction, webAction] {
+            let decision = await coordinator.webView(source, decidePolicyFor: action,
+                                                     preferences: WKWebpagePreferences())
+            XCTAssertEqual(decision.0, .allow)
+            let installed = source.configuration.userContentController.userScripts.map(\.source)
+            XCTAssertEqual(installed.contains(ebookOnly.source), action === ebookAction)
+            XCTAssertEqual(installed.contains(webOnly.source), action === webAction)
+        }
+    }
+
     func testRetiredLoaderPolicyCannotClearSuccessorLoadingState() async throws {
         try await assertRetiredPolicyCannotClearSuccessorLoadingState(isSubframe: false)
     }

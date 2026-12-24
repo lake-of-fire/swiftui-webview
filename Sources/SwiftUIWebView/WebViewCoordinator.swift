@@ -2951,6 +2951,18 @@ extension WebViewCoordinator: WKNavigationDelegate {
             )
             return (.cancel, preferences)
         }
+        func installMainDocumentScripts() -> URL? {
+            let documentURL = navigationAction.request.mainDocumentURL ?? navigationAction.request.url
+            let effectiveURL = canonicalContentURLForReaderLoader(documentURL) ?? documentURL
+            self.webView.updateUserScripts(
+                webView: webView,
+                coordinator: self,
+                forDomain: effectiveURL,
+                config: config
+            )
+            return effectiveURL
+        }
+
         if let onNavigationAction {
             let decision = await onNavigationAction(navigationAction)
             // An app callback can suspend while a newer main-document policy
@@ -2988,10 +3000,12 @@ extension WebViewCoordinator: WKNavigationDelegate {
                 if isInternalReaderLoaderNavigation, decision != .allow {
                     navigator.clearActiveInternalReaderLoadSignal(matching: activeInternalReaderLoadID)
                 }
-                // App callbacks may authorize navigation, but an allowed
-                // reader-loader still needs its source-host block policy and
-                // per-site scripts installed before WebKit commits it.
+                // Explicit approval still needs the destination's document-start
+                // scripts. Reader loaders must first pass the source-host policy below.
                 if decision != .allow || !isInternalReaderLoaderNavigation {
+                    if isMainDocumentNavigation, decision == .allow {
+                        _ = installMainDocumentScripts()
+                    }
                     return (decision, preferences)
                 }
             }
@@ -3021,14 +3035,7 @@ extension WebViewCoordinator: WKNavigationDelegate {
         // TODO: Instead, issue a redirect from file:// to epub:// likewise for pdf to reuse code here.
         
         if isMainDocumentNavigation {
-            let documentURL = navigationAction.request.mainDocumentURL ?? navigationAction.request.url
-            let effectiveMainDocumentURL = canonicalContentURLForReaderLoader(documentURL) ?? documentURL
-            self.webView.updateUserScripts(
-                webView: webView,
-                coordinator: self,
-                forDomain: effectiveMainDocumentURL,
-                config: config
-            )
+            let effectiveMainDocumentURL = installMainDocumentScripts()
 
             // Keep the currently committed document's frame registry until a
             // replacement actually commits. A provisional navigation can fail
