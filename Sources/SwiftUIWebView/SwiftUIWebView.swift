@@ -161,15 +161,31 @@ public struct WebView {
     }
 
     @MainActor
-    private func resolvedUserScriptDomain(currentURL: URL?) -> URL? {
-        let rawURL = currentURL
-            ?? navigator.pendingRequest?.url
-            ?? navigator.lastLoadedRequest?.url
-            ?? navigator.pendingHTML?.baseURL
-            ?? navigator.lastLoadedHTML?.baseURL
-            ?? navigator.pendingDataLoad?.baseURL
-            ?? navigator.lastLoadedDataLoad?.baseURL
-            ?? (state.pageURL.absoluteString == "about:blank" ? nil : state.pageURL)
+    func resolvedUserScriptDomain(for webView: WKWebView) -> URL? {
+        let effectiveCurrentURL: URL? = {
+            guard let url = webView.url, url.absoluteString != "about:blank" else { return nil }
+            return url
+        }()
+        let rawURL: URL?
+        if let effectiveCurrentURL {
+            rawURL = effectiveCurrentURL
+        } else if let preloadURL = (webView as? EnhancedWKWebView)?.startupPreload?.url {
+            rawURL = preloadURL
+        } else if let pendingURL = navigator.pendingRequest?.url {
+            rawURL = pendingURL
+        } else if let lastRequestURL = navigator.lastLoadedRequest?.url {
+            rawURL = lastRequestURL
+        } else if let pendingHTMLBaseURL = navigator.pendingHTML?.baseURL {
+            rawURL = pendingHTMLBaseURL
+        } else if let lastHTMLBaseURL = navigator.lastLoadedHTML?.baseURL {
+            rawURL = lastHTMLBaseURL
+        } else if let pendingDataBaseURL = navigator.pendingDataLoad?.baseURL {
+            rawURL = pendingDataBaseURL
+        } else if let lastDataBaseURL = navigator.lastLoadedDataLoad?.baseURL {
+            rawURL = lastDataBaseURL
+        } else {
+            rawURL = state.pageURL.absoluteString == "about:blank" ? nil : state.pageURL
+        }
         return canonicalContentURLForReaderLoader(rawURL) ?? rawURL
     }
 }
@@ -264,7 +280,7 @@ extension WebView: UIViewControllerRepresentable {
         updateUserScripts(
             webView: webView,
             coordinator: context.coordinator,
-            forDomain: resolvedUserScriptDomain(currentURL: webView.url),
+            forDomain: resolvedUserScriptDomain(for: webView),
             config: config
         )
         bindScriptCallerIfNeeded(to: webView, context: context)
@@ -530,7 +546,7 @@ extension WebView: UIViewControllerRepresentable {
         updateUserScripts(
             webView: controller.webView,
             coordinator: context.coordinator,
-            forDomain: resolvedUserScriptDomain(currentURL: mountedWebView.url),
+            forDomain: resolvedUserScriptDomain(for: mountedWebView),
             config: config
         )
         //        controller.webView.setValue(drawsBackground, forKey: "drawsBackground")
@@ -1066,7 +1082,7 @@ extension WebView: NSViewRepresentable {
         updateUserScripts(
             webView: webView,
             coordinator: coordinator,
-            forDomain: resolvedUserScriptDomain(currentURL: webView.url),
+            forDomain: resolvedUserScriptDomain(for: webView),
             config: config
         )
     }
@@ -1192,7 +1208,7 @@ extension WebView: NSViewRepresentable {
         updateUserScripts(
             webView: webView,
             coordinator: context.coordinator,
-            forDomain: resolvedUserScriptDomain(currentURL: webView.url),
+            forDomain: resolvedUserScriptDomain(for: webView),
             config: config
         )
         // Can't disable on macOS.
@@ -1609,12 +1625,7 @@ extension WebView {
     @MainActor
     func updateUserScripts(webView sourceWebView: WKWebView, coordinator: WebViewCoordinator, forDomain domain: URL?, config: WebViewConfig) {
         let userContentController = sourceWebView.configuration.userContentController
-        var scripts = config.userScripts
-        if let domain = domain?.domainURL.host {
-            scripts = scripts.filter { $0.allowedDomains.isEmpty || $0.allowedDomains.contains(domain) }
-        } else {
-            scripts = scripts.filter { $0.allowedDomains.isEmpty }
-        }
+        var scripts = config.userScripts.filter { $0.applies(to: domain) }
         let allScripts = Self.systemScripts + scripts
         let installedScriptsSignature = allScripts
             .map(\.configurationSignatureComponent)
@@ -1666,12 +1677,7 @@ extension WebView {
         on webView: EnhancedWKWebView
     ) {
         let userContentController = webView.configuration.userContentController
-        var scripts = userScripts
-        if let domain = domain?.domainURL.host {
-            scripts = scripts.filter { $0.allowedDomains.isEmpty || $0.allowedDomains.contains(domain) }
-        } else {
-            scripts = scripts.filter { $0.allowedDomains.isEmpty }
-        }
+        var scripts = userScripts.filter { $0.applies(to: domain) }
         let allScripts = systemScripts + scripts
         let installedScriptsSignature = allScripts
             .map(\.configurationSignatureComponent)

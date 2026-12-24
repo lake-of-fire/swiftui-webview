@@ -1453,4 +1453,91 @@ final class WebViewPoolTests: XCTestCase {
         XCTAssertEqual(commitCount, 1)
         XCTAssertEqual(finishCount, 0)
     }
+
+    func testWebViewUserScriptSchemeFilteringAndSignature() {
+        let ebookOnly = WebViewUserScript(
+            source: "void 0;",
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false,
+            allowedSchemes: ["EBOOK"]
+        )
+        let nonEbook = WebViewUserScript(
+            source: "void 0;",
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false,
+            excludedSchemes: ["ebook"]
+        )
+        let domainAndScheme = WebViewUserScript(
+            source: "void 0;",
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false,
+            allowedDomains: ["example.com"],
+            excludedSchemes: ["ebook"]
+        )
+        let ebookURL = URL(string: "ebook://ebook/load/book.epub")!
+        let httpsExample = URL(string: "https://example.com/article")!
+        let httpsOther = URL(string: "https://other.example/article")!
+
+        XCTAssertTrue(ebookOnly.applies(to: ebookURL))
+        XCTAssertFalse(ebookOnly.applies(to: httpsExample))
+        XCTAssertFalse(ebookOnly.applies(to: nil))
+
+        XCTAssertFalse(nonEbook.applies(to: ebookURL))
+        XCTAssertTrue(nonEbook.applies(to: httpsExample))
+        XCTAssertTrue(nonEbook.applies(to: nil))
+
+        XCTAssertTrue(domainAndScheme.applies(to: httpsExample))
+        XCTAssertFalse(domainAndScheme.applies(to: httpsOther))
+        XCTAssertFalse(domainAndScheme.applies(to: ebookURL))
+
+        XCTAssertNotEqual(ebookOnly, nonEbook)
+        XCTAssertNotEqual(ebookOnly.configurationSignatureComponent, nonEbook.configurationSignatureComponent)
+    }
+
+    @MainActor
+    func testResolvedUserScriptDomainUsesStartupPreloadAndPendingRequestWhenURLIsBlank() {
+        let ebookURL = URL(string: "ebook://ebook/load/book.epub")!
+        let ebookOnly = WebViewUserScript(
+            source: "window.__ebookOnly = true;",
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false,
+            allowedSchemes: ["ebook"]
+        )
+        let webOnly = WebViewUserScript(
+            source: "window.__webOnly = true;",
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false,
+            excludedSchemes: ["ebook"]
+        )
+        let config = WebViewConfig(userScripts: [ebookOnly, webOnly])
+        let navigator = WebViewNavigator()
+        let webViewModel = WebView(
+            config: config,
+            navigator: navigator,
+            state: .constant(.empty)
+        )
+        let coordinator = webViewModel.makeCoordinatorForTesting()
+        let enhanced = EnhancedWKWebView(
+            frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+            configuration: WKWebViewConfiguration()
+        )
+        enhanced.beginStartupPreload(url: ebookURL, navigation: nil)
+
+        XCTAssertNil(enhanced.url)
+        XCTAssertEqual(webViewModel.resolvedUserScriptDomain(for: enhanced), ebookURL)
+
+        webViewModel.updateUserScripts(
+            webView: enhanced,
+            coordinator: coordinator,
+            forDomain: webViewModel.resolvedUserScriptDomain(for: enhanced),
+            config: config
+        )
+        let installedSources = Set(enhanced.configuration.userContentController.userScripts.map(\.source))
+        XCTAssertTrue(installedSources.contains(ebookOnly.source))
+        XCTAssertFalse(installedSources.contains(webOnly.source))
+
+        enhanced.clearStartupPreload()
+        navigator.pendingRequest = URLRequest(url: ebookURL)
+        XCTAssertEqual(webViewModel.resolvedUserScriptDomain(for: enhanced), ebookURL)
+    }
 }

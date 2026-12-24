@@ -2539,6 +2539,8 @@ public struct WebViewUserScript: Equatable, Hashable, Sendable {
     public let isForMainFrameOnly: Bool
     public let world: WKContentWorld?
     public let allowedDomains: Set<String>
+    public let allowedSchemes: Set<String>
+    public let excludedSchemes: Set<String>
     public let configurationSignatureComponent: String
     
     @MainActor
@@ -2550,6 +2552,24 @@ public struct WebViewUserScript: Equatable, Hashable, Sendable {
             in: world ?? .page
         )
     }()
+
+    public func applies(to url: URL?) -> Bool {
+        if !allowedDomains.isEmpty {
+            guard let host = url?.domainURL.host, allowedDomains.contains(host) else {
+                return false
+            }
+        }
+        let scheme = url?.scheme?.lowercased()
+        if !allowedSchemes.isEmpty {
+            guard let scheme, allowedSchemes.contains(scheme) else {
+                return false
+            }
+        }
+        if !excludedSchemes.isEmpty, let scheme, excludedSchemes.contains(scheme) {
+            return false
+        }
+        return true
+    }
     
     public static func == (lhs: WebViewUserScript, rhs: WebViewUserScript) -> Bool {
         lhs.source == rhs.source
@@ -2557,6 +2577,8 @@ public struct WebViewUserScript: Equatable, Hashable, Sendable {
         && lhs.isForMainFrameOnly == rhs.isForMainFrameOnly
         && lhs.world == rhs.world
         && lhs.allowedDomains == rhs.allowedDomains
+        && lhs.allowedSchemes == rhs.allowedSchemes
+        && lhs.excludedSchemes == rhs.excludedSchemes
     }
     
     public init(
@@ -2564,19 +2586,27 @@ public struct WebViewUserScript: Equatable, Hashable, Sendable {
         injectionTime: WKUserScriptInjectionTime,
         forMainFrameOnly: Bool,
         in world: WKContentWorld? = nil,
-        allowedDomains: Set<String> = Set()
+        allowedDomains: Set<String> = Set(),
+        allowedSchemes: Set<String> = Set(),
+        excludedSchemes: Set<String> = Set()
     ) {
+        let normalizedAllowedSchemes = Set(allowedSchemes.map { $0.lowercased() })
+        let normalizedExcludedSchemes = Set(excludedSchemes.map { $0.lowercased() })
         self.source = source
         self.injectionTime = injectionTime
         self.isForMainFrameOnly = forMainFrameOnly
         self.world = world
         self.allowedDomains = allowedDomains
+        self.allowedSchemes = normalizedAllowedSchemes
+        self.excludedSchemes = normalizedExcludedSchemes
         self.configurationSignatureComponent = [
             "\(source.hashValue)",
             "\(injectionTime.rawValue)",
             "\(forMainFrameOnly)",
             "\(world.map { String(describing: $0) } ?? "nil")",
-            allowedDomains.sorted().joined(separator: ",")
+            allowedDomains.sorted().joined(separator: ","),
+            normalizedAllowedSchemes.sorted().joined(separator: ","),
+            normalizedExcludedSchemes.sorted().joined(separator: ","),
         ].joined(separator: "|")
     }
     
@@ -2586,6 +2616,8 @@ public struct WebViewUserScript: Equatable, Hashable, Sendable {
         hasher.combine(isForMainFrameOnly)
         hasher.combine(world)
         hasher.combine(allowedDomains)
+        hasher.combine(allowedSchemes)
+        hasher.combine(excludedSchemes)
     }
 }
 
