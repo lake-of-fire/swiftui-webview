@@ -477,7 +477,7 @@ extension EBookNativeSlideCoordinator {
     func handleTouchesBegan() {
         currentTouchOwnedByNativeChain = false
         currentTouchBeganWhileSlideDisabled = (knownState?.enabled != true)
-            || (host?.isNativeLookupPresentedForSlide == true)
+            || (host?.shouldSuppressSlidePageTurnForLookup == true)
         if activeSession?.isLiveUnderneathRevealed == true {
             touchTracker?.authorizeOffscreenShiftedSublayerTouchForChaining()
         }
@@ -569,7 +569,7 @@ extension EBookNativeSlideCoordinator {
                   touchTracker?.touchRejectedAsVerticalOrDelayed != true else { return false }
         }
         guard let host, !host.isWebViewUnloaded, !host.hasSnapshotOverlay,
-              !host.isWebTextSelectionActiveForSlide, !host.isNativeLookupPresentedForSlide else { return false }
+              !host.isWebTextSelectionActiveForSlide, !host.shouldSuppressSlidePageTurnForLookup else { return false }
         return host.webView.scrollView.zoomScale <= 1.01
     }
 

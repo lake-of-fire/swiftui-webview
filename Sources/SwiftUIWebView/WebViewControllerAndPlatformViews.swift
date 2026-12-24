@@ -1503,6 +1503,10 @@ public class WebViewController: UIViewController {
             )
             // Cancellation publishes to the old store and may install a newer one.
             guard nativeLookupHitTestStore === previousStore else { return }
+            previousStore.onWebTextSelectionActiveChanged = nil
+            previousStore.onPressedTargetHandoffCompleted = nil
+            previousStore.onExternalTouchInteractionCancelled = nil
+            previousStore.onLookupDismissedForPaginationSuppression = nil
         }
         nativeLookupHitTestOverlayView.clearPressedTarget()
         nativeLookupHitTestStore = store
@@ -1526,7 +1530,7 @@ public class WebViewController: UIViewController {
         store.onLookupDismissedForPaginationSuppression = { [weak self, weak store] in
             guard let self, self.nativeLookupHitTestStore === store, !self.isWebViewUnloaded else { return }
             self.webView.evaluateJavaScript(
-                "globalThis.__manabiSuppressSidePaginationUntilMs = Math.max(typeof globalThis.__manabiSuppressSidePaginationUntilMs === 'number' ? globalThis.__manabiSuppressSidePaginationUntilMs : 0, Date.now() + 700);",
+                WebViewNativeLookupHitTestStore.lookupDismissalPaginationSuppressionJS,
                 completionHandler: nil
             )
         }
@@ -1814,6 +1818,12 @@ public class WebViewController: UIViewController {
     @MainActor
     var isNativeLookupPresentedForSlide: Bool {
         nativeLookupHitTestStore?.hasActiveLookupForInteraction == true
+    }
+
+    @MainActor
+    var shouldSuppressSlidePageTurnForLookup: Bool {
+        nativeLookupHitTestStore?.isLookupDismissalPaginationSuppressed == true
+            || isNativeLookupPresentedForSlide
     }
 
     @MainActor

@@ -758,7 +758,7 @@ extension EBookNativeSlideCoordinator {
         let endedTouchStartedWhileSlideDisabled = false
         #endif
         if (isTouchHint || isDeferredTouchFlick),
-           (host?.isNativeLookupPresentedForSlide == true
+           (host?.shouldSuppressSlidePageTurnForLookup == true
             || currentTouchBeganWhileSlideDisabled
             || endedTouchStartedWhileSlideDisabled) {
             dispatchJSCancelOnly(seq: seq)

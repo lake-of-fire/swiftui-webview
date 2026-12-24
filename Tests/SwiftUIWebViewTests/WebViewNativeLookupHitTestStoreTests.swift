@@ -913,6 +913,43 @@ final class WebViewNativeLookupHitTestStoreTests: XCTestCase {
         XCTAssertFalse(store.shouldPassThroughForWebTextSelection)
     }
 
+    @MainActor
+    func testRemoveAllTargetsClearsLookupDismissalSuppressionWindows() {
+        let store = WebViewNativeLookupHitTestStore()
+        store.suppressPaginationAfterLookupDismissal(duration: 0.7)
+
+        XCTAssertTrue(store.shouldSuppressUnhandledTapForNativeLookup)
+        XCTAssertTrue(store.shouldSuppressSideButtonPageTurnForNativeLookup)
+        XCTAssertTrue(store.isLookupDismissalPaginationSuppressed)
+
+        store.removeAllTargets()
+
+        XCTAssertFalse(store.shouldSuppressUnhandledTapForNativeLookup)
+        XCTAssertFalse(store.shouldSuppressSideButtonPageTurnForNativeLookup)
+        XCTAssertFalse(store.isLookupDismissalPaginationSuppressed)
+    }
+
+    @MainActor
+    func testLookupDismissalSuppressionDoesNotTriggerOnNormalWordTouch() {
+        let store = WebViewNativeLookupHitTestStore()
+        let target = WebViewNativeLookupHitTarget(
+            elementID: "word-1",
+            rects: [CGRect(x: 10, y: 20, width: 40, height: 20)]
+        )
+        store.updateTargets([target])
+        store.beginNativeTouchStream(on: target)
+
+        XCTAssertTrue(store.shouldSuppressUnhandledTapForNativeLookup)
+        XCTAssertFalse(store.isLookupDismissalPaginationSuppressed)
+
+        store.activeLookupElementID = { "word-1" }
+        XCTAssertTrue(store.isLookupDismissalPaginationSuppressed)
+
+        store.activeLookupElementID = { nil }
+        store.suppressPaginationAfterLookupDismissal(duration: 0.7)
+        XCTAssertTrue(store.isLookupDismissalPaginationSuppressed)
+    }
+
     #if os(iOS)
     func testReplacingHostStoreFinishesThePreviousStoreTouch() throws {
         let webView = EnhancedWKWebView(
