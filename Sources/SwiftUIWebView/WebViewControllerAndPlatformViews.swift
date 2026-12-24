@@ -302,6 +302,9 @@ public class EnhancedWKWebView: WKWebView {
     public private(set) var startupPreload: StartupPreloadState?
 
     public func beginStartupPreload(url: URL, navigation: WKNavigation?) {
+        // WebKit can deliver this load's cancellation after a replacement starts.
+        // Remember its exact receipt before the coordinator takes over.
+        beginUnkeyedNavigation(navigation: navigation)
         startupPreload = StartupPreloadState(
             url: url,
             navigation: navigation,
@@ -358,6 +361,10 @@ public class EnhancedWKWebView: WKWebView {
     }
 
     public func clearStartupPreload() {
+        if let navigation = startupPreload?.navigation,
+           navigationCallbackDisposition(navigation) == .current {
+            cancelPendingPooledContentNavigation()
+        }
         startupPreload = nil
     }
 

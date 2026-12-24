@@ -1161,6 +1161,42 @@ final class WebViewPoolTests: XCTestCase {
         }
     }
 
+    func testCancelledStartupPreloadCannotDisplaceReplacementHTMLCommit() throws {
+        final class RecordingWebView: EnhancedWKWebView {
+            var htmlNavigation: WKNavigation?
+            override func loadHTMLString(_ string: String, baseURL: URL?) -> WKNavigation? {
+                htmlNavigation = super.loadHTMLString(string, baseURL: baseURL)
+                return htmlNavigation
+            }
+        }
+
+        let url = URL(string: "about:blank")!
+        let contentID = WebViewPoolContentID("replacement")
+        for queued in [true, false] {
+            let navigator = WebViewNavigator()
+            let model = WebView(navigator: navigator, state: .constant(.empty))
+            let coordinator = model.makeCoordinatorForTesting()
+            let view = RecordingWebView(frame: .zero, configuration: WKWebViewConfiguration())
+            let preload = try XCTUnwrap(view.load(URLRequest(url: url)))
+            view.beginStartupPreload(url: url, navigation: preload)
+            if queued { navigator.loadHTML("<p>replacement</p>", contentID: contentID) }
+            view.navigationDelegate = coordinator
+            coordinator.scheduleWebViewBinding(view, paginationReason: "test.preload-cancellation")
+            if !queued { navigator.loadHTML("<p>replacement</p>", contentID: contentID) }
+            let replacement = try XCTUnwrap(view.htmlNavigation)
+            XCTAssertNil(view.startupPreload)
+            XCTAssertEqual(view.navigationCallbackDisposition(preload), .stale)
+
+            coordinator.webView(view, didFailProvisionalNavigation: preload, withError: URLError(.cancelled))
+            XCTAssertEqual(view.poolPendingContentID, contentID)
+            XCTAssertEqual(view.navigationCallbackDisposition(replacement), .current)
+            coordinator.webView(view, didCommit: replacement)
+            XCTAssertNotNil(navigator.readerLoadCommittedAt)
+            coordinator.webView(view, didFinish: replacement)
+            XCTAssertEqual(view.poolReadyContentID, contentID)
+        }
+    }
+
     @MainActor
     func testWebContentProcessTerminationNotPoisonedAfterNonMatchingLoadsOrFailedStartupPreload() throws {
         let preloadURL = URL(string: "ebook://ebook/load/local/Books/preloaded.epub")!

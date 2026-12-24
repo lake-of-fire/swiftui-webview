@@ -1772,9 +1772,8 @@ public class WebViewNavigator: NSObject, ObservableObject {
             }
             return .adopted
         }
-        _ = enhanced.takeStartupPreload()
+        enhanced.clearStartupPreload()
         enhanced.stopLoading()
-        enhanced.cancelPendingPooledContentNavigation()
         return .notApplicable
     }
     
