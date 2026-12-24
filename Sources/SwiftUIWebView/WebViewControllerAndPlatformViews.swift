@@ -44,6 +44,8 @@ public struct WebViewConfig: Sendable {
     public let hidesTopScrollEdgeEffect: Bool
     public let nativeLookupHitTestingEnabled: Bool
     public let userScripts: [WebViewUserScript]
+    /// Resolve lazily at installation, including before SwiftUI observes the new page URL.
+    public let userScriptsProvider: (@MainActor @Sendable (URL?) -> [WebViewUserScript])?
     public let darkModeSetting: DarkModeSetting
     public let paginationConfiguration: WebViewPaginationConfiguration
     
@@ -64,6 +66,7 @@ public struct WebViewConfig: Sendable {
         hidesTopScrollEdgeEffect: Bool = false,
         nativeLookupHitTestingEnabled: Bool = true,
         userScripts: [WebViewUserScript] = [],
+        userScriptsProvider: (@MainActor @Sendable (URL?) -> [WebViewUserScript])? = nil,
         darkModeSetting: DarkModeSetting = .system,
         paginationConfiguration: WebViewPaginationConfiguration = .disabled
     ) {
@@ -83,6 +86,7 @@ public struct WebViewConfig: Sendable {
         self.hidesTopScrollEdgeEffect = hidesTopScrollEdgeEffect
         self.nativeLookupHitTestingEnabled = nativeLookupHitTestingEnabled
         self.userScripts = userScripts
+        self.userScriptsProvider = userScriptsProvider
         self.darkModeSetting = darkModeSetting
         self.paginationConfiguration = paginationConfiguration
     }
@@ -105,6 +109,7 @@ public struct WebViewConfig: Sendable {
             hidesTopScrollEdgeEffect: hidesTopScrollEdgeEffect,
             nativeLookupHitTestingEnabled: nativeLookupHitTestingEnabled,
             userScripts: userScripts,
+            userScriptsProvider: userScriptsProvider,
             darkModeSetting: darkModeSetting,
             paginationConfiguration: paginationConfiguration
         )

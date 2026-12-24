@@ -1643,7 +1643,8 @@ extension WebView {
     @MainActor
     func updateUserScripts(webView sourceWebView: WKWebView, coordinator: WebViewCoordinator, forDomain domain: URL?, config: WebViewConfig) {
         let userContentController = sourceWebView.configuration.userContentController
-        var scripts = config.userScripts.filter { $0.applies(to: domain) }
+        let candidates = config.userScriptsProvider?(domain) ?? config.userScripts
+        let scripts = candidates.filter { $0.applies(to: domain) }
         let allScripts = Self.systemScripts + scripts
         let installedScriptsSignature = allScripts
             .map(\.configurationSignatureComponent)

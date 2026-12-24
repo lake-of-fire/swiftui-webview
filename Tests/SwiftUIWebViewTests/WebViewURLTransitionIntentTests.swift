@@ -384,7 +384,11 @@ final class WebViewURLTransitionIntentTests: XCTestCase {
             forMainFrameOnly: false, excludedSchemes: ["ebook"]
         )
         let model = WebView(
-            config: WebViewConfig(userScripts: [ebookOnly, webOnly]),
+            config: WebViewConfig(
+                userScriptsProvider: { url in
+                    url?.scheme == "ebook" ? [ebookOnly] : [webOnly]
+                }
+            ).withHidesTopScrollEdgeEffect(true),
             navigator: WebViewNavigator(),
             state: .constant(.empty),
             onNavigationAction: { _ in .allow }
