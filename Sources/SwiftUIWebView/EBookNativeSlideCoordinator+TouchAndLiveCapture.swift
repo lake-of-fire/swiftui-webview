@@ -1214,6 +1214,12 @@ extension EBookNativeSlideCoordinator {
               !session.covering else {
             return
         }
+        if host?.shouldSuppressSlidePageTurnForLookup == true {
+            session.isTouchDriven = false
+            activeSession = session
+            beginSettle(commit: false, velocity: 0)
+            return
+        }
         let sign: Double = session.reading == .rtl ? 1 : -1
         let signed = session.baseProgress + sign * Double(x - session.startX) / Double(max(1, session.width))
         let progress = max(0, min(1, signed * Double(session.direction)))
@@ -1270,7 +1276,7 @@ extension EBookNativeSlideCoordinator {
         session.isTouchDriven = false
         activeSession = session
 
-        if cancelled {
+        if cancelled || host?.shouldSuppressSlidePageTurnForLookup == true {
             beginSettle(commit: false, velocity: 0)
             return
         }

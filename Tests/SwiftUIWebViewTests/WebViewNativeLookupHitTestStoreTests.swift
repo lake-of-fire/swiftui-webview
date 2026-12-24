@@ -950,6 +950,20 @@ final class WebViewNativeLookupHitTestStoreTests: XCTestCase {
         XCTAssertTrue(store.isLookupDismissalPaginationSuppressed)
     }
 
+    @MainActor
+    func testSuppressPaginationWithoutJSNotificationArmsNativeSuppressionOnly() {
+        let store = WebViewNativeLookupHitTestStore()
+        var notifyCount = 0
+        store.onLookupDismissedForPaginationSuppression = { notifyCount += 1 }
+
+        store.suppressPaginationAfterLookupDismissal(duration: 0.7, notifyJS: false)
+
+        XCTAssertEqual(notifyCount, 0)
+        XCTAssertTrue(store.isLookupDismissalPaginationSuppressed)
+        XCTAssertTrue(store.shouldSuppressSideButtonPageTurnForNativeLookup)
+        XCTAssertTrue(store.shouldSuppressUnhandledTapForNativeLookup)
+    }
+
     #if os(iOS)
     func testReplacingHostStoreFinishesThePreviousStoreTouch() throws {
         let webView = EnhancedWKWebView(

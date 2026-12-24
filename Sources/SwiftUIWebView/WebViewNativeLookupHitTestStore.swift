@@ -498,11 +498,16 @@ public final class WebViewNativeLookupHitTestStore {
     }
 
     @MainActor
-    public func suppressPaginationAfterLookupDismissal(duration: TimeInterval = 0.7) {
+    public func suppressPaginationAfterLookupDismissal(
+        duration: TimeInterval = 0.7,
+        notifyJS: Bool = true
+    ) {
         let now = Date().timeIntervalSinceReferenceDate
         suppressSidePaginationUntil = max(suppressSidePaginationUntil, now + duration)
         suppressUnhandledTapUntil = max(suppressUnhandledTapUntil, now + min(duration, 0.5))
-        onLookupDismissedForPaginationSuppression?()
+        if notifyJS {
+            onLookupDismissedForPaginationSuppression?()
+        }
     }
 
     @MainActor
