@@ -1361,6 +1361,7 @@ final class WebViewSlideSnapshotTests: XCTestCase {
         var enablesImmediateNativeIdleTouchSlide: Bool = false
         var isWebTextSelectionActiveForSlide: Bool = false
         var isNativeLookupPresentedForSlide: Bool = false
+        var shouldSuppressSideButtonPageTurnForLookup: Bool = false
         var slideChromeLabels: EBookSlideChromeLabels?
         var slideTransitionActiveEvents: [Bool] = []
         var cancelLookupCount: Int = 0

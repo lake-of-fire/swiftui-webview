@@ -745,6 +745,12 @@ extension EBookNativeSlideCoordinator {
         let initialProgress = (body["progress"] as? NSNumber)?.doubleValue ?? 0
         if let session = activeSession, session.seq == seq, session.jsCommitDispatched { return }
 
+        let isSideButton = (body["isSideButton"] as? Bool) ?? false
+        if isSideButton, host?.shouldSuppressSideButtonPageTurnForLookup == true {
+            dispatchJSCancelOnly(seq: seq)
+            return
+        }
+
         guard !inputInterruptedDuringCommit else {
             dispatchJSCancelOnly(seq: seq)
             return

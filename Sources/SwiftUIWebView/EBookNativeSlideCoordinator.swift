@@ -19,6 +19,7 @@ internal protocol EBookNativeSlideHost: AnyObject {
     var enablesImmediateNativeIdleTouchSlide: Bool { get }
     var isWebTextSelectionActiveForSlide: Bool { get }
     var isNativeLookupPresentedForSlide: Bool { get }
+    var shouldSuppressSideButtonPageTurnForLookup: Bool { get }
     var slideChromeLabels: EBookSlideChromeLabels? { get }
     func cancelNativeLookupForSlidePageTurn()
     func makeSlideDisplayLink(target: Any, selector: Selector) -> CADisplayLink?
@@ -30,6 +31,7 @@ extension EBookNativeSlideHost {
     var enablesImmediateNativeIdleTouchSlide: Bool { false }
     var isWebTextSelectionActiveForSlide: Bool { false }
     var isNativeLookupPresentedForSlide: Bool { false }
+    var shouldSuppressSideButtonPageTurnForLookup: Bool { false }
     var slideChromeLabels: EBookSlideChromeLabels? { nil }
     func notifySlideTransitionActiveChanged(_: Bool) {}
     func notifySlideHighlightTransitionRevealed(_: EBookSlideHighlightRevealTransition) {}

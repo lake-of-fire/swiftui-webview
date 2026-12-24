@@ -1805,6 +1805,12 @@ public class WebViewController: UIViewController {
     }
 
     @MainActor
+    var shouldSuppressSideButtonPageTurnForLookup: Bool {
+        isNativeLookupPresentedForSlide
+            || nativeLookupHitTestStore?.shouldSuppressUnhandledTapForNativeLookup == true
+    }
+
+    @MainActor
     var slideChromeLabels: EBookSlideChromeLabels? {
         slideNavigator?.ebookSlideChromeLabels
     }

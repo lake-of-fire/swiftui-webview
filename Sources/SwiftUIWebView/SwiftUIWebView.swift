@@ -909,6 +909,17 @@ public final class WebViewHostNSView: NSView, EBookNativeSlideHost {
     }
 
     @MainActor
+    var isNativeLookupPresentedForSlide: Bool {
+        nativeLookupHitTestStore?.activeLookupElementID?() != nil
+    }
+
+    @MainActor
+    var shouldSuppressSideButtonPageTurnForLookup: Bool {
+        isNativeLookupPresentedForSlide
+            || nativeLookupHitTestStore?.shouldSuppressUnhandledTapForNativeLookup == true
+    }
+
+    @MainActor
     var shouldSuppressUnhandledTapForSlideInteraction: Bool {
         ebookSlideCoordinator?.shouldSuppressUnhandledTap == true
     }

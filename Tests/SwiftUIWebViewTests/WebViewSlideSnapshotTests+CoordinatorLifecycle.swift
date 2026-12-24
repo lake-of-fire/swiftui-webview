@@ -2068,6 +2068,80 @@ extension WebViewSlideSnapshotTests {
         XCTAssertFalse(overlay.underSheetView.imageView.isHidden)
         XCTAssertEqual(webView.layer.sublayerTransform.m41, 0, accuracy: 0.01)
     }
+
+    @MainActor
+    func testSideButtonBeginSuppressedDuringLookupWithoutBlockingBoundaryTurn() async {
+        let host = MockSlideHost()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let overlay = SlideTransitionOverlayView(frame: window.bounds)
+        window.rootViewController = UIViewController()
+        window.rootViewController?.view.addSubview(host.webView)
+        window.rootViewController?.view.addSubview(overlay)
+        window.makeKeyAndVisible()
+        overlay.curlEnabled = false
+
+        let tracker = PassiveSlideTouchTrackerGestureRecognizer()
+        let coordinator = EBookNativeSlideCoordinator(
+            host: host,
+            overlayView: overlay,
+            touchTracker: tracker
+        )
+        defer {
+            coordinator.teardown()
+            window.isHidden = true
+        }
+
+        var cancelledSeqs: [Int] = []
+        coordinator.callAsyncJSOverrideForTesting = { body, args in
+            if body.contains("manabiCompleteNativeSlideTurn"),
+               args["committed"] == nil,
+               let seq = args["seq"] as? Int {
+                cancelledSeqs.append(seq)
+            }
+            return ["ok": true]
+        }
+
+        func beginMessage(seq: Int, isSideButton: Bool) -> [String: Any] {
+            var message: [String: Any] = [
+                "action": "begin",
+                "seq": seq,
+                "direction": 1,
+                "reading": "ltr",
+                "kind": "sameSection",
+                "sectionIndex": 1,
+                "page": 2,
+                "targetPage": 3,
+                "totalPages": 6,
+                "isTouch": false,
+                "hasPrevSection": true,
+                "hasNextSection": true,
+            ]
+            if isSideButton {
+                message["isSideButton"] = true
+            }
+            return message
+        }
+
+        host.shouldSuppressSideButtonPageTurnForLookup = true
+        coordinator.handleMessage(beginMessage(seq: 11, isSideButton: true), webView: host.webView)
+        await Task.yield()
+        await Task.yield()
+        XCTAssertNil(coordinator.activeSessionSeqForTesting)
+        XCTAssertEqual(host.cancelLookupCount, 0)
+        XCTAssertEqual(cancelledSeqs, [11])
+
+        // Non-side-button (e.g. lookup boundary) turn must still be admitted while lookup is presented.
+        coordinator.handleMessage(beginMessage(seq: 12, isSideButton: false), webView: host.webView)
+        XCTAssertEqual(coordinator.activeSessionSeqForTesting, 12)
+        coordinator.handleMessage(["action": "cancel", "seq": 12], webView: host.webView)
+        XCTAssertNil(coordinator.activeSessionSeqForTesting)
+
+        // Once lookup + suppression cooldown clear, side-button turn is admitted again.
+        host.shouldSuppressSideButtonPageTurnForLookup = false
+        coordinator.handleMessage(beginMessage(seq: 13, isSideButton: true), webView: host.webView)
+        XCTAssertEqual(coordinator.activeSessionSeqForTesting, 13)
+        coordinator.handleMessage(["action": "cancel", "seq": 13], webView: host.webView)
+    }
 #endif
 
 }
