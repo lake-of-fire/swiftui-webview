@@ -87,12 +87,17 @@ public class WebViewNavigator: NSObject, ObservableObject {
     /// or completed. Acceptance remains evidence after later supersession.
     public struct NavigationDispatchReceipt: Equatable, Sendable {
         public let intent: NavigationIntent
+        public let issuedNavigationIdentity: IssuedNavigationIdentity
     }
 
     public enum NavigationDispatchResult: Equatable, Sendable {
         case refused
         case issued(NavigationDispatchReceipt)
     }
+
+    /// An accepted URL request outlives WebKit's policy acknowledgment.
+    /// A queued receipt does not imply that WebKit has started loading.
+    @MainActor public private(set) var latestRequestReceipt: NavigationDispatchReceipt?
 
     private let navigationIntentOwner = UUID()
     @MainActor private var navigationIntentID = UUID()
@@ -111,18 +116,25 @@ public class WebViewNavigator: NSObject, ObservableObject {
     @MainActor
     @discardableResult
     func beginNavigationIntent(preservingPreparedDataProgress: Bool) -> NavigationIntent {
-        navigationIntentID = UUID()
-#if os(iOS)
-        navigationScrollGesture = nil
-#endif
-        let intent = navigationIntent
+        let intent = advanceNavigationIntent()
         // Policy does not expose a WKNavigation. Acknowledging a policy event
         // revokes any pending HTML dispatch, but leaves accepted data progress
         // until the native callback identifies the next navigation.
         if !preservingPreparedDataProgress || !issuedNavigationIsPreparedData {
-            issuedNavigationProgressSourceID = nil
+            progress.sourceID = nil
+            publishProgress()
         }
         return intent
+    }
+
+    @MainActor
+    @discardableResult
+    private func advanceNavigationIntent() -> NavigationIntent {
+        navigationIntentID = UUID()
+#if os(iOS)
+        navigationScrollGesture = nil
+#endif
+        return navigationIntent
     }
 
     @MainActor
@@ -142,9 +154,7 @@ public class WebViewNavigator: NSObject, ObservableObject {
         guard isCurrent(intent) else { return .refused }
         // Consuming a reservation is itself a new producer event. Replaying the
         // reservation cannot issue another indistinguishable same-URL request.
-        let receipt = NavigationDispatchReceipt(intent: beginNavigationIntent())
-        loadRequest(request)
-        return .issued(receipt)
+        return .issued(loadRequest(request))
     }
 
     private let issuedNavigationOwner = UUID()
@@ -153,8 +163,41 @@ public class WebViewNavigator: NSObject, ObservableObject {
     @MainActor @Published public private(set) var issuedNavigationProgressURL: URL?
     @MainActor @Published public private(set) var issuedNavigationProgressHasStarted = false
     @MainActor @Published public private(set) var issuedNavigationProgressSourceID: UUID?
+
+    private struct NavigationProgress {
+        var id: UUID?
+        var url: URL?
+        var sourceID: UUID?
+        var hasStarted = false
+        var readerModeIsComplete = false
+    }
+
+    @MainActor private var progress = NavigationProgress()
+    @MainActor private var isPublishingProgress = false
+
+    // A progress subscriber can synchronously accept a successor request.
+    // Publish from accepted state so the outer write cannot leave stale progress.
+    @MainActor
+    private func publishProgress() {
+        guard !isPublishingProgress else { return }
+        isPublishingProgress = true
+        defer { isPublishingProgress = false }
+        while true {
+            if issuedNavigationProgressSourceID != progress.sourceID {
+                issuedNavigationProgressSourceID = progress.sourceID
+            } else if issuedNavigationProgressURL?.absoluteString != progress.url?.absoluteString {
+                issuedNavigationProgressURL = progress.url
+            } else if issuedNavigationProgressHasStarted != progress.hasStarted {
+                issuedNavigationProgressHasStarted = progress.hasStarted
+            } else if issuedNavigationProgressID != progress.id {
+                issuedNavigationProgressID = progress.id
+            } else {
+                return
+            }
+        }
+    }
+
     @MainActor private var issuedNavigationIsPreparedData = false
-    @MainActor private var readerModeProgressIsComplete = false
     @MainActor private weak var progressNavigationWebView: WKWebView?
     @MainActor private weak var progressNativeNavigation: WKNavigation?
     /// Compatibility projection: ordinary requests/reloads never become data loads.
@@ -170,39 +213,37 @@ public class WebViewNavigator: NSObject, ObservableObject {
         isPreparedData: Bool,
         destinationURL: URL?,
         progressSourceID: UUID? = nil
-    ) {
-        issuedNativeNavigation = nil
-        issuedStagingNavigation = nil
-        issuedNavigationWebView = nil
-        progressNativeNavigation = nil
-        progressNavigationWebView = nil
+    ) -> IssuedNavigationIdentity {
+        clearIssuedNavigation()
         issuedNavigationIsPreparedData = isPreparedData
-        readerModeProgressIsComplete = false
-        issuedNavigationProgressSourceID = progressSourceID
-        let id = UUID()
-        issuedNavigationIdentity = IssuedNavigationIdentity(owner: issuedNavigationOwner, id: id)
-        issuedNavigationProgressURL = destinationURL
-        issuedNavigationProgressID = id
-        issuedNavigationProgressHasStarted = false
+        let identity = IssuedNavigationIdentity(owner: issuedNavigationOwner, id: UUID())
+        issuedNavigationIdentity = identity
+        progress = NavigationProgress(id: identity.id, url: destinationURL, sourceID: progressSourceID)
+        return identity
     }
 
     @MainActor
     private func beginUnkeyedNavigationProgress(destinationURL: URL?) {
-        issuedNavigationProgressSourceID = nil
-        issuedNavigationProgressURL = destinationURL
-        issuedNavigationProgressID = UUID()
-        issuedNavigationProgressHasStarted = false
+        clearIssuedNavigation()
+        progress = NavigationProgress(id: UUID(), url: destinationURL)
     }
 
     @MainActor
-    private func retireIssuedNavigation() {
+    private func retireIssuedNavigation(preservingRequestForRetry: Bool = false) {
+        // A failed request still owns restore recovery until another request
+        // replaces it. It no longer owns playback or native progress.
+        let retryReceipt = preservingRequestForRetry ? latestRequestReceipt : nil
+        clearIssuedNavigation()
+        latestRequestReceipt = retryReceipt
+        publishProgress()
+    }
+
+    @MainActor
+    private func clearIssuedNavigation() {
+        latestRequestReceipt = nil
         issuedNavigationIdentity = nil
-        issuedNavigationProgressID = nil
-        issuedNavigationProgressURL = nil
-        issuedNavigationProgressHasStarted = false
         issuedNavigationIsPreparedData = false
-        readerModeProgressIsComplete = false
-        issuedNavigationProgressSourceID = nil
+        progress = NavigationProgress()
         issuedNativeNavigation = nil
         issuedStagingNavigation = nil
         issuedNavigationWebView = nil
@@ -214,7 +255,7 @@ public class WebViewNavigator: NSObject, ObservableObject {
     private func rememberIssuedNavigation(_ navigation: WKNavigation?, in webView: WKWebView, isStaging: Bool = false) {
         guard issuedNavigationIdentity != nil else { return }
         guard let navigation else {
-            if !isStaging { retireIssuedNavigation() }
+            if !isStaging { retireIssuedNavigation(preservingRequestForRetry: true) }
             return
         }
         issuedNativeNavigation = navigation
@@ -249,15 +290,13 @@ public class WebViewNavigator: NSObject, ObservableObject {
         if issuedNavigationWebView === webView,
            issuedNativeNavigation === navigation,
            issuedNavigationIdentity != nil {
-            retireIssuedNavigation()
+            retireIssuedNavigation(preservingRequestForRetry: true)
         } else if progressNavigationWebView === webView,
                   progressNativeNavigation === navigation {
-            issuedNavigationProgressID = nil
-            issuedNavigationProgressURL = nil
-            issuedNavigationProgressHasStarted = false
-            issuedNavigationProgressSourceID = nil
+            progress = NavigationProgress()
             progressNativeNavigation = nil
             progressNavigationWebView = nil
+            publishProgress()
         }
     }
 
@@ -266,7 +305,8 @@ public class WebViewNavigator: NSObject, ObservableObject {
         guard let navigation, issuedStagingNavigation !== navigation,
               progressNavigationWebView === webView,
               progressNativeNavigation === navigation else { return }
-        issuedNavigationProgressHasStarted = true
+        progress.hasStarted = true
+        publishProgress()
     }
 
     @MainActor
@@ -274,8 +314,8 @@ public class WebViewNavigator: NSObject, ObservableObject {
         guard let navigation,
               progressNavigationWebView === webView,
               progressNativeNavigation === navigation,
-              issuedNavigationProgressHasStarted else { return nil }
-        return issuedNavigationProgressID
+              progress.hasStarted else { return nil }
+        return progress.id
     }
 
     @MainActor
@@ -285,12 +325,13 @@ public class WebViewNavigator: NSObject, ObservableObject {
               progressNativeNavigation === navigation else { return }
         progressNativeNavigation = nil
         progressNavigationWebView = nil
-        issuedNavigationProgressID = nil
-        issuedNavigationProgressURL = nil
-        issuedNavigationProgressHasStarted = false
-        if readerModeProgressIsComplete {
-            issuedNavigationProgressSourceID = nil
+        progress.id = nil
+        progress.url = nil
+        progress.hasStarted = false
+        if progress.readerModeIsComplete {
+            progress.sourceID = nil
         }
+        publishProgress()
     }
 
     @MainActor
@@ -299,38 +340,42 @@ public class WebViewNavigator: NSObject, ObservableObject {
         forCommittedURL url: URL
     ) -> UUID? {
         guard let progressID,
-              issuedNavigationProgressID == progressID,
-              issuedNavigationProgressHasStarted,
+              progress.id == progressID,
+              progress.hasStarted,
               !issuedNavigationIsPreparedData,
-              issuedNavigationProgressURL?.absoluteString == url.absoluteString else {
+              !progress.readerModeIsComplete,
+              progress.url?.absoluteString == url.absoluteString else {
             return nil
         }
-        issuedNavigationProgressSourceID = progressID
-        return progressID
+        progress.sourceID = progressID
+        publishProgress()
+        return canContinueReaderModeNavigation(from: progressID) ? progressID : nil
     }
 
     /// The address bar keeps its owner until both the prepared navigation
     /// and the Reader document have finished.
     @MainActor
     public func completeReaderModeProgressSource(_ progressSourceID: UUID) {
-        guard issuedNavigationProgressSourceID == progressSourceID else { return }
-        readerModeProgressIsComplete = true
-        if issuedNavigationProgressID == nil {
-            issuedNavigationProgressSourceID = nil
+        guard progress.sourceID == progressSourceID else { return }
+        progress.readerModeIsComplete = true
+        if progress.id == nil {
+            progress.sourceID = nil
+            publishProgress()
         }
     }
 
     @MainActor
     public func canContinueReaderModeNavigation(from sourceID: UUID) -> Bool {
-        issuedNavigationProgressSourceID == sourceID
+        progress.sourceID == sourceID
             && !issuedNavigationIsPreparedData
-            && !readerModeProgressIsComplete
+            && !progress.readerModeIsComplete
     }
 
     @MainActor
     public func retireReaderModeProgressSource(_ progressSourceID: UUID) {
-        guard issuedNavigationProgressSourceID == progressSourceID else { return }
-        issuedNavigationProgressSourceID = nil
+        guard progress.sourceID == progressSourceID else { return }
+        progress.sourceID = nil
+        publishProgress()
     }
 
     @MainActor
@@ -1008,22 +1053,30 @@ public class WebViewNavigator: NSObject, ObservableObject {
     ) -> WKNavigation? {
         guard ownsBoundWebView(sourceWebView) else { return nil }
         (sourceWebView as? EnhancedWKWebView)?.clearStartupPreload()
-        beginNavigationIntent()
-        retireIssuedNavigation()
-        if tracksIssuedNavigation { recordIssuedNavigation(isPreparedData: false, destinationURL: destinationURL) }
-        else { beginUnkeyedNavigationProgress(destinationURL: destinationURL) }
-        let progressID = issuedNavigationProgressID
-        let issuedIdentity = issuedNavigationIdentity
-        guard let navigation = start() else {
-            if tracksIssuedNavigation, issuedNavigationIdentity == issuedIdentity { retireIssuedNavigation() }
-            else if !tracksIssuedNavigation, issuedNavigationProgressID == progressID {
-                issuedNavigationProgressID = nil
-                issuedNavigationProgressURL = nil
-            }
+        advanceNavigationIntent()
+        let issuedIdentity: IssuedNavigationIdentity?
+        if tracksIssuedNavigation {
+            issuedIdentity = recordIssuedNavigation(isPreparedData: false, destinationURL: destinationURL)
+        } else {
+            issuedIdentity = nil
+            beginUnkeyedNavigationProgress(destinationURL: destinationURL)
+        }
+        let progressID = progress.id
+        let generation = pendingRequestLoadGeneration
+        publishProgress()
+        guard progress.id == progressID,
+              pendingRequestLoadGeneration == generation,
+              ownsBoundWebView(sourceWebView) else { return nil }
+        let navigation = start()
+        guard progress.id == progressID,
+              pendingRequestLoadGeneration == generation,
+              issuedNavigationIdentity == issuedIdentity,
+              ownsBoundWebView(sourceWebView) else { return nil }
+        guard let navigation else {
+            retireIssuedNavigation()
             return nil
         }
         if tracksIssuedNavigation {
-            guard issuedNavigationIdentity == issuedIdentity else { return navigation }
             rememberIssuedNavigation(navigation, in: sourceWebView)
         } else {
             progressNativeNavigation = navigation
@@ -1506,8 +1559,7 @@ public class WebViewNavigator: NSObject, ObservableObject {
             // Initial attachment must preserve requests queued before a native
             // view exists. Detachment and replacement retire their old owner.
             if oldValue != nil, oldValue !== webView {
-                beginNavigationIntent()
-                retireIssuedNavigation()
+                advanceNavigationIntent()
                 // Ownership retirement cannot make an accepted request eligible
                 // for replay (in particular, a POST may already have side effects).
                 // Keep only requests that WebKit has not yet accepted so they can
@@ -1518,6 +1570,7 @@ public class WebViewNavigator: NSObject, ObservableObject {
                 }
                 pendingRequestNavigation = nil
                 cancelPendingRequestLoadTask()
+                retireIssuedNavigation()
             }
             let shouldLogDiagnostics = swiftUIWebViewPageTurnDiagnosticsEnabled
             let nextHasAttachedWebView = webView != nil
@@ -1674,34 +1727,40 @@ public class WebViewNavigator: NSObject, ObservableObject {
     
     @MainActor
     public func load(_ request: URLRequest) {
-        beginNavigationIntent()
-        loadRequest(request)
+        _ = loadRequest(request)
     }
 
     @MainActor
-    private func loadRequest(_ request: URLRequest) {
-        recordIssuedNavigation(isPreparedData: false, destinationURL: request.url)
+    private func loadRequest(_ request: URLRequest) -> NavigationDispatchReceipt {
+        let intent = advanceNavigationIntent()
+        let identity = recordIssuedNavigation(isPreparedData: false, destinationURL: request.url)
+        let receipt = NavigationDispatchReceipt(intent: intent, issuedNavigationIdentity: identity)
+        latestRequestReceipt = receipt
         lastLoadedRequest = request
         lastLoadedHTML = nil
         lastLoadedDataLoad = nil
         supersedePendingLoads(attachFallbackReason: "explicitRequestLoad")
         pendingRequest = request
         let generation = pendingRequestLoadGeneration
+        publishProgress()
+        guard pendingRequestLoadGeneration == generation, isCurrent(identity) else { return receipt }
         beginReaderLoadTrace(for: request)
-        guard pendingRequestLoadGeneration == generation else { return }
+        guard pendingRequestLoadGeneration == generation, isCurrent(identity) else { return receipt }
         if let webView = webView {
             switch adoptStartupPreloadIfPossible(for: request, on: webView) {
             case .adopted, .deferredUntilCoordinator:
-                return
+                return receipt
             case .notApplicable:
                 break
             }
             clearPoolContentState(on: webView)
+            guard pendingRequestLoadGeneration == generation, isCurrent(identity) else { return receipt }
             issuePendingRequestLoad(
                 request, on: webView, restartIfSameURL: false,
                 diagnosticsReason: "navigator.load"
             )
         }
+        return receipt
     }
 
     private enum StartupPreloadAdoptionResult {
@@ -1811,17 +1870,18 @@ public class WebViewNavigator: NSObject, ObservableObject {
         if let progressSourceID, !canContinueReaderModeNavigation(from: progressSourceID) {
             return nil
         }
-        beginNavigationIntent()
-        recordIssuedNavigation(
+        advanceNavigationIntent()
+        let issuedIdentity = recordIssuedNavigation(
             isPreparedData: true,
             destinationURL: baseURL,
             progressSourceID: progressSourceID
         )
-        let issuedIdentity = issuedNavigationIdentity
         lastLoadedDataLoad = (data: data, mimeType: mimeType, characterEncodingName: characterEncodingName, baseURL: baseURL)
         lastLoadedRequest = nil
         lastLoadedHTML = nil
         supersedePendingLoads(attachFallbackReason: "explicitDataLoad")
+        publishProgress()
+        guard isCurrent(issuedIdentity) else { return nil }
         cancelReaderLoadHeartbeat(reason: "explicitDataLoad")
         cancelContentProcessPrewarm(reason: "explicitDataLoad")
         cancelPreProvisionalWarningTask()
@@ -1850,6 +1910,7 @@ public class WebViewNavigator: NSObject, ObservableObject {
                 "bytes": "\(data.count)"
             ]
         )
+        guard isCurrent(issuedIdentity) else { return nil }
         guard let webView else {
             pendingDataLoad = (data: data, mimeType: mimeType, characterEncodingName: characterEncodingName, baseURL: baseURL)
             return issuedIdentity
@@ -1909,8 +1970,7 @@ public class WebViewNavigator: NSObject, ObservableObject {
         baseURL: URL? = nil,
         contentID: WebViewPoolContentID? = nil
     ) {
-        beginNavigationIntent()
-        retireIssuedNavigation()
+        advanceNavigationIntent()
         //                debugPrint("# WebViewNavigator.loadHTML(...)", html.prefix(100), baseURL)
         lastLoadedHTML = (html: html, baseURL: baseURL)
         lastLoadedRequest = nil
@@ -1922,9 +1982,13 @@ public class WebViewNavigator: NSObject, ObservableObject {
             enhancedWebView.clearStartupPreload()
             pendingHTML = nil
             pendingHTMLContentID = nil
+            retireIssuedNavigation()
             return
         }
         beginUnkeyedNavigationProgress(destinationURL: baseURL)
+        let progressID = progress.id
+        publishProgress()
+        guard progress.id == progressID else { return }
         cancelReaderLoadHeartbeat(reason: "explicitHTMLLoad")
         cancelContentProcessPrewarm(reason: "explicitHTMLLoad")
         cancelPreProvisionalWarningTask()
@@ -1952,6 +2016,7 @@ public class WebViewNavigator: NSObject, ObservableObject {
                 "bytes": "\(html.utf8.count)"
             ]
         )
+        guard progress.id == progressID else { return }
         guard let webView else {
             pendingHTML = (html: html, baseURL: baseURL)
             pendingHTMLContentID = contentID
@@ -1963,6 +2028,7 @@ public class WebViewNavigator: NSObject, ObservableObject {
             contentID: contentID,
             on: webView
         )
+        guard progress.id == progressID, ownsBoundWebView(webView) else { return }
         progressNativeNavigation = navigation
         progressNavigationWebView = webView
     }
@@ -2008,10 +2074,9 @@ public class WebViewNavigator: NSObject, ObservableObject {
     
     @MainActor
     public func reload() {
-        beginNavigationIntent()
-        retireIssuedNavigation()
+        advanceNavigationIntent()
         logCompetingOperationIfNeeded("reload", metadata: [:])
-        guard let webView else { return }
+        guard let webView else { retireIssuedNavigation(); return }
         performUnkeyedNavigation(
             on: webView,
             reason: "reload",
@@ -2059,10 +2124,9 @@ public class WebViewNavigator: NSObject, ObservableObject {
 
     @MainActor
     public func reloadWithoutContentRules() {
-        beginNavigationIntent()
-        retireIssuedNavigation()
+        advanceNavigationIntent()
         logCompetingOperationIfNeeded("reloadWithoutContentRules", metadata: [:])
-        guard let webView else { return }
+        guard let webView else { retireIssuedNavigation(); return }
         let navigation = performUnkeyedNavigation(
             on: webView,
             reason: "reloadWithoutContentRules",
@@ -2123,9 +2187,8 @@ public class WebViewNavigator: NSObject, ObservableObject {
 
     @MainActor
     public func go(_ item: WKBackForwardListItem) {
-        beginNavigationIntent()
-        retireIssuedNavigation()
-        guard let webView else { return }
+        advanceNavigationIntent()
+        guard let webView else { retireIssuedNavigation(); return }
         performUnkeyedNavigation(on: webView, reason: "goToHistoryItem", destinationURL: item.url) {
             webView.go(to: item)
         }
@@ -2133,9 +2196,8 @@ public class WebViewNavigator: NSObject, ObservableObject {
 
     @MainActor
     public func goBack() {
-        beginNavigationIntent()
-        retireIssuedNavigation()
-        guard let webView else { return }
+        advanceNavigationIntent()
+        guard let webView else { retireIssuedNavigation(); return }
         performUnkeyedNavigation(
             on: webView,
             reason: "goBack",
@@ -2147,9 +2209,8 @@ public class WebViewNavigator: NSObject, ObservableObject {
 
     @MainActor
     public func goForward() {
-        beginNavigationIntent()
-        retireIssuedNavigation()
-        guard let webView else { return }
+        advanceNavigationIntent()
+        guard let webView else { retireIssuedNavigation(); return }
         performUnkeyedNavigation(
             on: webView,
             reason: "goForward",
