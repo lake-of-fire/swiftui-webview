@@ -125,7 +125,7 @@ final class WebViewNavigationScrollDocumentTests: XCTestCase {
 
 #endif
 
-    func testSameWebViewSuccessorRejectsOldAndMissingStampsOnBothChannels() {
+    func testSameWebViewSuccessorRejectsOldAndMissingStampsAcrossChannels() {
         let webView = NSObject()
         let host = ObjectIdentifier(webView)
         let first = WebViewDocumentCallbackContext(webViewID: host, generation: 1)
@@ -134,6 +134,7 @@ final class WebViewNavigationScrollDocumentTests: XCTestCase {
         let currentStamp = WebViewNavigationScrollDocument(context: successor, sequence: 16)
         let messages: [(String, [String: Any])] = [
             ("ebookNavigationVisibility", ["source": "nonEBookDocumentScroll"]),
+            ("ebookSlideController", ["action": "stateReady"]),
             ("swiftUIWebViewUnhandledTap", [
                 "reason": "documentScrollBottom", "hideNavigationDueToScroll": false,
             ]),
@@ -161,7 +162,11 @@ final class WebViewNavigationScrollDocumentTests: XCTestCase {
         let page = WebViewDocumentCallbackContext(webViewID: ObjectIdentifier(webView), generation: 1)
         let oldStamp = WebViewNavigationScrollDocument(context: page, sequence: 15)
         let newStamp = WebViewNavigationScrollDocument(context: page, sequence: 16)
-        context.evaluateScript("var document = {};")
+        context.evaluateScript("""
+        const ownershipEvents = [];
+        const document = { dispatchEvent(event) { ownershipEvents.push(event.type); } };
+        class Event { constructor(type) { this.type = type; } }
+        """)
         let install = try XCTUnwrap(context.evaluateScript(
             "(identifier) => { " + WebViewNavigationScrollDocument.installJavaScript + " }"
         ))
@@ -173,5 +178,7 @@ final class WebViewNavigationScrollDocumentTests: XCTestCase {
         XCTAssertNil(context.exception)
         XCTAssertEqual(context.evaluateScript(WebViewNavigationScrollSemantics.scrollDocumentJavaScript)?.toString(),
                        newStamp.identifier)
+        XCTAssertEqual(context.evaluateScript("ownershipEvents.join(',')")?.toString(),
+                       "swiftUIWebViewNavigationScrollDocumentChanged,swiftUIWebViewNavigationScrollDocumentChanged")
     }
 }

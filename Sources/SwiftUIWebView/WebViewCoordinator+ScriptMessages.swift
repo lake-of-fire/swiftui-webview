@@ -11,6 +11,11 @@ extension WebViewCoordinator: WKScriptMessageHandler {
                 userContentController: userContentController
               ) else { return }
 
+        if let body = message.body as? [String: Any],
+           !admitsNavigationScrollMessage(
+                named: message.name, body: body, isMainFrame: message.frameInfo.isMainFrame, from: sourceWebView
+           ) { return }
+
         if message.name == WebViewTrustedUserActionBroker.handlerName {
             guard let body = message.body as? [String: Any],
                   let action = body["action"] as? String,
@@ -40,7 +45,7 @@ extension WebViewCoordinator: WKScriptMessageHandler {
             return
         }
         if message.name == "ebookSlideController" {
-            guard message.frameInfo.isMainFrame,
+            guard sourceWebView.url?.scheme == "ebook", sourceWebView.url?.host == "ebook",
                   let body = message.body as? [String: Any],
                   let enhancedWebView = sourceWebView as? EnhancedWKWebView else { return }
 #if os(iOS)

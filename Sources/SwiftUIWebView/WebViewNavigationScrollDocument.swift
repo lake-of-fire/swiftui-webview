@@ -22,10 +22,12 @@ struct WebViewNavigationScrollDocument {
       Object.defineProperty(document, '\(documentProperty)', {
         value: identifier, writable: true, configurable: true
       });
+      document.dispatchEvent?.(new Event('swiftUIWebViewNavigationScrollDocumentChanged'));
     }
     """
 
     static func requiresSender(name: String, body: [String: Any]) -> Bool {
+        if name == "ebookSlideController" { return true }
         if name == "ebookNavigationVisibility" {
             return body["source"] as? String == "nonEBookDocumentScroll"
         }
