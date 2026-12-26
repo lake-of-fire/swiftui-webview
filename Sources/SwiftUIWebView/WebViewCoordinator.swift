@@ -18,6 +18,9 @@ import AppKit
 @MainActor
 public class WebViewCoordinator: NSObject {
     let webView: WebView
+#if os(macOS)
+    var makeOpenPanel: @MainActor () -> NSOpenPanel = { NSOpenPanel() }
+#endif
     
     var navigator: WebViewNavigator
     var scriptCaller: WebViewScriptCaller?
@@ -1821,7 +1824,7 @@ extension WebViewCoordinator: WKUIDelegate {
             completionHandler(nil)
             return
         }
-        let openPanel = NSOpenPanel()
+        let openPanel = makeOpenPanel()
         openPanel.allowsMultipleSelection = parameters.allowsMultipleSelection
         openPanel.canChooseDirectories = parameters.allowsDirectories
         openPanel.canChooseFiles = true
