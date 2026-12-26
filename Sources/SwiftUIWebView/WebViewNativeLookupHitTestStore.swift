@@ -512,6 +512,15 @@ public final class WebViewNativeLookupHitTestStore {
         }
     }
 
+    /// The home indicator owns swipes beginning in the bottom safe area. Decide
+    /// at touch-down, before UIKit can cancel the app's touches for a system gesture.
+    @MainActor
+    func lookupDismissalInteractionID(startY: CGFloat, windowBottom: CGFloat, bottomInset: CGFloat) -> UUID? {
+        guard startY < windowBottom - max(0, bottomInset),
+              hasActiveLookupForInteraction, !shouldPassThroughForWebTextSelection else { return nil }
+        return captureActiveLookupInteractionID()
+    }
+
     // A drag owns the entire touch, even if the user pauses beyond the tap cooldown.
     @MainActor
     func beginLookupDismissalDrag(distance: CGFloat, interactionID: UUID) -> Bool {
