@@ -200,17 +200,7 @@ extension WebView: UIViewControllerRepresentable {
         config: WebViewConfig,
         coordinator: WebViewCoordinator
     ) -> EnhancedWKWebView {
-        let createWebView = makeDetachedWebViewFactory(config: config)
-        let web: EnhancedWKWebView
-        if let resolvedWebViewPool {
-            resolvedWebViewPool.setCreationClosureIfNeeded(createWebView)
-            web = resolvedWebViewPool.dequeue(
-                preferredContentID: poolContentID,
-                createIfNeeded: createWebView
-            )
-        } else {
-            web = createWebView()
-        }
+        let web = acquireDetachedWebView(config: config)
         
         web.buildMenu = buildMenu
         
@@ -1048,23 +1038,7 @@ public final class WebViewHostNSView: NSView, EBookNativeSlideHost {
 extension WebView: NSViewRepresentable {
     @MainActor
     public func makeNSView(context: Context) -> WebViewHostNSView {
-        let createWebView = makeDetachedWebViewFactory(
-            config: config,
-            drawsBackground: drawsBackground
-        )
-        if let resolvedWebViewPool {
-            resolvedWebViewPool.setCreationClosureIfNeeded(createWebView)
-        }
-
-        let webView: EnhancedWKWebView
-        if let resolvedWebViewPool {
-            webView = resolvedWebViewPool.dequeue(
-                preferredContentID: poolContentID,
-                createIfNeeded: createWebView
-            )
-        } else {
-            webView = createWebView()
-        }
+        let webView = acquireDetachedWebView(config: config, drawsBackground: drawsBackground)
         context.coordinator.registerReturnOwner(for: webView, pool: resolvedWebViewPool)
 
         let resolvedContentRules = navigator.peekContentRulesBypass(for: webView) ? nil : config.contentRules
@@ -1293,6 +1267,16 @@ extension WebView: NSViewRepresentable {
 #endif
 
 extension WebView {
+    @MainActor
+    func acquireDetachedWebView(config: WebViewConfig, drawsBackground: Bool = false) -> EnhancedWKWebView {
+        let createWebView = makeDetachedWebViewFactory(config: config, drawsBackground: drawsBackground)
+        guard let resolvedWebViewPool else { return createWebView() }
+        resolvedWebViewPool.setCreationClosureIfNeeded(createWebView)
+        let webView = resolvedWebViewPool.dequeue(preferredContentID: poolContentID, createIfNeeded: createWebView)
+        Self.applyDarkModeSetting(config.darkModeSetting, to: webView)
+        return webView
+    }
+
     /// Returns a pool-safe factory that captures only WebKit creation inputs.
     ///
     /// The pool can outlive the SwiftUI `WebView` value that installed it. Capturing

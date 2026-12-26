@@ -195,6 +195,7 @@ public final class WebViewNativeLookupHitTestStore {
     private var nativeTouchElementID: String?
     private var nativeTouchEntryID: UUID?
     private var suppressUnhandledTapUntil: TimeInterval = 0
+    private var pendingBlankTapDeadline: TimeInterval = 0
     private var suppressSidePaginationUntil: TimeInterval = 0
     private var dismissingLookupDrag = false
     private var webTextSelectionActive = false
@@ -247,7 +248,8 @@ public final class WebViewNativeLookupHitTestStore {
     public var targetCount: Int { entries.count }
     public var activeNativeTouchElementID: String? { nativeTouchElementID }
     public var shouldSuppressUnhandledTapForNativeLookup: Bool {
-        nativeTouchElementID != nil || Date().timeIntervalSinceReferenceDate < suppressUnhandledTapUntil
+        nativeTouchElementID != nil
+            || Date().timeIntervalSinceReferenceDate < max(suppressUnhandledTapUntil, pendingBlankTapDeadline)
     }
 
     @MainActor
@@ -280,7 +282,8 @@ public final class WebViewNativeLookupHitTestStore {
     public var shouldSuppressScrollForWebTextSelection: Bool { webTextSelectionActive }
     public func consumeUnhandledTapSuppressionForNativeLookup() -> Bool {
         if nativeTouchElementID != nil { return true }
-        let suppress = Date().timeIntervalSinceReferenceDate < suppressUnhandledTapUntil
+        let suppress = shouldSuppressUnhandledTapForNativeLookup
+        pendingBlankTapDeadline = 0
         suppressUnhandledTapUntil = 0
         return suppress
     }
@@ -381,6 +384,7 @@ public final class WebViewNativeLookupHitTestStore {
     public func resetTransientSuppression() {
         dismissingLookupDrag = false
         suppressUnhandledTapUntil = 0
+        pendingBlankTapDeadline = 0
         suppressSidePaginationUntil = 0
     }
 
@@ -559,8 +563,26 @@ public final class WebViewNativeLookupHitTestStore {
               !shouldPassThroughForWebTextSelection else {
             return false
         }
+        // The recognizer and WebKit can both deliver this tap. Arm before
+        // dismissal, which can synchronously clear the active lookup.
+        pendingBlankTapDeadline = Date().timeIntervalSinceReferenceDate + 0.5
         closeActiveLookupFromBlankTap()
         return true
+    }
+
+    @MainActor
+    func handleUnhandledWebTap() -> Bool {
+        // A replacement lookup may already be active by the time WebKit
+        // reports the tap that dismissed its predecessor.
+        let pairedDismissal = Date().timeIntervalSinceReferenceDate < pendingBlankTapDeadline
+        pendingBlankTapDeadline = 0
+        if pairedDismissal || nativeTouchElementID != nil { return true }
+        if hasActiveLookupForInteraction {
+            closeActiveLookupFromBlankTap()
+            return true
+        }
+        // A native segment stream can produce several callbacks.
+        return shouldSuppressUnhandledTapForNativeLookup
     }
 
     public func updateWebTextSelection(active: Bool) {
