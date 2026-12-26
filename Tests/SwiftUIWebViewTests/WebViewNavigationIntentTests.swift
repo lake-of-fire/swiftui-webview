@@ -397,6 +397,26 @@ final class WebViewNavigationIntentTests: XCTestCase {
         let expectedReplacementProgressID = try XCTUnwrap(replacementProgressID)
         XCTAssertEqual(replacementProgressSourceID, expectedReplacementProgressID)
         XCTAssertEqual(navigator.issuedNavigationProgressSourceID, expectedReplacementProgressID)
+
+        // A real Reader Mode render transfers only restore ownership. It does
+        // not make the original native request current for playback or reload.
+        probe.finished = nil
+        observeHistoryCommit = nil
+        let linked = try XCTUnwrap(navigator.latestRequestReceipt)
+        XCTAssertTrue(linked.issuedNavigationIdentity.matchesProgressID(expectedReplacementProgressID))
+        let prepared = try XCTUnwrap(navigator.loadPreparedData(
+            Data("<p>Reader</p>".utf8), mimeType: "text/html", characterEncodingName: "utf-8",
+            baseURL: secondURL, progressSourceID: expectedReplacementProgressID
+        ))
+        XCTAssertEqual(navigator.latestRequestReceipt, linked)
+        XCTAssertFalse(navigator.isCurrent(linked))
+        XCTAssertTrue(navigator.isCurrent(prepared))
+        XCTAssertNil(navigator.loadPreparedData(
+            Data(), mimeType: "text/html", characterEncodingName: "utf-8",
+            baseURL: secondURL, progressSourceID: expectedReplacementProgressID
+        ))
+        XCTAssertEqual(navigator.latestRequestReceipt, linked)
+        XCTAssertTrue(navigator.isCurrent(prepared))
     }
 
     func testRefusedAndReplayedReservationsCannotChangeActualRequest() {

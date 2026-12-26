@@ -1949,12 +1949,18 @@ public class WebViewNavigator: NSObject, ObservableObject {
         if let progressSourceID, !canContinueReaderModeNavigation(from: progressSourceID) {
             return nil
         }
+        // Only an explicitly linked render can continue a restore. An unrelated
+        // data load at the same URL must retire the previous request.
+        let continuedRequest = latestRequestReceipt.flatMap { receipt in
+            receipt.issuedNavigationIdentity.matchesProgressID(progressSourceID) ? receipt : nil
+        }
         advanceNavigationIntent()
         let issuedIdentity = recordIssuedNavigation(
             isPreparedData: true,
             destinationURL: baseURL,
             progressSourceID: progressSourceID
         )
+        latestRequestReceipt = continuedRequest
         lastLoadedDataLoad = (data: data, mimeType: mimeType, characterEncodingName: characterEncodingName, baseURL: baseURL)
         lastLoadedRequest = nil
         lastLoadedHTML = nil
