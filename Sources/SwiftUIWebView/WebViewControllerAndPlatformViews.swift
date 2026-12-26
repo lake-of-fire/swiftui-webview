@@ -640,20 +640,28 @@ private final class LookupOutsideDragRecognizer: UIGestureRecognizer {
             return
         }
         guard event.allTouches?.count == 1, let touch = touches.first,
-              let store, store.hasActiveLookupForInteraction,
-              !store.shouldPassThroughForWebTextSelection,
-              let id = store.captureActiveLookupInteractionID() else {
+              let window = view?.window,
+              let id = store?.lookupDismissalInteractionID(
+                  startY: touch.location(in: window).y,
+                  windowBottom: window.bounds.maxY,
+                  bottomInset: window.safeAreaInsets.bottom
+              ) else {
             state = .failed
             return
         }
-        origin = touch.location(in: nil)
+        origin = touch.location(in: window)
         interactionID = id
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
         guard state == .possible, let origin, let interactionID, let touch = touches.first,
-              let store else { return }
-        let point = touch.location(in: nil)
+              let store, let window = view?.window else { return }
+        guard event.allTouches?.count == 1, window.windowScene?.activationState != .foregroundInactive,
+              window.windowScene?.activationState != .background else {
+            finish(cancelled: true)
+            return
+        }
+        let point = touch.location(in: window)
         let distance = hypot(point.x - origin.x, point.y - origin.y)
         guard store.beginLookupDismissalDrag(distance: distance, interactionID: interactionID) else { return }
         guard state == .possible, self.store === store, self.interactionID == interactionID else { return }
@@ -688,7 +696,8 @@ private final class LookupOutsideDragRecognizer: UIGestureRecognizer {
     }
 
     override func canBePrevented(by other: UIGestureRecognizer) -> Bool {
-        !(other is UIPanGestureRecognizer) && super.canBePrevented(by: other)
+        if other is UIScreenEdgePanGestureRecognizer { return true }
+        return !(other is UIPanGestureRecognizer) && super.canBePrevented(by: other)
     }
 }
 

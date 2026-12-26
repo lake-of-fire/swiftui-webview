@@ -149,6 +149,22 @@ final class WebViewNativeLookupHitTestStoreTests: XCTestCase {
         XCTAssertFalse(store.matchesActiveLookupTarget(secondTarget))
     }
 
+    func testHomeIndicatorSwipeCannotAcquireLookupDismissalAtTouchDown() {
+        let store = WebViewNativeLookupHitTestStore()
+        let id = UUID()
+        store.isLookupPresented = { true }
+        store.activeLookupInteractionID = { id }
+        for (bottom, inset): (CGFloat, CGFloat) in [(844, 34), (390, 21), (1024, 20)] {
+            let edge = bottom - inset
+            XCTAssertNil(store.lookupDismissalInteractionID(startY: bottom - 1, windowBottom: bottom, bottomInset: inset))
+            XCTAssertNil(store.lookupDismissalInteractionID(startY: edge, windowBottom: bottom, bottomInset: inset))
+            XCTAssertEqual(store.lookupDismissalInteractionID(startY: edge - 1, windowBottom: bottom, bottomInset: inset), id)
+        }
+        XCTAssertEqual(store.lookupDismissalInteractionID(startY: 667, windowBottom: 668, bottomInset: 0), id)
+        store.updateWebTextSelection(active: true)
+        XCTAssertNil(store.lookupDismissalInteractionID(startY: 200, windowBottom: 844, bottomInset: 34))
+    }
+
     func testOutsideDragDismissesOnceAtThresholdAndSuppressesPaginationUntilRelease() {
         let store = WebViewNativeLookupHitTestStore()
         let id = UUID()
