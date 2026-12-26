@@ -78,6 +78,11 @@ public class WebViewNavigator: NSObject, ObservableObject {
     public struct IssuedNavigationIdentity: Equatable, Sendable {
         let owner: UUID
         let id: UUID
+
+        /// Matches the progress ID recorded by the admitted native commit.
+        public func matchesProgressID(_ progressID: UUID?) -> Bool {
+            id == progressID
+        }
     }
 
     public typealias IssuedDataNavigationIdentity = IssuedNavigationIdentity
@@ -143,10 +148,13 @@ public class WebViewNavigator: NSObject, ObservableObject {
         guard isCurrent(intent) else { return .refused }
         // Consuming a reservation is itself a new producer event. Replaying the
         // reservation cannot issue another indistinguishable same-URL request.
-        let issuedIntent = beginNavigationIntent()
-        guard let identity = loadRequest(request, for: issuedIntent) else { return .refused }
-        return .issued(NavigationDispatchReceipt(intent: issuedIntent, issuedNavigationIdentity: identity))
+        guard let receipt = loadRequest(request, for: beginNavigationIntent()) else { return .refused }
+        return .issued(receipt)
     }
+
+    /// The last accepted URL request survives policy acknowledgment, failure,
+    /// and HTML preparation. Recovery may retry it only until another request wins.
+    @MainActor public private(set) var latestRequestReceipt: NavigationDispatchReceipt?
 
     private let issuedNavigationOwner = UUID()
     @MainActor public private(set) var issuedNavigationIdentity: IssuedNavigationIdentity?
@@ -172,7 +180,8 @@ public class WebViewNavigator: NSObject, ObservableObject {
     private func recordIssuedNavigation(
         isPreparedData: Bool,
         destinationURL: URL?,
-        progressSourceID: UUID? = nil
+        progressSourceID: UUID? = nil,
+        acceptingRequest intent: NavigationIntent? = nil
     ) -> IssuedNavigationIdentity {
         retireIssuedNativeNavigation()
         progressNativeNavigation = nil
@@ -181,6 +190,9 @@ public class WebViewNavigator: NSObject, ObservableObject {
         readerModeProgressIsComplete = false
         let identity = IssuedNavigationIdentity(owner: issuedNavigationOwner, id: UUID())
         issuedNavigationIdentity = identity
+        if let intent {
+            latestRequestReceipt = NavigationDispatchReceipt(intent: intent, issuedNavigationIdentity: identity)
+        }
         issuedNavigationProgressSourceID = progressSourceID
         guard isCurrent(identity) else { return identity }
         issuedNavigationProgressURL = destinationURL
@@ -1759,20 +1771,23 @@ public class WebViewNavigator: NSObject, ObservableObject {
     }
 
     @MainActor
-    private func loadRequest(_ request: URLRequest, for intent: NavigationIntent) -> IssuedNavigationIdentity? {
-        let generationBeforeIssue = pendingRequestLoadGeneration
-        let issuedIdentity = recordIssuedNavigation(isPreparedData: false, destinationURL: request.url)
-        guard isCurrent(intent), isCurrent(issuedIdentity),
-              pendingRequestLoadGeneration == generationBeforeIssue else { return nil }
+    private func loadRequest(_ request: URLRequest, for intent: NavigationIntent) -> NavigationDispatchReceipt? {
+        guard isCurrent(intent) else { return nil }
         lastLoadedRequest = request
         lastLoadedHTML = nil
         lastLoadedDataLoad = nil
         supersedePendingLoads(attachFallbackReason: "explicitRequestLoad")
         pendingRequest = request
         let generation = pendingRequestLoadGeneration
+        // Queue acceptance and the new receipt precede synchronous progress observers.
+        let issuedIdentity = recordIssuedNavigation(
+            isPreparedData: false, destinationURL: request.url, acceptingRequest: intent
+        )
+        let receipt = NavigationDispatchReceipt(intent: intent, issuedNavigationIdentity: issuedIdentity)
+        guard pendingRequestLoadGeneration == generation, isCurrent(issuedIdentity) else { return receipt }
         beginReaderLoadTrace(for: request)
         guard pendingRequestLoadGeneration == generation,
-              isCurrent(issuedIdentity), let webView else { return issuedIdentity }
+              isCurrent(issuedIdentity), let webView else { return receipt }
         if case .notApplicable = adoptStartupPreloadIfPossible(for: request, on: webView) {
             clearPoolContentState(on: webView)
             issuePendingRequestLoad(
@@ -1780,7 +1795,7 @@ public class WebViewNavigator: NSObject, ObservableObject {
                 diagnosticsReason: "navigator.load"
             )
         }
-        return issuedIdentity
+        return receipt
     }
 
     private enum StartupPreloadAdoptionResult {
@@ -2090,11 +2105,18 @@ public class WebViewNavigator: NSObject, ObservableObject {
     
     @MainActor
     public func reload() {
+        _ = reloadIssuedNavigation()
+    }
+
+    /// Returns only the exact native reload still owned by this navigator.
+    @MainActor
+    @discardableResult
+    public func reloadIssuedNavigation() -> IssuedNavigationIdentity? {
         beginNavigationIntent()
         retireIssuedNavigation()
         logCompetingOperationIfNeeded("reload", metadata: [:])
-        guard let webView else { return }
-        performUnkeyedNavigation(
+        guard let webView else { return nil }
+        let navigation = performUnkeyedNavigation(
             on: webView,
             reason: "reload",
             destinationURL: webView.url,
@@ -2102,6 +2124,8 @@ public class WebViewNavigator: NSObject, ObservableObject {
         ) {
             webView.reload()
         }
+        guard let navigation, issuedNativeNavigation === navigation else { return nil }
+        return issuedNavigationIdentity
     }
 
     @MainActor
