@@ -149,6 +149,52 @@ final class WebViewNativeLookupHitTestStoreTests: XCTestCase {
         XCTAssertFalse(store.matchesActiveLookupTarget(secondTarget))
     }
 
+    func testOutsideDragDismissesOnceAtThresholdAndSuppressesPaginationUntilRelease() {
+        let store = WebViewNativeLookupHitTestStore()
+        let id = UUID()
+        var closes = 0
+        var suppressionEvents = 0
+        store.isLookupPresented = { true }
+        store.activeLookupInteractionID = { id }
+        store.onActiveLookupBlankTap = { closes += 1 }
+        store.onLookupDismissedForPaginationSuppression = { suppressionEvents += 1 }
+        XCTAssertFalse(store.beginLookupDismissalDrag(distance: 0, interactionID: id))
+        XCTAssertFalse(store.beginLookupDismissalDrag(distance: 5.9, interactionID: id))
+        XCTAssertEqual(closes, 0)
+        XCTAssertTrue(store.beginLookupDismissalDrag(distance: 6, interactionID: id))
+        XCTAssertFalse(store.beginLookupDismissalDrag(distance: 24, interactionID: id))
+        XCTAssertEqual(closes, 1)
+        XCTAssertEqual(suppressionEvents, 1)
+        store.isLookupPresented = { false }
+        XCTAssertTrue(store.isLookupDismissalPaginationSuppressed)
+        XCTAssertTrue(store.shouldSuppressSideButtonPageTurnForNativeLookup)
+        store.endLookupDismissalDrag()
+        store.endLookupDismissalDrag()
+        XCTAssertEqual(suppressionEvents, 2)
+        XCTAssertTrue(store.shouldSuppressUnhandledTapForNativeLookup)
+        XCTAssertEqual(closes, 1)
+    }
+
+    func testOutsideDragRequiresOriginalPresentationWithoutSelectionEvenInArticleMode() {
+        let store = WebViewNativeLookupHitTestStore()
+        let id = UUID()
+        store.activeLookupInteractionID = { id }
+        var closes = 0
+        store.onActiveLookupBlankTap = { closes += 1 }
+        XCTAssertFalse(store.beginLookupDismissalDrag(distance: 8, interactionID: id))
+        store.isLookupPresented = { true }
+        XCTAssertFalse(store.beginLookupDismissalDrag(distance: 8, interactionID: UUID()))
+        store.updateWebTextSelection(active: true)
+        XCTAssertFalse(store.beginLookupDismissalDrag(distance: 8, interactionID: id))
+        store.updateWebTextSelection(active: false)
+        XCTAssertEqual(closes, 0)
+        // Article mode has no native hit targets. Dismissal belongs to the popover itself.
+        store.isEnabled = false
+        XCTAssertTrue(store.beginLookupDismissalDrag(distance: 8, interactionID: id))
+        XCTAssertEqual(closes, 1)
+        store.endLookupDismissalDrag()
+    }
+
     func testBlankTapDismissesOnlyAnActiveLookupWithoutTextSelection() {
         let store = WebViewNativeLookupHitTestStore()
         var closeCount = 0
