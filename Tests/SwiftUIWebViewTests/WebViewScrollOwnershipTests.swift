@@ -67,6 +67,19 @@ private final class BottomLayoutHeldWebView: WKWebView {
         layoutCompletions.removeFirst()(true, error)
     }
 
+    var navigationScrollSemantics: [String: Any] = ["axis": "vertical", "horizontalForwardSign": 1]
+
+    override func evaluateJavaScript(
+        _ javaScriptString: String,
+        completionHandler: (@MainActor @Sendable (Any?, Error?) -> Void)? = nil
+    ) {
+        guard javaScriptString == WebViewNavigationScrollSemantics.javaScript else {
+            super.evaluateJavaScript(javaScriptString, completionHandler: completionHandler)
+            return
+        }
+        completionHandler?(navigationScrollSemantics, nil)
+    }
+
     func discardLayoutCompletions() { layoutCompletions.removeAll() }
 }
 
@@ -203,10 +216,14 @@ final class WebViewScrollOwnershipTests: XCTestCase {
         XCTAssertTrue(publications.isEmpty)
         coordinator.webView(view, didFinish: nil)
         XCTAssertTrue(view.layoutCompletions.isEmpty)
-        view.scrollView.contentSize.height = 960
+        view.navigationScrollSemantics = ["axis": "unknown"]
+        view.scrollView.contentSize = CGSize(width: 960, height: 240)
+        coordinator.scrollViewDidScroll(view.scrollView)
+        XCTAssertTrue(publications.isEmpty, "Unknown semantics cannot publish with default vertical geometry")
+        view.navigationScrollSemantics = ["axis": "horizontal", "horizontalForwardSign": 1]
         coordinator.scrollViewDidScroll(view.scrollView)
         XCTAssertEqual(publications, [false])
-        view.scrollView.contentOffset.y = 480
+        view.scrollView.contentOffset.x = 640
         coordinator.scrollViewDidScroll(view.scrollView)
         XCTAssertEqual(publications, [false, true])
     }

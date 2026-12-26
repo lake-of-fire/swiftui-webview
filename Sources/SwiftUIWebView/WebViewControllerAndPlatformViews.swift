@@ -391,6 +391,16 @@ public class EnhancedWKWebView: WKWebView {
     weak var persistedNavigatorOwner: WebViewNavigator?
     private var poolContentNavigationGate = WebViewPoolContentNavigationGate<WKNavigation>()
 
+    @MainActor
+    func recordDisplacedNavigation(_ navigation: WKNavigation) {
+        poolContentNavigationGate.recordDisplacedNavigation(navigation)
+    }
+
+    @MainActor
+    func isDisplacedNavigation(_ navigation: WKNavigation) -> Bool {
+        poolContentNavigationGate.isDisplacedNavigation(navigation)
+    }
+
     var poolPendingContentID: WebViewPoolContentID? {
         poolContentNavigationGate.pendingContentID
     }

@@ -38,7 +38,7 @@ final class WebViewNavigationIntentTests: XCTestCase {
         configuration.websiteDataStore = .nonPersistent()
         configuration.setURLSchemeHandler(probe, forURLScheme: "fixture")
         configuration.setURLSchemeHandler(probe, forURLScheme: "internal")
-        let view = EnhancedWKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480), configuration: configuration)
+        let view = IssuedRequestProbeWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480), configuration: configuration)
         let navigator = WebViewNavigator()
         navigator.shouldLoadFallbackOnAttach = false
         let model = WebView(navigator: navigator, state: .constant(.empty))
@@ -85,8 +85,15 @@ final class WebViewNavigationIntentTests: XCTestCase {
         }
         let firstFinished = expectation(description: "request finished")
         probe.finished = { _ in firstFinished.fulfill() }
-        navigator.load(URLRequest(url: URL(string: "fixture://local/article")!))
+        let firstURL = URL(string: "fixture://local/article")!
+        view.refusedRequestURL = firstURL
+        let intent = navigator.beginNavigationIntent()
+        guard case .issued(let receipt) = navigator.dispatch(URLRequest(url: firstURL), for: intent) else {
+            return XCTFail("The first native refusal must leave the request accepted for retry")
+        }
         let first = try XCTUnwrap(navigator.issuedNavigationIdentity)
+        XCTAssertEqual(receipt.issuedNavigationIdentity, first)
+        XCTAssertEqual(view.refusedRequests, 1)
         await fulfillment(of: [firstFinished], timeout: 10)
         XCTAssertTrue(navigator.isCurrent(first), "Native policy/start/commit must keep the exact request")
         XCTAssertNil(navigator.issuedDataNavigationIdentity)
@@ -103,6 +110,16 @@ final class WebViewNavigationIntentTests: XCTestCase {
         coordinator.webView(view, didFailProvisionalNavigation: oldNavigation, withError: URLError(.cancelled))
         _ = await coordinator.webView(view, decidePolicyFor: oldPolicy, preferences: WKWebpagePreferences())
         XCTAssertTrue(navigator.isCurrent(reload), "An older failed navigation or policy cannot retire the successor")
+
+        XCTAssertFalse(view.canGoForward)
+        var displacedReload: WKNavigation?
+        view.afterReloadStarts = { navigation in
+            displacedReload = navigation
+            navigator.goForward()
+        }
+        navigator.reloadWithoutContentRules()
+        XCTAssertEqual(view.navigationCallbackDisposition(try XCTUnwrap(displacedReload)), .stale)
+        XCTAssertFalse(navigator.peekContentRulesBypass(for: view))
 
         let stagedFinished = expectation(description: "owned blank stage and final reader request finished")
         let target = URL(string: "internal://local/load/reader?reader-url=https%3A%2F%2Fexample.com%2Farticle")!
@@ -148,6 +165,7 @@ final class WebViewNavigationIntentTests: XCTestCase {
             return XCTFail("Current reservation must dispatch")
         }
         XCTAssertTrue(navigator.isCurrent(receipt))
+        XCTAssertTrue(navigator.isCurrent(receipt.issuedNavigationIdentity))
         XCTAssertFalse(navigator.isCurrent(reserved))
         navigator.load(URLRequest(url: url))
         XCTAssertFalse(navigator.isCurrent(receipt))
@@ -388,6 +406,30 @@ final class WebViewNavigationIntentTests: XCTestCase {
         let nextIntent = navigator.beginNavigationIntent()
         navigator.webView = replacement
         XCTAssertTrue(navigator.isCurrent(nextIntent))
+    }
+}
+
+@MainActor
+private final class IssuedRequestProbeWebView: EnhancedWKWebView {
+    var refusedRequestURL: URL?
+    var afterReloadStarts: ((WKNavigation?) -> Void)?
+    private(set) var refusedRequests = 0
+
+    override func load(_ request: URLRequest) -> WKNavigation? {
+        if let refusedRequestURL, request.url == refusedRequestURL {
+            self.refusedRequestURL = nil
+            refusedRequests += 1
+            return nil
+        }
+        return super.load(request)
+    }
+
+    override func reload() -> WKNavigation? {
+        let navigation = super.reload()
+        let action = afterReloadStarts
+        afterReloadStarts = nil
+        action?(navigation)
+        return navigation
     }
 }
 
