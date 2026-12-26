@@ -196,6 +196,7 @@ public final class WebViewNativeLookupHitTestStore {
     private var nativeTouchEntryID: UUID?
     private var suppressUnhandledTapUntil: TimeInterval = 0
     private var suppressSidePaginationUntil: TimeInterval = 0
+    private var dismissingLookupDrag = false
     private var webTextSelectionActive = false
     private var webTextSelectionTextLength = 0
     private var webTextSelectionUpdatedAt: TimeInterval?
@@ -256,13 +257,13 @@ public final class WebViewNativeLookupHitTestStore {
 
     @MainActor
     public var isLookupDismissalPaginationSuppressed: Bool {
-        hasActiveLookupForInteraction
+        dismissingLookupDrag || hasActiveLookupForInteraction
             || Date().timeIntervalSinceReferenceDate < suppressSidePaginationUntil
     }
 
     @MainActor
     public var shouldSuppressSideButtonPageTurnForNativeLookup: Bool {
-        hasActiveLookupForInteraction
+        dismissingLookupDrag || hasActiveLookupForInteraction
             || shouldSuppressUnhandledTapForNativeLookup
             || Date().timeIntervalSinceReferenceDate < suppressSidePaginationUntil
     }
@@ -378,6 +379,7 @@ public final class WebViewNativeLookupHitTestStore {
     }
 
     public func resetTransientSuppression() {
+        dismissingLookupDrag = false
         suppressUnhandledTapUntil = 0
         suppressSidePaginationUntil = 0
     }
@@ -508,6 +510,24 @@ public final class WebViewNativeLookupHitTestStore {
         if notifyJS {
             onLookupDismissedForPaginationSuppression?()
         }
+    }
+
+    // A drag owns the entire touch, even if the user pauses beyond the tap cooldown.
+    @MainActor
+    func beginLookupDismissalDrag(distance: CGFloat, interactionID: UUID) -> Bool {
+        guard distance >= 6, !dismissingLookupDrag,
+              hasActiveLookupForInteraction, !shouldPassThroughForWebTextSelection,
+              isActiveLookupInteractionCurrent(interactionID) else { return false }
+        dismissingLookupDrag = true
+        closeActiveLookupFromBlankTap()
+        return true
+    }
+
+    @MainActor
+    func endLookupDismissalDrag() {
+        guard dismissingLookupDrag else { return }
+        dismissingLookupDrag = false
+        suppressPaginationAfterLookupDismissal()
     }
 
     @MainActor
