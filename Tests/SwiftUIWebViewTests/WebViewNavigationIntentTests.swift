@@ -122,6 +122,28 @@ final class WebViewNavigationIntentTests: XCTestCase {
         XCTAssertEqual(view.navigationCallbackDisposition(try XCTUnwrap(displacedReload)), .stale)
         XCTAssertFalse(navigator.peekContentRulesBypass(for: view))
 
+        let successorURL = URL(string: "fixture://local/reentrant-reload-successor")!
+        let successorFinished = expectation(description: "request issued during native reload finished")
+        probe.finished = { source in
+            guard source.url == successorURL else { return }
+            probe.finished = nil
+            successorFinished.fulfill()
+        }
+        var successorIdentity: WebViewNavigator.IssuedNavigationIdentity?
+        var supersededReload: WKNavigation?
+        view.afterReloadStarts = { navigation in
+            supersededReload = navigation
+            navigator.load(URLRequest(url: successorURL))
+            successorIdentity = navigator.issuedNavigationIdentity
+        }
+        navigator.reloadWithoutContentRules()
+        let successor = try XCTUnwrap(successorIdentity)
+        XCTAssertTrue(navigator.isCurrent(successor))
+        XCTAssertEqual(view.navigationCallbackDisposition(try XCTUnwrap(supersededReload)), .stale)
+        XCTAssertFalse(navigator.peekContentRulesBypass(for: view))
+        await fulfillment(of: [successorFinished], timeout: 10)
+        XCTAssertTrue(navigator.isCurrent(successor), "Reload completion cannot replace its reentrant successor")
+
         let stagedFinished = expectation(description: "owned blank stage and final reader request finished")
         let target = URL(string: "internal://local/load/reader?reader-url=https%3A%2F%2Fexample.com%2Farticle")!
         probe.finished = { source in
@@ -135,7 +157,7 @@ final class WebViewNavigationIntentTests: XCTestCase {
         await fulfillment(of: [stagedFinished], timeout: 15)
         XCTAssertTrue(probe.committedURLs.contains("about:blank"))
         XCTAssertTrue(navigator.isCurrent(staged), "Owned blank staging and final native request share one producer")
-        XCTAssertFalse(navigator.isCurrent(reload))
+        XCTAssertFalse(navigator.isCurrent(successor))
         let blankNavigation = try XCTUnwrap(probe.committedNavigations["about:blank"])
         coordinator.webView(view, didStartProvisionalNavigation: blankNavigation)
         coordinator.webView(view, didCommit: blankNavigation)
