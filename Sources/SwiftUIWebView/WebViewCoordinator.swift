@@ -18,6 +18,9 @@ import AppKit
 @MainActor
 public class WebViewCoordinator: NSObject {
     let webView: WebView
+#if os(macOS)
+    var makeOpenPanel: @MainActor () -> NSOpenPanel = { NSOpenPanel() }
+#endif
     
     var navigator: WebViewNavigator
     var scriptCaller: WebViewScriptCaller?
@@ -27,6 +30,7 @@ public class WebViewCoordinator: NSObject {
     private var documentCallbackGeneration: UInt64 = 0
     private var navigationPolicyGeneration: UInt64 = 0
     private var documentCallbackContextIsActive = false
+    private var navigationScrollDocument: WebViewNavigationScrollDocument?
     let trustedUserActionAdmissions =
         WebViewTrustedUserActionAdmissionStore()
     // Existence of the displayed committed document is independent from its
@@ -589,6 +593,7 @@ public class WebViewCoordinator: NSObject {
 
     @MainActor
     private func invalidateDocumentCallbackContext() {
+        let retiredViewID = navigationScrollDocument?.context.webViewID
 #if os(iOS)
         deferredDownwardNavigationDrag = nil
         navigationScrollSemanticsGeneration &+= 1
@@ -604,8 +609,20 @@ public class WebViewCoordinator: NSObject {
         )
         documentCallbackGeneration &+= 1
         documentCallbackContextIsActive = false
+        navigationScrollDocument = nil
         trustedUserActionAdmissions.invalidateAll()
         cancelPendingWebViewDocumentCallbackTasks(&pendingDocumentCallbackTasks)
+        if let retiredView = navigator.webView, retiredViewID == ObjectIdentifier(retiredView) {
+#if os(iOS)
+            if hostLayoutController?.webView === retiredView {
+                hostLayoutController?.invalidateEBookSlideController(reason: "documentContextInvalidated")
+            }
+#elseif os(macOS)
+            if hostNSView?.webView === retiredView {
+                hostNSView?.invalidateEBookSlideController(reason: "documentContextInvalidated")
+            }
+#endif
+        }
     }
 
     @MainActor
@@ -619,6 +636,37 @@ public class WebViewCoordinator: NSObject {
         urlPublicationReceiptSequencer.configure(webViewID: ObjectIdentifier(sourceWebView),
             binding: javaScriptBindingToken(for: sourceWebView), url: sourceWebView.url)
         trustedUserActionAdmissions.invalidateAll()
+        installNavigationScrollDocument(for: sourceWebView)
+    }
+
+    private func installNavigationScrollDocument(for webView: WKWebView) {
+        guard messageHandlers.handlers["ebookNavigationVisibility"] != nil || webView.url?.scheme == "ebook",
+              let context = captureDocumentCallbackContext(for: webView) else { return }
+        let owner: WebViewNavigationScrollDocument
+        if let current = navigationScrollDocument, current.context == context {
+            owner = current
+        } else {
+            owner = WebViewNavigationScrollDocument(
+                context: context, sequence: WebViewMessageReceiptSequencer.reserve()
+            )
+            navigationScrollDocument = owner
+        }
+        webView.__callAsyncJavaScript(
+            WebViewNavigationScrollDocument.installJavaScript,
+            arguments: ["identifier": owner.identifier], inFrame: nil, in: .page,
+            completionHandler: nil
+        )
+    }
+
+    func admitsNavigationScrollMessage(
+        named name: String, body: [String: Any], isMainFrame: Bool, from webView: WKWebView
+    ) -> Bool {
+        guard WebViewNavigationScrollDocument.requiresSender(name: name, body: body) else { return true }
+        return navigationScrollDocument?.admits(
+            body[WebViewNavigationScrollDocument.senderField] as? String,
+            isMainFrame: isMainFrame,
+            current: captureDocumentCallbackContext(for: webView)
+        ) == true
     }
 
     @MainActor
@@ -1776,7 +1824,7 @@ extension WebViewCoordinator: WKUIDelegate {
             completionHandler(nil)
             return
         }
-        let openPanel = NSOpenPanel()
+        let openPanel = makeOpenPanel()
         openPanel.allowsMultipleSelection = parameters.allowsMultipleSelection
         openPanel.canChooseDirectories = parameters.allowsDirectories
         openPanel.canChooseFiles = true
@@ -1918,6 +1966,7 @@ extension WebViewCoordinator: WKNavigationDelegate {
         
         onNavigationFinished?(newState)
         guard isCurrentCallback() else { return }
+        installNavigationScrollDocument(for: webView)
 #if os(iOS)
         // Commit can still expose predecessor geometry. Replay once the new
         // document has loaded and the consumer's finish callback has settled.
@@ -2109,11 +2158,6 @@ extension WebViewCoordinator: WKNavigationDelegate {
         (webView as? EnhancedWKWebView)?.clearStartupPreload()
         clearPendingStartupPreloadReconciliationIfNeeded(for: webView)
         navigator.retireIssuedNavigationForTerminatedWebView(webView)
-#if os(iOS)
-        hostLayoutController?.invalidateEBookSlideController(reason: "webContentProcessTerminated")
-#elseif os(macOS)
-        hostNSView?.invalidateEBookSlideController(reason: "webContentProcessTerminated")
-#endif
         invalidatePageStateExtraction()
         invalidateDocumentCallbackContext()
         hasCommittedDocument = false

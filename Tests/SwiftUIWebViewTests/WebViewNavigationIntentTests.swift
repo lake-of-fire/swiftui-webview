@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import WebKit
 import XCTest
@@ -156,6 +157,9 @@ final class WebViewNavigationIntentTests: XCTestCase {
         await fulfillment(of: [failedFinished], timeout: 10)
         coordinator.webView(view, didFail: try XCTUnwrap(probe.lastNavigation), withError: URLError(.networkConnectionLost))
         XCTAssertFalse(navigator.isCurrent(failed))
+        XCTAssertEqual(navigator.latestRequestReceipt?.issuedNavigationIdentity, failed)
+        navigator.load(URLRequest(url: target))
+        XCTAssertNotEqual(navigator.latestRequestReceipt?.issuedNavigationIdentity, failed)
     }
 
     func testSameURLRequestStillSupersedesEarlierIntentAndReceipt() {
@@ -170,6 +174,70 @@ final class WebViewNavigationIntentTests: XCTestCase {
         navigator.load(URLRequest(url: url))
         XCTAssertFalse(navigator.isCurrent(receipt))
         XCTAssertEqual(navigator.debugLoadSnapshot.lastRequestURL, url.absoluteString)
+    }
+
+    func testProgressPublicationCannotReplaceAReentrantSuccessorReceipt() throws {
+        let navigator = WebViewNavigator()
+        var observedReceipt: WebViewNavigator.NavigationDispatchReceipt?
+        var ids: [UUID] = []
+        let subscription = navigator.$issuedNavigationProgressID.compactMap { $0 }.sink { id in
+            ids.append(id)
+            guard ids.count == 1 else { return }
+            observedReceipt = navigator.latestRequestReceipt
+            navigator.load(URLRequest(url: self.url))
+        }
+        defer { subscription.cancel() }
+        let intent = navigator.beginNavigationIntent()
+        guard case .issued(let first) = navigator.dispatch(URLRequest(url: url), for: intent) else {
+            return XCTFail("Expected the original dispatch to be accepted")
+        }
+        XCTAssertEqual(observedReceipt, first)
+        let successor = try XCTUnwrap(navigator.latestRequestReceipt)
+        XCTAssertNotEqual(first, successor)
+        XCTAssertFalse(navigator.isCurrent(first.issuedNavigationIdentity))
+        XCTAssertTrue(navigator.isCurrent(successor))
+        XCTAssertTrue(navigator.isCurrent(successor.issuedNavigationIdentity))
+        XCTAssertEqual(ids.count, 2)
+        XCTAssertNotEqual(ids.first, ids.last)
+        XCTAssertEqual(navigator.issuedNavigationProgressID, ids.last)
+        XCTAssertEqual(navigator.issuedNavigationProgressURL, url)
+        XCTAssertFalse(navigator.issuedNavigationProgressHasStarted)
+    }
+
+    func testRequestReceiptSurvivesPolicyHandoffButNotAnotherAcceptedSameURLRequest() throws {
+        let navigator = WebViewNavigator()
+        let reserved = navigator.beginNavigationIntent()
+        guard case .issued(let receipt) = navigator.dispatch(URLRequest(url: url), for: reserved) else {
+            return XCTFail("The initial restore must queue before attachment")
+        }
+        XCTAssertEqual(navigator.latestRequestReceipt, receipt)
+        XCTAssertEqual(navigator.issuedNavigationIdentity, receipt.issuedNavigationIdentity)
+        navigator.beginNavigationIntent()
+        XCTAssertFalse(navigator.isCurrent(receipt))
+        XCTAssertTrue(navigator.isCurrent(receipt.issuedNavigationIdentity))
+        XCTAssertEqual(navigator.latestRequestReceipt, receipt)
+        XCTAssertEqual(navigator.dispatch(URLRequest(url: url), for: reserved), .refused)
+        XCTAssertEqual(navigator.latestRequestReceipt, receipt)
+
+        navigator.load(URLRequest(url: url))
+        let replacement = try XCTUnwrap(navigator.latestRequestReceipt)
+        XCTAssertNotEqual(replacement, receipt)
+        XCTAssertFalse(navigator.isCurrent(receipt.issuedNavigationIdentity))
+        XCTAssertTrue(navigator.isCurrent(replacement.issuedNavigationIdentity))
+        navigator.reloadLast()
+        XCTAssertNotEqual(navigator.latestRequestReceipt, replacement)
+    }
+
+    func testHTMLAndDataRetireTheAcceptedRequestEvenAtTheSameBaseURL() {
+        let navigator = WebViewNavigator()
+        navigator.load(URLRequest(url: url))
+        XCTAssertNotNil(navigator.latestRequestReceipt)
+        navigator.loadHTML("<p>Saved</p>", baseURL: url)
+        XCTAssertNil(navigator.latestRequestReceipt)
+        navigator.load(URLRequest(url: url))
+        XCTAssertNotNil(navigator.latestRequestReceipt)
+        navigator.load(Data("Saved".utf8), mimeType: "text/plain", characterEncodingName: "utf-8", baseURL: url)
+        XCTAssertNil(navigator.latestRequestReceipt)
     }
 
     func testHistoryNavigationCanCaptureItsExactReaderModeProgressSource() async throws {
@@ -390,9 +458,11 @@ final class WebViewNavigationIntentTests: XCTestCase {
         let webView = WKWebView(frame: .zero)
         navigator.webView = webView
         XCTAssertTrue(navigator.isCurrent(receipt))
+        XCTAssertEqual(navigator.latestRequestReceipt, receipt)
         XCTAssertEqual(navigator.debugLoadSnapshot.lastRequestURL, url.absoluteString)
         navigator.webView = nil
         XCTAssertFalse(navigator.isCurrent(receipt))
+        XCTAssertNil(navigator.latestRequestReceipt)
     }
 
     func testReplacingAttachedWebViewRetiresOriginalRequestAuthority() {
