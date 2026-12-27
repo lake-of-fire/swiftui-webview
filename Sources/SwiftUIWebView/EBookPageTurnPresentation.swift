@@ -244,7 +244,11 @@ final class EBookPageTurnPresentation: NSObject {
             turn.clip.addSublayer(turn.sheet)
 #if DEBUG && os(iOS)
             if EBookPageCurlPreference.isEnabled,
-               let curl = EBookCurlSurface(bounds: bounds, image: image, paper: paperColor, startY: turn.grabY) {
+               !UIAccessibility.isReduceMotionEnabled,
+               let paper = paperColor.manabiResolvedOpaqueSlideRGBA(traitCollection: view.traitCollection),
+               let renderer = CurlRenderer(),
+               let curl = EBookCurlSurface(bounds: bounds, renderer: renderer, image: image,
+                                           paper: paper, startY: turn.grabY) {
                 turn.curl = curl
                 turn.clip.addSublayer(curl.layer)
             }
