@@ -52,6 +52,10 @@ private final class BottomNavigationProbe: NSObject, WKNavigationDelegate {
 
 @MainActor
 private final class BottomLayoutHeldWebView: WKWebView {
+    enum ScrollSemantics { case vertical, horizontal, unavailable }
+    private var heldSemantics: [@MainActor @Sendable (Any?, Error?) -> Void] = []
+    var holdsScrollSemantics = false
+    var nextScrollSemantics: ScrollSemantics?
     private(set) var layoutCompletions: [@MainActor @Sendable (Any?, Error?) -> Void] = []
 
     override func __callAsyncJavaScript(
@@ -66,15 +70,38 @@ private final class BottomLayoutHeldWebView: WKWebView {
         _ javaScriptString: String,
         completionHandler: (@MainActor @Sendable (Any?, Error?) -> Void)? = nil
     ) {
-        if javaScriptString == WebViewNavigationScrollSemantics.javaScript {
-            completionHandler?(["axis": "vertical", "horizontalForwardSign": 1.0], nil)
+        guard javaScriptString == WebViewNavigationScrollSemantics.javaScript else {
+            super.evaluateJavaScript(javaScriptString, completionHandler: completionHandler)
             return
         }
-        super.evaluateJavaScript(javaScriptString, completionHandler: completionHandler)
+        if holdsScrollSemantics, let completionHandler {
+            heldSemantics.append(completionHandler)
+            return
+        }
+        let nextScrollSemantics = self.nextScrollSemantics ?? .vertical
+        self.nextScrollSemantics = nil
+        switch nextScrollSemantics {
+        case .vertical:
+            completionHandler?(["axis": "vertical", "horizontalForwardSign": 1], nil)
+        case .horizontal:
+            completionHandler?(["axis": "horizontal", "horizontalForwardSign": 1], nil)
+        case .unavailable:
+            completionHandler?(["axis": "vertical", "horizontalForwardSign": 1], URLError(.cannotDecodeContentData))
+        }
     }
 
-    func completeLayout(error: Error? = nil) {
+    func completeOldestSemantics(axis: String) {
+        guard !heldSemantics.isEmpty else {
+            XCTFail("Expected a held scroll semantics callback")
+            return
+        }
+        heldSemantics.removeFirst()(["axis": axis, "horizontalForwardSign": 1], nil)
+    }
+
+    func completeLayout(error: Error? = nil, semantics: ScrollSemantics = .vertical) {
         guard !layoutCompletions.isEmpty else { return }
+        nextScrollSemantics = semantics
+        defer { nextScrollSemantics = nil }
         layoutCompletions.removeFirst()(true, error)
     }
 
@@ -83,6 +110,106 @@ private final class BottomLayoutHeldWebView: WKWebView {
 
 @MainActor
 final class WebViewScrollOwnershipTests: XCTestCase {
+    private func fixture(
+        scriptCaller: WebViewScriptCaller? = nil,
+        publish: @escaping @MainActor (Bool) -> Void
+    ) -> (WebViewCoordinator, BottomLayoutHeldWebView) {
+        let navigator = WebViewNavigator()
+        navigator.shouldLoadFallbackOnAttach = false
+        let model = WebView(navigator: navigator, state: .constant(.empty),
+                            scriptCaller: scriptCaller, onScrollBottomStateChanged: publish)
+        let coordinator = model.makeCoordinatorForTesting()
+        let view = BottomLayoutHeldWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+                                           configuration: WKWebViewConfiguration())
+        navigator.webView = view
+        view.scrollView.bounds = view.bounds
+        view.scrollView.contentSize = CGSize(width: 320, height: 240)
+        return (coordinator, view)
+    }
+
+    func testHeldRendererWaitExpiresAndLateSuccessCannotRepublish() throws {
+        var publications: [Bool] = []
+        let (coordinator, view) = fixture { publications.append($0) }
+        defer { coordinator.tearDownBindingsForDetachedWebView(view) }
+        coordinator.webView(view, didCommit: nil)
+        coordinator.webView(view, didFinish: nil)
+        let publication = try XCTUnwrap(coordinator.initialScrollBottomPublication)
+
+        coordinator.expireScrollBottomWait(for: view, publication: publication)
+        XCTAssertTrue(publications.isEmpty)
+        view.nextScrollSemantics = .vertical
+        view.scrollView.contentSize.height = 960
+        coordinator.publishScrollBottomState(for: view.scrollView)
+        XCTAssertEqual(publications, [false])
+
+        view.completeLayout(semantics: .horizontal)
+        XCTAssertEqual(publications, [false])
+        XCTAssertEqual(coordinator.navigationScrollAxis, .vertical)
+    }
+
+    func testHeldSemanticsExpiresAndCannotOverwriteTheRetry() throws {
+        var publications: [Bool] = []
+        let (coordinator, view) = fixture { publications.append($0) }
+        defer { coordinator.tearDownBindingsForDetachedWebView(view) }
+        coordinator.webView(view, didCommit: nil)
+        coordinator.webView(view, didFinish: nil)
+        view.holdsScrollSemantics = true
+        view.completeLayout()
+        let publication = try XCTUnwrap(coordinator.initialScrollBottomPublication)
+        XCTAssertEqual(publication.rendererWaitState, .resolvingScrollSemantics)
+
+        coordinator.expireScrollBottomWait(for: view, publication: publication)
+        view.scrollView.contentSize.height = 960
+        coordinator.publishScrollBottomState(for: view.scrollView)
+        view.completeOldestSemantics(axis: "horizontal")
+        XCTAssertTrue(publications.isEmpty)
+
+        view.completeOldestSemantics(axis: "vertical")
+        XCTAssertEqual(publications, [false])
+        XCTAssertEqual(coordinator.navigationScrollAxis, .vertical)
+    }
+
+    func testFailedSemanticsDoesNotUseDefaultVerticalAxisForBottom() {
+        var publications: [Bool] = []
+        let (coordinator, view) = fixture { publications.append($0) }
+        defer { coordinator.tearDownBindingsForDetachedWebView(view) }
+        coordinator.webView(view, didCommit: nil)
+        coordinator.webView(view, didFinish: nil)
+        view.scrollView.contentSize = CGSize(width: 960, height: 240)
+        view.completeLayout(semantics: .unavailable)
+        XCTAssertTrue(publications.isEmpty)
+        XCTAssertFalse(coordinator.canPublishScrollBottomState(for: view))
+
+        view.nextScrollSemantics = .unavailable
+        coordinator.scrollViewDidScroll(view.scrollView)
+        XCTAssertTrue(publications.isEmpty)
+        XCTAssertFalse(coordinator.canPublishScrollBottomState(for: view))
+
+        view.nextScrollSemantics = .horizontal
+        coordinator.scrollViewDidScroll(view.scrollView)
+        XCTAssertEqual(publications, [false])
+        view.scrollView.contentOffset.x = 640
+        coordinator.scrollViewDidScroll(view.scrollView)
+        XCTAssertEqual(publications, [false, true])
+    }
+
+    func testChangingAxisAfterLayoutRecomputesBottomWithoutAnotherScroll() {
+        var publications: [Bool] = []
+        let (coordinator, view) = fixture { publications.append($0) }
+        defer { coordinator.tearDownBindingsForDetachedWebView(view) }
+        coordinator.webView(view, didCommit: nil)
+        coordinator.webView(view, didFinish: nil)
+        view.scrollView.contentSize = CGSize(width: 960, height: 240)
+        view.completeLayout()
+        XCTAssertEqual(publications, [true])
+        view.nextScrollSemantics = .horizontal
+        coordinator.refreshNavigationScrollSemantics(view.scrollView)
+        XCTAssertEqual(publications, [true, false])
+        view.nextScrollSemantics = .horizontal
+        coordinator.refreshNavigationScrollSemantics(view.scrollView)
+        XCTAssertEqual(publications, [true, false])
+    }
+
     func testNativeScrollCallbacksWaitForInitialDocumentLayout() async {
         let navigator = WebViewNavigator()
         var publications: [Bool] = []

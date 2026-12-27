@@ -1963,8 +1963,6 @@ extension WebViewCoordinator: WKNavigationDelegate {
         // document has loaded and the consumer's finish callback has settled.
         publishInitialScrollBottomState(for: webView)
         guard isCurrentCallback() else { return }
-        refreshNavigationScrollSemantics(webView.scrollView)
-        guard isCurrentCallback() else { return }
 #endif
 
         restoreConfiguredContentRulesAfterBypassIfNeeded(
@@ -2111,8 +2109,6 @@ extension WebViewCoordinator: WKNavigationDelegate {
         if preservesCommittedDocument {
             publishInitialScrollBottomState(for: webView)
             guard isCurrentCallback() else { return }
-            refreshNavigationScrollSemantics(webView.scrollView)
-            guard isCurrentCallback() else { return }
         }
 #endif
         restoreConfiguredContentRulesAfterBypassIfNeeded(
@@ -2145,7 +2141,10 @@ extension WebViewCoordinator: WKNavigationDelegate {
         guard ownsWebView(webView) else { return }
         (webView as? EnhancedWKWebView)?.clearStartupPreload()
         clearPendingStartupPreloadReconciliationIfNeeded(for: webView)
+        // Progress observers may synchronously install a successor, even on the same host.
+        let ownsTermination = navigationCallbackFence(for: webView)
         navigator.retireIssuedNavigationForTerminatedWebView(webView)
+        guard ownsTermination(), !hasPendingWebViewReplacement else { return }
         invalidatePageStateExtraction()
         invalidateDocumentCallbackContext()
         hasCommittedDocument = false

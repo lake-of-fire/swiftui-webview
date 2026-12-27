@@ -426,8 +426,8 @@ extension WebViewCoordinator: UIScrollViewDelegate {
               let documentContext = captureDocumentCallbackContext(for: webView) else { return }
         // The initial sample must establish this document's axis before native
         // geometry can promote a sheet. A simultaneous drag can use that read.
-        if publication == nil,
-           initialScrollBottomPublication?.rendererWaitState == .resolvingScrollSemantics {
+        if publication == nil, let initial = initialScrollBottomPublication,
+           initial.context == documentContext, initial.rendererWaitState == .resolvingScrollSemantics {
             return
         }
         navigationScrollSemanticsGeneration &+= 1
@@ -435,7 +435,7 @@ extension WebViewCoordinator: UIScrollViewDelegate {
         let bindingToken = javaScriptBindingToken(for: webView)
         let callerGeneration = scriptCallerReplacementGeneration
         if let publication { startScrollBottomDeadline(for: webView, publication: publication) }
-        webView.evaluateJavaScript(WebViewNavigationScrollSemantics.javaScript) { [weak self, weak webView, weak scrollView] value, _ in
+        webView.evaluateJavaScript(WebViewNavigationScrollSemantics.javaScript) { [weak self, weak webView, weak scrollView] value, error in
             guard let self,
                   let webView,
                   let scrollView,
@@ -455,14 +455,18 @@ extension WebViewCoordinator: UIScrollViewDelegate {
                     return
                 }
             } else {
-                guard self.javaScriptBindingToken(for: webView) == bindingToken else { return }
+                guard self.javaScriptBindingToken(for: webView) == bindingToken,
+                      self.scriptCallerReplacementGeneration == callerGeneration else { return }
             }
-            guard let payload = value as? [String: Any],
+            guard error == nil,
+                  let payload = value as? [String: Any],
                   let axis = payload["axis"] as? String,
                   axis == "horizontal" || axis == "vertical" else {
                 publication?.rendererWaitState = .needsScrollSemantics
                 return
             }
+            let previousAxis = self.navigationScrollAxis
+            let previousSign = self.horizontalForwardSign
             if axis == "horizontal" {
                 self.navigationScrollAxis = .horizontal
             } else {
@@ -478,8 +482,10 @@ extension WebViewCoordinator: UIScrollViewDelegate {
                 publication.deadlineTask?.cancel()
                 publication.deadlineTask = nil
                 self.lastPublishedScrollBottomState = nil
-                self.publishScrollBottomState(for: scrollView)
+            } else if previousAxis == self.navigationScrollAxis && previousSign == self.horizontalForwardSign {
+                return
             }
+            self.publishScrollBottomState(for: scrollView)
         }
     }
 }
