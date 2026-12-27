@@ -2145,6 +2145,15 @@ extension WebViewCoordinator: WKNavigationDelegate {
         let ownsTermination = navigationCallbackFence(for: webView)
         navigator.retireIssuedNavigationForTerminatedWebView(webView)
         guard ownsTermination(), !hasPendingWebViewReplacement else { return }
+#if os(iOS)
+        if hostLayoutController?.webView === webView {
+            hostLayoutController?.invalidateEBookSlideController(reason: "webContentProcessTerminated")
+        }
+#elseif os(macOS)
+        if hostNSView?.webView === webView {
+            hostNSView?.invalidateEBookSlideController(reason: "webContentProcessTerminated")
+        }
+#endif
         invalidatePageStateExtraction()
         invalidateDocumentCallbackContext()
         hasCommittedDocument = false

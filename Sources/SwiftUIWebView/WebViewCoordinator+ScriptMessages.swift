@@ -53,7 +53,8 @@ extension WebViewCoordinator: WKScriptMessageHandler {
             return
         }
         if message.name == "ebookSlideController" {
-            guard sourceWebView.url?.scheme == "ebook", sourceWebView.url?.host == "ebook",
+            guard message.frameInfo.isMainFrame,
+                  sourceWebView.url?.scheme == "ebook", sourceWebView.url?.host == "ebook",
                   let body = message.body as? [String: Any],
                   let enhancedWebView = sourceWebView as? EnhancedWKWebView else { return }
 #if os(iOS)
