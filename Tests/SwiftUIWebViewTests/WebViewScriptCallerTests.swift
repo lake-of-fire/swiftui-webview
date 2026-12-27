@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 import WebKit
 import struct SwiftUI.Binding
@@ -1898,6 +1899,38 @@ final class WebViewScriptCallerTests: XCTestCase {
             generationBeforeCommit &+ 1
         )
         XCTAssertEqual(invalidationReason, .navigationCommitted)
+    }
+
+    func testTerminationCannotInvalidateReplacementQueuedByProgressObserver() {
+        let navigator = WebViewNavigator()
+        navigator.shouldLoadFallbackOnAttach = false
+        var terminations = 0
+        let model = WebView(navigator: navigator, state: .constant(.empty),
+                            onDocumentContextInvalidated: { _, reason in
+            if reason == .webContentProcessTerminated { terminations += 1 }
+        })
+        let coordinator = model.makeCoordinatorForTesting()
+        let original = WKWebView(frame: .zero, configuration: .init())
+        let successor = WKWebView(frame: .zero, configuration: .init())
+        navigator.load(Data("original".utf8), mimeType: "text/plain", characterEncodingName: "utf-8",
+                       baseURL: URL(string: "https://reader.test/document")!)
+        navigator.webView = original
+        XCTAssertNotNil(navigator.issuedNavigationProgressID)
+        var scheduled = false
+        let observation = navigator.$issuedNavigationProgressID.dropFirst().sink { id in
+            guard id == nil, !scheduled else { return }
+            scheduled = true
+            coordinator.scheduleWebViewBinding(successor, paginationReason: "test.progressReplacement")
+        }
+        defer {
+            observation.cancel()
+            coordinator.tearDownBindingsForDetachedWebView(successor)
+            coordinator.tearDownBindingsForDetachedWebView(original)
+        }
+
+        coordinator.webViewWebContentProcessDidTerminate(original)
+        XCTAssertTrue(scheduled)
+        XCTAssertEqual(terminations, 0)
     }
 
     func testWebContentProcessTerminationInvalidatesFrameContextAndNotifiesOwner() {

@@ -92,13 +92,18 @@ public class WebViewCoordinator: NSObject {
     internal var lastPublishedScrollBottomState: Bool?
     /// Context and attempt identity travel together through layout completion.
     internal final class InitialScrollBottomPublication {
-        enum RendererWaitState { case pending, completed, retired }
+        enum RendererWaitState { case pending, resolvingScrollSemantics, needsScrollSemantics, completed, retired }
 
         let context: WebViewDocumentCallbackContext
         var rendererWaitState: RendererWaitState = .pending
+        var deadlineTask: Task<Void, Never>?
 
         init(context: WebViewDocumentCallbackContext) {
             self.context = context
+        }
+
+        deinit {
+            deadlineTask?.cancel()
         }
     }
     internal var initialScrollBottomPublication: InitialScrollBottomPublication?
@@ -1903,8 +1908,6 @@ extension WebViewCoordinator: WKNavigationDelegate {
         // document has loaded and the consumer's finish callback has settled.
         publishInitialScrollBottomState(for: webView)
         guard isCurrentCallback() else { return }
-        refreshNavigationScrollSemantics(webView.scrollView)
-        guard isCurrentCallback() else { return }
 #endif
 
         restoreConfiguredContentRulesAfterBypassIfNeeded(
@@ -2050,8 +2053,6 @@ extension WebViewCoordinator: WKNavigationDelegate {
         if preservesCommittedDocument {
             publishInitialScrollBottomState(for: webView)
             guard isCurrentCallback() else { return }
-            refreshNavigationScrollSemantics(webView.scrollView)
-            guard isCurrentCallback() else { return }
         }
 #endif
         restoreConfiguredContentRulesAfterBypassIfNeeded(
@@ -2084,11 +2085,18 @@ extension WebViewCoordinator: WKNavigationDelegate {
         guard ownsWebView(webView) else { return }
         (webView as? EnhancedWKWebView)?.clearStartupPreload()
         clearPendingStartupPreloadReconciliationIfNeeded(for: webView)
+        // Progress observers may synchronously install a successor, even on the same host.
+        let ownsTermination = navigationCallbackFence(for: webView)
         navigator.retireIssuedNavigationForTerminatedWebView(webView)
+        guard ownsTermination(), !hasPendingWebViewReplacement else { return }
 #if os(iOS)
-        hostLayoutController?.invalidateEBookSlideController(reason: "webContentProcessTerminated")
+        if hostLayoutController?.webView === webView {
+            hostLayoutController?.invalidateEBookSlideController(reason: "webContentProcessTerminated")
+        }
 #elseif os(macOS)
-        hostNSView?.invalidateEBookSlideController(reason: "webContentProcessTerminated")
+        if hostNSView?.webView === webView {
+            hostNSView?.invalidateEBookSlideController(reason: "webContentProcessTerminated")
+        }
 #endif
         invalidatePageStateExtraction()
         invalidateDocumentCallbackContext()

@@ -10,6 +10,7 @@ import XCTest
 @MainActor
 private final class ScrollCompletionHeldWebView: EnhancedWKWebView {
     var completeNextRendererWait = false
+    var completeNextScrollSemantics = false
 
     override func __callAsyncJavaScript(
         _ functionBody: String, arguments: [String: Any]?, inFrame frame: WKFrameInfo?,
@@ -34,6 +35,11 @@ private final class ScrollCompletionHeldWebView: EnhancedWKWebView {
         _ javaScriptString: String,
         completionHandler: (@MainActor @Sendable (Any?, Error?) -> Void)? = nil
     ) {
+        if completeNextScrollSemantics {
+            completeNextScrollSemantics = false
+            completionHandler?(["axis": "vertical", "horizontalForwardSign": 1], nil)
+            return
+        }
         guard holdNextEvaluation else {
             super.evaluateJavaScript(javaScriptString, completionHandler: completionHandler)
             return
@@ -204,8 +210,9 @@ final class WebViewScrollCompletionOwnershipTests: XCTestCase {
         }
         coordinator.webView(view, didCommit: nil)
         view.completeNextRendererWait = true
+        view.completeNextScrollSemantics = true
         coordinator.webView(view, didFinish: nil)
-        XCTAssertFalse(view.completeNextRendererWait)
+        XCTAssertTrue(coordinator.canPublishScrollBottomState(for: view))
         let reason = coordinator.paginationController.lastApplyReason
         coordinator.accumulatedScrollOffset = 37
         coordinator.lastContentOffset = CGPoint(x: 11, y: 29)
@@ -229,8 +236,9 @@ final class WebViewScrollCompletionOwnershipTests: XCTestCase {
         }
         coordinator.webView(view, didCommit: nil)
         view.completeNextRendererWait = true
+        view.completeNextScrollSemantics = true
         coordinator.webView(view, didFinish: nil)
-        XCTAssertFalse(view.completeNextRendererWait)
+        XCTAssertTrue(coordinator.canPublishScrollBottomState(for: view))
         XCTAssertNotNil(coordinator.captureDocumentCallbackContext(for: view))
         coordinator.onScrollBottomStateChanged = { _ in
             coordinator.scheduleWebViewBinding(replacement, paginationReason: "test.pendingReplacement")
@@ -279,6 +287,43 @@ final class WebViewScrollCompletionOwnershipTests: XCTestCase {
         coordinator.scrollViewWillBeginDragging(view.scrollView)
         XCTAssertEqual(coordinator.accumulatedScrollOffset, 47)
         XCTAssertEqual(coordinator.lastContentOffset, CGPoint(x: 37, y: 53))
+    }
+
+    func testInitialBottomSampleUsesCurrentVerticalWritingDirection() async throws {
+        for (writingMode, startX, bottomX) in [("vertical-lr", CGFloat(0), CGFloat(640)),
+                                                ("vertical-rl", CGFloat(640), CGFloat(0))] {
+            let (coordinator, view) = fixture()
+            defer { coordinator.tearDownBindingsForDetachedWebView(view) }
+            try await load("""
+                <body style='margin:0;writing-mode:\(writingMode)'>
+                <div style='width:960px;height:240px'>Horizontal scroll content</div>
+                """, in: view)
+            coordinator.webView(view, didCommit: nil)
+            let evaluated = expectation(description: "Initial writing mode for \(writingMode)")
+            view.evaluationFinished = evaluated
+            view.holdNextEvaluation = true
+            var publications: [Bool] = []
+            coordinator.onScrollBottomStateChanged = {
+                publications.append($0)
+            }
+            view.completeNextRendererWait = true
+            coordinator.webView(view, didFinish: nil)
+            await fulfillment(of: [evaluated], timeout: 5)
+            XCTAssertNil(view.heldError)
+            XCTAssertTrue(publications.isEmpty)
+            // WebKit can replace synthetic scroll geometry during layout while
+            // evaluating the script. Set it immediately before the real callback.
+            view.scrollView.bounds = view.bounds
+            view.scrollView.contentSize = CGSize(width: 960, height: 240)
+            view.scrollView.contentOffset = CGPoint(x: startX, y: 0)
+            view.deliver()
+            XCTAssertEqual(coordinator.navigationScrollAxis, .horizontal)
+            XCTAssertEqual(publications, [false], writingMode)
+
+            view.scrollView.contentOffset.x = bottomX
+            coordinator.scrollViewDidScroll(view.scrollView)
+            XCTAssertEqual(publications, [false, true])
+        }
     }
 
     func testRuntimeProvidersReaderInferenceAndOrdinaryWritingModes() async throws {
