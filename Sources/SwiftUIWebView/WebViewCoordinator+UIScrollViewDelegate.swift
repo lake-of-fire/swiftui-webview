@@ -278,13 +278,14 @@ extension WebViewCoordinator: UIScrollViewDelegate {
         initialScrollBottomPublication = publication
         let binding = javaScriptBindingToken(for: webView)
         let callerGeneration = scriptCallerReplacementGeneration
+        startScrollBottomDeadline(for: webView, publication: publication)
         // didFinish can precede native geometry delivery. An intervening renderer
         // frame lets WebKit deliver layout without a timer or a DOM scan.
         webView.__callAsyncJavaScript(
             "await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))); return true;",
             arguments: [:], inFrame: nil, in: .defaultClient
-        ) { [weak self, weak webView] _, error in
-            guard let self, let webView,
+        ) { [weak self, weak webView, weak publication] _, error in
+            guard let self, let webView, let publication,
                   self.initialScrollBottomPublication === publication,
                   publication.rendererWaitState == .pending,
                   self.ownsDocumentCallbackContext(context) else { return }
@@ -296,23 +297,57 @@ extension WebViewCoordinator: UIScrollViewDelegate {
                 self.publishInitialScrollBottomState(for: webView)
                 return
             }
-            // Even a failed wait may be followed by a valid native layout event.
-            // Open that path without sampling the failed reply or retrying it.
-            publication.rendererWaitState = .completed
-            guard error == nil else { return }
-            self.lastPublishedScrollBottomState = nil
-            self.publishScrollBottomState(for: webView.scrollView)
+            // A failed renderer wait does not sample geometry or retry. A later native
+            // geometry event can still recover after resolving the document's axis.
+            guard error == nil else {
+                publication.rendererWaitState = .needsScrollSemantics
+                return
+            }
+            publication.rendererWaitState = .resolvingScrollSemantics
+            self.refreshNavigationScrollSemantics(webView.scrollView, completing: publication)
         }
+    }
+
+    @MainActor
+    private func startScrollBottomDeadline(
+        for webView: WKWebView, publication: InitialScrollBottomPublication
+    ) {
+        publication.deadlineTask?.cancel()
+        publication.deadlineTask = Task { @MainActor [weak self, weak webView, weak publication] in
+            do { try await Task.sleep(nanoseconds: 1_000_000_000) }
+            catch { return }
+            guard !Task.isCancelled, let self, let webView, let publication else { return }
+            self.expireScrollBottomWait(for: webView, publication: publication)
+        }
+    }
+
+    @MainActor
+    internal func expireScrollBottomWait(
+        for webView: WKWebView, publication: InitialScrollBottomPublication
+    ) {
+        guard initialScrollBottomPublication === publication,
+              captureDocumentCallbackContext(for: webView) == publication.context,
+              publication.rendererWaitState == .pending
+                || publication.rendererWaitState == .resolvingScrollSemantics else { return }
+        // A fresh native geometry event can recover without reusing a held callback.
+        publication.rendererWaitState = .needsScrollSemantics
     }
 
     @MainActor
     internal func publishScrollBottomState(for scrollView: UIScrollView) {
         guard let webView = navigator.webView,
               webView.scrollView === scrollView,
-              canPublishScrollBottomState(for: webView),
               let onScrollBottomStateChanged else {
             return
         }
+        if let publication = initialScrollBottomPublication,
+           publication.rendererWaitState == .needsScrollSemantics,
+           publication.context == captureDocumentCallbackContext(for: webView) {
+            publication.rendererWaitState = .resolvingScrollSemantics
+            refreshNavigationScrollSemantics(scrollView, completing: publication)
+            return
+        }
+        guard canPublishScrollBottomState(for: webView) else { return }
 
         let isAtEnd = scrollOffsetIsAtEnd(scrollView.contentOffset, in: scrollView)
         guard lastPublishedScrollBottomState != isAtEnd else { return }
@@ -383,82 +418,52 @@ extension WebViewCoordinator: UIScrollViewDelegate {
         }
     }
 
-    internal func refreshNavigationScrollSemantics(_ scrollView: UIScrollView) {
+    internal func refreshNavigationScrollSemantics(
+        _ scrollView: UIScrollView, completing publication: InitialScrollBottomPublication? = nil
+    ) {
         guard let webView = navigator.webView,
               webView.scrollView === scrollView,
               let documentContext = captureDocumentCallbackContext(for: webView) else { return }
+        // The initial sample must establish this document's axis before native
+        // geometry can promote a sheet. A simultaneous drag can use that read.
+        if publication == nil,
+           initialScrollBottomPublication?.rendererWaitState == .resolvingScrollSemantics {
+            return
+        }
         navigationScrollSemanticsGeneration &+= 1
         let semanticsGeneration = navigationScrollSemanticsGeneration
         let bindingToken = javaScriptBindingToken(for: webView)
-        let script = """
-        (() => {
-          // A page may explicitly override both reader and ordinary document inference.
-          try {
-            const supplied = window.__swiftUIWebViewNavigationScrollSemantics;
-            const value = typeof supplied === 'function' ? supplied() : supplied;
-            if (value && (value.axis === 'horizontal' || value.axis === 'vertical')) {
-              return {
-                axis: value.axis,
-                horizontalForwardSign: typeof value.horizontalForwardSign === 'number'
-                  && Number.isFinite(value.horizontalForwardSign)
-                  && value.horizontalForwardSign < 0 ? -1 : 1
-              };
-            }
-          } catch (_) {
-            // A broken optional provider must not suppress document inference.
-          }
-          const body = document.body;
-          const content = document.getElementById('reader-content') || body;
-          const computed = content ? getComputedStyle(content) : null;
-          const writingMode = String(computed?.writingMode || '').toLowerCase();
-          let resolved = null;
-          try {
-            if (typeof window.manabiResolveReaderWritingDirection === 'function') {
-              resolved = window.manabiResolveReaderWritingDirection();
-            }
-          } catch (_) {
-            // Preserve computed-style inference when the optional reader helper fails.
-          }
-          const isReaderMode = Boolean(body?.classList.contains('readability-mode'));
-          const vertical = Boolean(resolved?.vertical) || writingMode.startsWith('vertical');
-          const verticalRTL = Boolean(resolved?.verticalRTL) || writingMode.startsWith('vertical-rl');
-          if (isReaderMode && vertical) {
-            return {
-              axis: 'horizontal',
-              horizontalForwardSign: verticalRTL ? -1 : 1
-            };
-          }
-          const roots = [document.scrollingElement, body, document.documentElement];
-          for (const root of roots) {
-            if (!root) continue;
-            const mode = String(getComputedStyle(root)?.writingMode || '').toLowerCase();
-            if (!mode.startsWith('vertical')) continue;
-            return {
-              axis: 'horizontal',
-              horizontalForwardSign: mode.startsWith('vertical-rl') ? -1 : 1
-            };
-          }
-          return {
-            axis: 'vertical',
-            horizontalForwardSign: 1
-          };
-        })();
-        """
-        webView.evaluateJavaScript(script) { [weak self, weak webView, weak scrollView] value, _ in
+        let callerGeneration = scriptCallerReplacementGeneration
+        if let publication { startScrollBottomDeadline(for: webView, publication: publication) }
+        webView.evaluateJavaScript(WebViewNavigationScrollSemantics.javaScript) { [weak self, weak webView, weak scrollView] value, _ in
             guard let self,
                   let webView,
                   let scrollView,
                   self.navigationScrollSemanticsGeneration == semanticsGeneration,
                   self.ownsDocumentCallbackContext(documentContext),
-                  self.javaScriptBindingToken(for: webView) == bindingToken,
                   self.navigator.webView === webView,
-                  webView.scrollView === scrollView,
-                  let payload = value as? [String: Any] else {
+                  webView.scrollView === scrollView else {
                 return
             }
-            let previousAxis = self.navigationScrollAxis
-            let previousSign = self.horizontalForwardSign
-            if let axisRaw = payload["axis"] as? String, axisRaw == "horizontal" {
+            if let publication {
+                guard self.initialScrollBottomPublication === publication,
+                      publication.rendererWaitState == .resolvingScrollSemantics else { return }
+                guard self.javaScriptBindingToken(for: webView) == bindingToken,
+                      self.scriptCallerReplacementGeneration == callerGeneration else {
+                    self.initialScrollBottomPublication = nil
+                    self.publishInitialScrollBottomState(for: webView)
+                    return
+                }
+            } else {
+                guard self.javaScriptBindingToken(for: webView) == bindingToken else { return }
+            }
+            guard let payload = value as? [String: Any],
+                  let axis = payload["axis"] as? String,
+                  axis == "horizontal" || axis == "vertical" else {
+                publication?.rendererWaitState = .needsScrollSemantics
+                return
+            }
+            if axis == "horizontal" {
                 self.navigationScrollAxis = .horizontal
             } else {
                 self.navigationScrollAxis = .vertical
@@ -468,7 +473,11 @@ extension WebViewCoordinator: UIScrollViewDelegate {
             } else {
                 self.horizontalForwardSign = 1
             }
-            if previousAxis != self.navigationScrollAxis || previousSign != self.horizontalForwardSign {
+            if let publication {
+                publication.rendererWaitState = .completed
+                publication.deadlineTask?.cancel()
+                publication.deadlineTask = nil
+                self.lastPublishedScrollBottomState = nil
                 self.publishScrollBottomState(for: scrollView)
             }
         }

@@ -62,6 +62,17 @@ private final class BottomLayoutHeldWebView: WKWebView {
         if let completionHandler { layoutCompletions.append(completionHandler) }
     }
 
+    override func evaluateJavaScript(
+        _ javaScriptString: String,
+        completionHandler: (@MainActor @Sendable (Any?, Error?) -> Void)? = nil
+    ) {
+        if javaScriptString == WebViewNavigationScrollSemantics.javaScript {
+            completionHandler?(["axis": "vertical", "horizontalForwardSign": 1.0], nil)
+            return
+        }
+        super.evaluateJavaScript(javaScriptString, completionHandler: completionHandler)
+    }
+
     func completeLayout(error: Error? = nil) {
         guard !layoutCompletions.isEmpty else { return }
         layoutCompletions.removeFirst()(true, error)

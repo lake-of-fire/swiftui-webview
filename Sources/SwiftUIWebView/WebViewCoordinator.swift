@@ -97,13 +97,18 @@ public class WebViewCoordinator: NSObject {
     internal var lastPublishedScrollBottomState: Bool?
     /// Context and attempt identity travel together through layout completion.
     internal final class InitialScrollBottomPublication {
-        enum RendererWaitState { case pending, completed, retired }
+        enum RendererWaitState { case pending, resolvingScrollSemantics, needsScrollSemantics, completed, retired }
 
         let context: WebViewDocumentCallbackContext
         var rendererWaitState: RendererWaitState = .pending
+        var deadlineTask: Task<Void, Never>?
 
         init(context: WebViewDocumentCallbackContext) {
             self.context = context
+        }
+
+        deinit {
+            deadlineTask?.cancel()
         }
     }
     internal var initialScrollBottomPublication: InitialScrollBottomPublication?
