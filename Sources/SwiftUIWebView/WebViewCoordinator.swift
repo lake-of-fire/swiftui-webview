@@ -63,6 +63,7 @@ public class WebViewCoordinator: NSObject {
     private var latestURLPublicationReceiptSequence: UInt64 = 0
     private var estimatedProgressObservation: NSKeyValueObservation?
     private var isLoadingObservation: NSKeyValueObservation?
+    private var loadingObservationGeneration: UInt64 = 0
 #if os(iOS)
     private var sampledPageTopColorObservation: WebViewStringKeyPathObserver<WKWebView, UIColor>?
 #endif
@@ -981,6 +982,7 @@ public class WebViewCoordinator: NSObject {
 
     @MainActor
     private func invalidateWebViewObservations() {
+        loadingObservationGeneration &+= 1
         urlObservation?.invalidate()
         urlObservation = nil
         estimatedProgressObservation?.invalidate()
@@ -1403,42 +1405,20 @@ public class WebViewCoordinator: NSObject {
             }
         }
 
+        let observationGeneration = loadingObservationGeneration
         estimatedProgressObservation = webView.observe(\.estimatedProgress, options: [.initial, .new]) { [weak self] webView, change in
-            guard let self else { return }
             guard change.newValue != nil else { return }
             Task { @MainActor [weak self, weak webView] in
-                guard let self,
-                      let webView,
-                      self.ownsWebView(webView) else {
-                    return
-                }
-                guard !self.navigator.hasPendingInternalReaderLoadBeforeProvisionalStart else { return }
-                // KVO notifications can be queued behind a same-view retry.
-                // Read the mounted WebView after the actor hop so an old
-                // notification cannot publish its stale high-water sample.
-                self.updateLoadingProgress(
-                    isLoading: webView.isLoading,
-                    estimatedProgress: webView.estimatedProgress
-                )
+                guard let webView else { return }
+                self?.sampleObservedLoadingProgress(from: webView, generation: observationGeneration)
             }
         }
 
         isLoadingObservation = webView.observe(\.isLoading, options: [.initial, .new]) { [weak self] webView, change in
-            guard let self else { return }
             guard change.newValue != nil else { return }
             Task { @MainActor [weak self, weak webView] in
-                guard let self,
-                      let webView,
-                      self.ownsWebView(webView) else {
-                    return
-                }
-                guard !self.navigator.hasPendingInternalReaderLoadBeforeProvisionalStart else { return }
-                // Sample both properties together for the current navigation;
-                // the captured KVO value may belong to a retired request.
-                self.updateLoadingProgress(
-                    isLoading: webView.isLoading,
-                    estimatedProgress: webView.estimatedProgress
-                )
+                guard let webView else { return }
+                self?.sampleObservedLoadingProgress(from: webView, generation: observationGeneration)
             }
         }
 
@@ -1688,6 +1668,15 @@ public class WebViewCoordinator: NSObject {
         updateLoadingProgress(isLoading: isLoading, estimatedProgress: navigator.webView?.estimatedProgress)
 
         return newState
+    }
+
+    @MainActor
+    private func sampleObservedLoadingProgress(from webView: WKWebView, generation: UInt64) {
+        guard loadingObservationGeneration == generation, ownsWebView(webView),
+              !navigator.hasPendingInternalReaderLoadBeforeProvisionalStart else { return }
+        // KVO wakes this task. The native load may have changed on this same
+        // WebView before the task runs, so sample both fields on the main actor.
+        updateLoadingProgress(isLoading: webView.isLoading, estimatedProgress: webView.estimatedProgress)
     }
 
     @MainActor
@@ -2692,7 +2681,7 @@ extension WebViewCoordinator: WKNavigationDelegate {
             : nil
         let isInternalReaderLoaderNavigation = isMainDocumentNavigation
             && canonicalContentURLForReaderLoader(navigationAction.request.url) != nil
-        let activeInternalReaderLoadID = isInternalReaderLoaderNavigation
+        let activeInternalReaderLoadID = isInternalReaderLoaderNavigation && requestedURL == loaderRequestedURL
             ? navigator.activeInternalReaderLoadSignalID
             : nil
         // A malformed loader request has no trustworthy article identity.

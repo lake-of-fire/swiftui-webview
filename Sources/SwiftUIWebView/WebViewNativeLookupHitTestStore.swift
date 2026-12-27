@@ -195,7 +195,9 @@ public final class WebViewNativeLookupHitTestStore {
     private var nativeTouchElementID: String?
     private var nativeTouchEntryID: UUID?
     private var suppressUnhandledTapUntil: TimeInterval = 0
+    private var pendingBlankTapDeadline: TimeInterval = 0
     private var suppressSidePaginationUntil: TimeInterval = 0
+    private var dismissingLookupDrag = false
     private var webTextSelectionActive = false
     private var webTextSelectionTextLength = 0
     private var webTextSelectionUpdatedAt: TimeInterval?
@@ -246,7 +248,8 @@ public final class WebViewNativeLookupHitTestStore {
     public var targetCount: Int { entries.count }
     public var activeNativeTouchElementID: String? { nativeTouchElementID }
     public var shouldSuppressUnhandledTapForNativeLookup: Bool {
-        nativeTouchElementID != nil || Date().timeIntervalSinceReferenceDate < suppressUnhandledTapUntil
+        nativeTouchElementID != nil
+            || Date().timeIntervalSinceReferenceDate < max(suppressUnhandledTapUntil, pendingBlankTapDeadline)
     }
 
     @MainActor
@@ -256,13 +259,13 @@ public final class WebViewNativeLookupHitTestStore {
 
     @MainActor
     public var isLookupDismissalPaginationSuppressed: Bool {
-        hasActiveLookupForInteraction
+        dismissingLookupDrag || hasActiveLookupForInteraction
             || Date().timeIntervalSinceReferenceDate < suppressSidePaginationUntil
     }
 
     @MainActor
     public var shouldSuppressSideButtonPageTurnForNativeLookup: Bool {
-        hasActiveLookupForInteraction
+        dismissingLookupDrag || hasActiveLookupForInteraction
             || shouldSuppressUnhandledTapForNativeLookup
             || Date().timeIntervalSinceReferenceDate < suppressSidePaginationUntil
     }
@@ -279,7 +282,8 @@ public final class WebViewNativeLookupHitTestStore {
     public var shouldSuppressScrollForWebTextSelection: Bool { webTextSelectionActive }
     public func consumeUnhandledTapSuppressionForNativeLookup() -> Bool {
         if nativeTouchElementID != nil { return true }
-        let suppress = Date().timeIntervalSinceReferenceDate < suppressUnhandledTapUntil
+        let suppress = shouldSuppressUnhandledTapForNativeLookup
+        pendingBlankTapDeadline = 0
         suppressUnhandledTapUntil = 0
         return suppress
     }
@@ -378,7 +382,9 @@ public final class WebViewNativeLookupHitTestStore {
     }
 
     public func resetTransientSuppression() {
+        dismissingLookupDrag = false
         suppressUnhandledTapUntil = 0
+        pendingBlankTapDeadline = 0
         suppressSidePaginationUntil = 0
     }
 
@@ -510,6 +516,33 @@ public final class WebViewNativeLookupHitTestStore {
         }
     }
 
+    /// The home indicator owns swipes beginning in the bottom safe area. Decide
+    /// at touch-down, before UIKit can cancel the app's touches for a system gesture.
+    @MainActor
+    func lookupDismissalInteractionID(startY: CGFloat, windowBottom: CGFloat, bottomInset: CGFloat) -> UUID? {
+        guard startY < windowBottom - max(0, bottomInset),
+              hasActiveLookupForInteraction, !shouldPassThroughForWebTextSelection else { return nil }
+        return captureActiveLookupInteractionID()
+    }
+
+    // A drag owns the entire touch, even if the user pauses beyond the tap cooldown.
+    @MainActor
+    func beginLookupDismissalDrag(distance: CGFloat, interactionID: UUID) -> Bool {
+        guard distance >= 6, !dismissingLookupDrag,
+              hasActiveLookupForInteraction, !shouldPassThroughForWebTextSelection,
+              isActiveLookupInteractionCurrent(interactionID) else { return false }
+        dismissingLookupDrag = true
+        closeActiveLookupFromBlankTap()
+        return true
+    }
+
+    @MainActor
+    func endLookupDismissalDrag() {
+        guard dismissingLookupDrag else { return }
+        dismissingLookupDrag = false
+        suppressPaginationAfterLookupDismissal()
+    }
+
     @MainActor
     public func dismissActiveLookupFromActiveTargetTap(_ target: WebViewNativeLookupHitTarget) {
         suppressPaginationAfterLookupDismissal()
@@ -530,8 +563,26 @@ public final class WebViewNativeLookupHitTestStore {
               !shouldPassThroughForWebTextSelection else {
             return false
         }
+        // The recognizer and WebKit can both deliver this tap. Arm before
+        // dismissal, which can synchronously clear the active lookup.
+        pendingBlankTapDeadline = Date().timeIntervalSinceReferenceDate + 0.5
         closeActiveLookupFromBlankTap()
         return true
+    }
+
+    @MainActor
+    func handleUnhandledWebTap() -> Bool {
+        // A replacement lookup may already be active by the time WebKit
+        // reports the tap that dismissed its predecessor.
+        let pairedDismissal = Date().timeIntervalSinceReferenceDate < pendingBlankTapDeadline
+        pendingBlankTapDeadline = 0
+        if pairedDismissal || nativeTouchElementID != nil { return true }
+        if hasActiveLookupForInteraction {
+            closeActiveLookupFromBlankTap()
+            return true
+        }
+        // A native segment stream can produce several callbacks.
+        return shouldSuppressUnhandledTapForNativeLookup
     }
 
     public func updateWebTextSelection(active: Bool) {

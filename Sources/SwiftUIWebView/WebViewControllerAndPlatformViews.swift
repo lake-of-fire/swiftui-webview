@@ -636,6 +636,81 @@ private final class NativeLookupHitTestOverlayView: UIView {
     }
 }
 
+/// Track only touches in the underlying web view. Article lookups use DOM taps,
+/// whereas ebooks use native targets. Neither tap path needs to own the drag.
+private final class LookupOutsideDragRecognizer: UIGestureRecognizer {
+    weak var store: WebViewNativeLookupHitTestStore?
+    weak var tapRecognizer: NativeLookupHitTestTapGestureRecognizer?
+    private var origin: CGPoint?
+    private var interactionID: UUID?
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        if state == .began {
+            for touch in touches { ignore(touch, for: event) }
+            return
+        }
+        guard event.allTouches?.count == 1, let touch = touches.first,
+              let window = view?.window,
+              let id = store?.lookupDismissalInteractionID(
+                  startY: touch.location(in: window).y,
+                  windowBottom: window.bounds.maxY,
+                  bottomInset: window.safeAreaInsets.bottom
+              ) else {
+            state = .failed
+            return
+        }
+        origin = touch.location(in: window)
+        interactionID = id
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard state == .possible, let origin, let interactionID, let touch = touches.first,
+              let store, let window = view?.window else { return }
+        guard event.allTouches?.count == 1, window.windowScene?.activationState != .foregroundInactive,
+              window.windowScene?.activationState != .background else {
+            finish(cancelled: true)
+            return
+        }
+        let point = touch.location(in: window)
+        let distance = hypot(point.x - origin.x, point.y - origin.y)
+        guard store.beginLookupDismissalDrag(distance: distance, interactionID: interactionID) else { return }
+        guard state == .possible, self.store === store, self.interactionID == interactionID else { return }
+        tapRecognizer?.cancelForExternalInteraction(reason: "lookupOutsideDrag")
+        state = .began
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        finish(cancelled: false)
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        finish(cancelled: true)
+    }
+
+    func finish(cancelled: Bool) {
+        guard interactionID != nil else { return }
+        interactionID = nil
+        store?.endLookupDismissalDrag()
+        if state == .began {
+            state = cancelled ? .cancelled : .ended
+        } else if state == .possible {
+            state = .failed
+        }
+    }
+
+    override func reset() {
+        if interactionID != nil { store?.endLookupDismissalDrag() }
+        interactionID = nil
+        origin = nil
+        super.reset()
+    }
+
+    override func canBePrevented(by other: UIGestureRecognizer) -> Bool {
+        if other is UIScreenEdgePanGestureRecognizer { return true }
+        return !(other is UIPanGestureRecognizer) && super.canBePrevented(by: other)
+    }
+}
+
 private final class NativeLookupHitTestTapGestureRecognizer: UIGestureRecognizer {
     private static let segmentTapMovementTolerance: CGFloat = 14
     private static let segmentLongPressDriftTolerance: CGFloat = 24
@@ -1190,6 +1265,7 @@ public class WebViewController: UIViewController {
     private var ebookSlideCoordinator: EBookNativeSlideCoordinator?
     private let nativeLookupHitTestOverlayView = NativeLookupHitTestOverlayView()
     private let nativeLookupHitTestGestureRecognizer = NativeLookupHitTestTapGestureRecognizer()
+    private let lookupOutsideDrag = LookupOutsideDragRecognizer(target: nil, action: nil)
     private weak var nativeLookupHitTestStore: WebViewNativeLookupHitTestStore?
     private weak var slideNavigator: WebViewNavigator?
     weak var layoutCoordinator: WebViewCoordinator?
@@ -1232,6 +1308,8 @@ public class WebViewController: UIViewController {
         ebookSlideCoordinator?.teardown()
         ebookSlideCoordinator = nil
         slideTouchTracker.view?.removeGestureRecognizer(slideTouchTracker)
+        lookupOutsideDrag.finish(cancelled: true)
+        lookupOutsideDrag.view?.removeGestureRecognizer(lookupOutsideDrag)
         isWebViewUnloaded = true
     }
     
@@ -1508,6 +1586,7 @@ public class WebViewController: UIViewController {
     func setNativeLookupHitTestStore(_ store: WebViewNativeLookupHitTestStore) {
         guard nativeLookupHitTestStore !== store else { return }
         if let previousStore = nativeLookupHitTestStore {
+            lookupOutsideDrag.finish(cancelled: true)
             nativeLookupHitTestGestureRecognizer.cancelForExternalInteraction(
                 reason: "nativeLookup.storeReplacement"
             )
@@ -1521,6 +1600,7 @@ public class WebViewController: UIViewController {
         nativeLookupHitTestOverlayView.clearPressedTarget()
         nativeLookupHitTestStore = store
         nativeLookupHitTestOverlayView.store = store
+        lookupOutsideDrag.store = store
         nativeLookupHitTestGestureRecognizer.store = store
         nativeLookupHitTestGestureRecognizer.coordinateView = nativeLookupHitTestOverlayView
         store.onWebTextSelectionActiveChanged = { [weak self, weak store] _ in
@@ -1576,6 +1656,8 @@ public class WebViewController: UIViewController {
         nativeLookupHitTestOverlayConstraints.removeAll()
         nativeLookupHitTestOverlayView.clearPressedTarget()
         nativeLookupHitTestOverlayView.removeFromSuperview()
+        lookupOutsideDrag.finish(cancelled: true)
+        lookupOutsideDrag.view?.removeGestureRecognizer(lookupOutsideDrag)
         nativeLookupHitTestGestureRecognizer.detachFromView()
         webView.removeFromSuperview()
     }
@@ -1941,6 +2023,9 @@ public class WebViewController: UIViewController {
         ]
         NSLayoutConstraint.activate(webViewConstraints)
         attachSlideTransitionOverlay()
+        lookupOutsideDrag.tapRecognizer = nativeLookupHitTestGestureRecognizer
+        lookupOutsideDrag.delaysTouchesEnded = false
+        webView.addGestureRecognizer(lookupOutsideDrag)
         attachNativeLookupHitTestOverlay()
         ensureSubviewZOrder()
     }
