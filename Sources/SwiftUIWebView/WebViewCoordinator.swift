@@ -2648,6 +2648,30 @@ extension WebViewCoordinator: WKNavigationDelegate {
     }
     
     @MainActor
+    private func recordMainFrameAllow(
+        request: URLRequest,
+        navigationType: WKNavigationType,
+        navigationHandle: AnyObject?,
+        in webView: WKWebView,
+        isMainDocumentNavigation: Bool,
+        policyGeneration: UInt64,
+        policyDocumentGeneration: UInt64
+    ) {
+        guard isMainDocumentNavigation,
+              ownsWebView(webView),
+              navigationPolicyGeneration == policyGeneration,
+              documentCallbackGeneration == policyDocumentGeneration else { return }
+#if compiler(>=6.4)
+        if #available(iOS 27, macOS 27, visionOS 27, *) {
+            guard let handle = navigationHandle else { return }
+            mainFrameDocuments.allow(request, type: navigationType, navigation: handle)
+            return
+        }
+#endif
+        mainFrameDocuments.allow(request, type: navigationType, currentURL: webView.url)
+    }
+
+    @MainActor
     public func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, preferences: WKWebpagePreferences) async -> (WKNavigationActionPolicy, WKWebpagePreferences) {
         guard ownsWebView(webView) else { return (.cancel, preferences) }
 #if DEBUG
@@ -2671,21 +2695,18 @@ extension WebViewCoordinator: WKNavigationDelegate {
         }
         let policyGeneration = navigationPolicyGeneration
         let policyDocumentGeneration = documentCallbackGeneration
-        let recordMainFrameAllow = { [weak self, weak webView] in
-            guard let self, let webView, isMainDocumentNavigation,
-                  ownsWebView(webView), navigationPolicyGeneration == policyGeneration,
-                  documentCallbackGeneration == policyDocumentGeneration else { return }
+        let mainFrameRequest = navigationAction.request
+        let mainFrameNavigationType = navigationAction.navigationType
 #if compiler(>=6.4)
-            if #available(iOS 27, macOS 27, visionOS 27, *) {
-                guard let handle = navigationAction.mainFrameNavigation else { return }
-                mainFrameDocuments.allow(navigationAction.request, type: navigationAction.navigationType,
-                                         navigation: handle)
-                return
-            }
-#endif
-            mainFrameDocuments.allow(navigationAction.request, type: navigationAction.navigationType,
-                                     currentURL: webView.url)
+        let mainFrameNavigationHandle: AnyObject?
+        if #available(iOS 27, macOS 27, visionOS 27, *) {
+            mainFrameNavigationHandle = navigationAction.mainFrameNavigation
+        } else {
+            mainFrameNavigationHandle = nil
         }
+#else
+        let mainFrameNavigationHandle: AnyObject? = nil
+#endif
         let contentRulesBypassOwner = isMainDocumentNavigation
             ? beginContentRulesPolicy(for: navigationAction, on: webView)
             : nil
@@ -2776,7 +2797,15 @@ extension WebViewCoordinator: WKNavigationDelegate {
                 // scripts. Reader loaders must first pass the source-host policy below.
                 if decision != .allow || !isInternalReaderLoaderNavigation {
                     if isMainDocumentNavigation, decision == .allow {
-                        recordMainFrameAllow()
+                        recordMainFrameAllow(
+                            request: mainFrameRequest,
+                            navigationType: mainFrameNavigationType,
+                            navigationHandle: mainFrameNavigationHandle,
+                            in: webView,
+                            isMainDocumentNavigation: isMainDocumentNavigation,
+                            policyGeneration: policyGeneration,
+                            policyDocumentGeneration: policyDocumentGeneration
+                        )
                         _ = installMainDocumentScripts()
                     }
                     return (decision, preferences)
@@ -2808,7 +2837,15 @@ extension WebViewCoordinator: WKNavigationDelegate {
         // TODO: Instead, issue a redirect from file:// to epub:// likewise for pdf to reuse code here.
         
         if isMainDocumentNavigation {
-            recordMainFrameAllow()
+            recordMainFrameAllow(
+                request: mainFrameRequest,
+                navigationType: mainFrameNavigationType,
+                navigationHandle: mainFrameNavigationHandle,
+                in: webView,
+                isMainDocumentNavigation: isMainDocumentNavigation,
+                policyGeneration: policyGeneration,
+                policyDocumentGeneration: policyDocumentGeneration
+            )
             let effectiveMainDocumentURL = installMainDocumentScripts()
 
             // Keep the currently committed document's frame registry until a

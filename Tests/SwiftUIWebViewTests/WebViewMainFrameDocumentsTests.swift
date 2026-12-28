@@ -188,6 +188,29 @@ final class WebViewMainFrameDocumentsTests: XCTestCase {
         XCTAssertEqual(url, targetURL)
         XCTAssertEqual(request?.url, targetURL)
         XCTAssertEqual(mimeType, "text/html")
-        XCTAssertEqual(httpStatus, 200)
+        // WebKit converts HTTPURLResponse returned from a custom WKURLSchemeHandler
+        // into a plain URLResponse, so httpStatus is nil on non-http(s) schemes.
+        XCTAssertNil(httpStatus)
+
+        let httpURL = try XCTUnwrap(URL(string: "https://example.org/doc.html"))
+        let navigation = NSObject()
+        var documents = WebViewMainFrameDocuments()
+        documents.allow(URLRequest(url: httpURL), type: .other, navigation: navigation)
+        documents.start(navigation)
+        let httpResponse = try XCTUnwrap(HTTPURLResponse(
+            url: httpURL,
+            statusCode: 200,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "text/html; charset=utf-8"]
+        ))
+        documents.respond(httpResponse, navigation: navigation)
+        guard case let .committed(_, directURL, directRequest, _, directMimeType, directHTTPStatus) =
+                documents.commit(navigation, url: httpURL, item: nil) else {
+            return XCTFail("Expected .committed event from WebViewMainFrameDocuments")
+        }
+        XCTAssertEqual(directURL, httpURL)
+        XCTAssertEqual(directRequest?.url, httpURL)
+        XCTAssertEqual(directMimeType, "text/html")
+        XCTAssertEqual(directHTTPStatus, 200)
     }
 }
