@@ -147,6 +147,7 @@ public struct WebView {
             hideNavigationDueToScroll: $hideNavigationDueToScroll,
             textSelection: $textSelection
         )
+        coordinator.onMainFrameDocument = onMainFrameDocument
         coordinator.webViewPool = resolvedWebViewPool
         coordinator.lifecycleConfig = lifecycleConfig
         // A navigator may be configured directly by library clients (and by

@@ -1594,7 +1594,7 @@ struct PageIconChangeUserScript {
     function resolveURL(url) {
         if (!url) return null;
         try {
-            return new URL(url, window.location.origin).href;
+            return new URL(url, document.baseURI).href;
         } catch (e) {
             return null;
         }
@@ -1631,14 +1631,16 @@ struct PageIconChangeUserScript {
     function init() {
         sendFaviconUpdate();
 
-        new MutationObserver(() => {
-            sendFaviconUpdate();
-        }).observe(document.head, {
-            childList: true,
-            subtree: false, // Only need to observe the immediate head children
-            attributes: true,
-            attributeFilter: ['rel', 'href']
-        });
+        if (document.head) {
+            new MutationObserver(() => {
+                sendFaviconUpdate();
+            }).observe(document.head, {
+                childList: true,
+                subtree: false, // Only need to observe the immediate head children
+                attributes: true,
+                attributeFilter: ['rel', 'href']
+            });
+        }
     }
 
     if (document.readyState === 'complete') {

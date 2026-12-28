@@ -134,4 +134,60 @@ final class WebViewMainFrameDocumentsTests: XCTestCase {
         XCTAssertNotNil(committed)
         XCTAssertEqual(retired, [committed].compactMap { $0 })
     }
+
+    func testExplicitNavigationActionAllowPreservesMainFrameDocumentMetadata() async throws {
+        final class StaticHTMLSchemeHandler: NSObject, WKURLSchemeHandler {
+            func webView(_ webView: WKWebView, start urlSchemeTask: any WKURLSchemeTask) {
+                guard let url = urlSchemeTask.request.url else { return }
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "text/html; charset=utf-8"]
+                )!
+                urlSchemeTask.didReceive(response)
+                urlSchemeTask.didReceive(Data("<!doctype html><html><body>allowed</body></html>".utf8))
+                urlSchemeTask.didFinish()
+            }
+            func webView(_ webView: WKWebView, stop urlSchemeTask: any WKURLSchemeTask) {}
+        }
+
+        let targetURL = try XCTUnwrap(URL(string: "w4test://example.org/doc.html"))
+        let committedExpectation = expectation(description: "Main frame commit event received")
+        var committedEvent: WebViewMainFrameEvent?
+        let model = WebView(
+            navigator: WebViewNavigator(),
+            state: .constant(.empty),
+            scriptCaller: WebViewScriptCaller(),
+            onMainFrameDocument: { event, _ in
+                if case .committed = event {
+                    committedEvent = event
+                    committedExpectation.fulfill()
+                }
+            },
+            onNavigationAction: { _ in .allow }
+        )
+        let coordinator = model.makeCoordinatorForTesting()
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.setURLSchemeHandler(StaticHTMLSchemeHandler(), forURLScheme: "w4test")
+        let webView = EnhancedWKWebView(frame: .zero, configuration: configuration)
+        coordinator.scheduleWebViewBinding(webView, paginationReason: "test.explicit-allow")
+        webView.navigationDelegate = coordinator
+        defer {
+            coordinator.tearDownBindingsForDetachedWebView(webView)
+            webView.navigationDelegate = nil
+        }
+
+        webView.load(URLRequest(url: targetURL))
+        await fulfillment(of: [committedExpectation], timeout: 5)
+
+        guard case let .committed(_, url, request, _, mimeType, httpStatus) = committedEvent else {
+            return XCTFail("Expected .committed event, got \(String(describing: committedEvent))")
+        }
+        XCTAssertEqual(url, targetURL)
+        XCTAssertEqual(request?.url, targetURL)
+        XCTAssertEqual(mimeType, "text/html")
+        XCTAssertEqual(httpStatus, 200)
+    }
 }
