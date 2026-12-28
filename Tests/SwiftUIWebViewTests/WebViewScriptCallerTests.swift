@@ -4711,4 +4711,60 @@ final class WebViewScriptCallerTests: XCTestCase {
         XCTAssertTrue(store.handleTap(at: CGPoint(x: 10, y: 10)))
         XCTAssertEqual(receivedToken, bindingToken)
     }
+
+    @MainActor
+    func testPageIconChangeUserScriptResolvesAgainstDocumentBaseURIAndHandlesNullHead() async throws {
+        final class IconHandler: NSObject, WKScriptMessageHandler {
+            var onMessage: ((String) -> Void)?
+            func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+                if let body = message.body as? [String: Any], let iconURL = body["pageIconURL"] as? String {
+                    onMessage?(iconURL)
+                }
+            }
+        }
+
+        let handler = IconHandler()
+        let script = PageIconChangeUserScript().userScript
+        let contentController = WKUserContentController()
+        contentController.add(handler, name: "swiftUIWebViewPageIconUpdated")
+        contentController.addUserScript(WKUserScript(
+            source: script.source,
+            injectionTime: script.injectionTime,
+            forMainFrameOnly: script.isForMainFrameOnly
+        ))
+        let config = WKWebViewConfiguration()
+        config.userContentController = contentController
+        config.websiteDataStore = .nonPersistent()
+        let webView = WKWebView(frame: .zero, configuration: config)
+        defer { contentController.removeScriptMessageHandler(forName: "swiftUIWebViewPageIconUpdated") }
+
+        let relativeExpectation = expectation(description: "Relative icon resolved against document.baseURI")
+        var receivedIcon: String?
+        handler.onMessage = { iconURL in
+            receivedIcon = iconURL
+            relativeExpectation.fulfill()
+        }
+        webView.loadHTMLString(
+            "<!doctype html><html><head><link rel='icon' href='icons/favicon.png'></head><body></body></html>",
+            baseURL: URL(string: "https://example.com/blog/post.html")!
+        )
+        await fulfillment(of: [relativeExpectation], timeout: 5)
+        XCTAssertEqual(receivedIcon, "https://example.com/blog/icons/favicon.png")
+
+        let baseExpectation = expectation(description: "Icon resolved against HTML <base>")
+        handler.onMessage = { iconURL in
+            receivedIcon = iconURL
+            baseExpectation.fulfill()
+        }
+        webView.loadHTMLString(
+            "<!doctype html><html><head><base href='/assets/'><link rel='icon' href='icons/favicon.png'></head><body></body></html>",
+            baseURL: URL(string: "https://example.com/blog/post.html")!
+        )
+        await fulfillment(of: [baseExpectation], timeout: 5)
+        XCTAssertEqual(receivedIcon, "https://example.com/assets/icons/favicon.png")
+
+        // Removing document.head must not throw when PageIconChangeUserScript initializes.
+        _ = try await webView.evaluateJavaScript("document.head && document.head.remove(); void 0;")
+        _ = try await webView.evaluateJavaScript(script.source)
+    }
 }

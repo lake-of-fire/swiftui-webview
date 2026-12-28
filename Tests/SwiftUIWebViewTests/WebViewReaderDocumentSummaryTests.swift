@@ -543,4 +543,30 @@ final class WebViewReaderDocumentSummaryTests: XCTestCase {
         withExtendedLifetime(replacementWebView) {}
     }
 
+    func testDidCommitClearsBoundDocumentStateAndError() {
+        var state = WebViewState.empty
+        state.hasReaderRenderReady = true
+        state.pageTitle = "Old Title"
+        state.pageHTML = "<p>Old</p>"
+        state.pageImageURL = URL(string: "https://example.com/old.png")
+        state.pageIconURL = URL(string: "https://example.com/old.ico")
+        state.error = URLError(.timedOut)
+        let binding = Binding(get: { state }, set: { state = $0 })
+        let navigator = WebViewNavigator()
+        let model = WebView(navigator: navigator, state: binding, scriptCaller: WebViewScriptCaller())
+        let coordinator = model.makeCoordinatorForTesting()
+        let webView = EnhancedWKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        coordinator.scheduleWebViewBinding(webView, paginationReason: "test.didCommit.reset")
+        defer { coordinator.tearDownBindingsForDetachedWebView(webView) }
+
+        coordinator.webView(webView, didCommit: nil)
+
+        XCTAssertFalse(state.hasReaderRenderReady)
+        XCTAssertNil(state.pageTitle)
+        XCTAssertNil(state.pageHTML)
+        XCTAssertNil(state.pageImageURL)
+        XCTAssertNil(state.pageIconURL)
+        XCTAssertNil(state.error)
+    }
+
 }

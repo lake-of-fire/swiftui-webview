@@ -1563,7 +1563,8 @@ public class WebViewCoordinator: NSObject {
         backList: [WKBackForwardListItem]? = nil,
         forwardList: [WKBackForwardListItem]? = nil,
         urlTransitionIntent: WebViewURLTransitionIntent? = nil,
-        error: Error? = nil
+        error: Error? = nil,
+        resetDocumentState: Bool = false
     ) -> WebViewState {
         let publicationSource = navigator.webView
         let publicationBinding = publicationSource.flatMap { javaScriptBindingToken(for: $0) }
@@ -1604,6 +1605,16 @@ public class WebViewCoordinator: NSObject {
             && newState.urlTransitionIntent?.id != urlTransitionIntent?.id
         if pageURLChanged || urlTransitionIntent != nil {
             newState.urlTransitionIntent = urlTransitionIntent
+        }
+        if resetDocumentState {
+            newState.pageImageURL = nil
+            newState.pageIconURL = nil
+            newState.pageTitle = nil
+            newState.pageHTML = nil
+            newState.hasReaderRenderReady = false
+            if error == nil {
+                newState.error = nil
+            }
         }
         //        debugPrint("# new state:", newState, "old:", webView.state)
         webView.state = newState
@@ -2371,22 +2382,17 @@ extension WebViewCoordinator: WKNavigationDelegate {
         }
 #endif
         let isCurrentCallback = navigationCallbackFence(for: webView)
-        var newState = setLoading(
+        let newState = setLoading(
             true,
             pageURL: webView.url,
             isProvisionallyNavigating: false,
             committedNavigationProgressID: navigator.progressIdentity(
                 forCommittedNavigation: navigation,
                 in: webView
-            )
+            ),
+            resetDocumentState: true
         )
         guard isCurrentCallback() else { return }
-        newState.pageImageURL = nil
-        newState.pageIconURL = nil
-        newState.pageTitle = nil
-        newState.pageHTML = nil
-        newState.hasReaderRenderReady = false
-        newState.error = nil
         onDocumentContextInvalidated?(newState, .navigationCommitted)
         guard isCurrentCallback() else { return }
         onNavigationCommitted?(newState)
