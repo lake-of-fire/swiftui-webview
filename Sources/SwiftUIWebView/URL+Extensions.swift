@@ -15,7 +15,7 @@ extension URL {
 
       let textToReplace = stripWWWSubdomainOnly ? "^(www)\\." : "^(www|mobile|m)\\."
 
-      if let range = host.range(of: textToReplace, options: .regularExpression) {
+      if let range = host.range(of: textToReplace, options: [.regularExpression, .caseInsensitive]) {
         host.replaceSubrange(range, with: "")
       }
 

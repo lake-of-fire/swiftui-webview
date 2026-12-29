@@ -82,10 +82,10 @@ public struct EBookSlideRGBA: Equatable, Sendable {
     public let isDisplayP3: Bool
 
     public init(r: Double, g: Double, b: Double, a: Double = 1.0, isDisplayP3: Bool = false) {
-        self.r = max(0, min(1, r))
-        self.g = max(0, min(1, g))
-        self.b = max(0, min(1, b))
-        self.a = max(0, min(1, a))
+        self.r = r.isFinite ? max(0, min(1, r)) : 0
+        self.g = g.isFinite ? max(0, min(1, g)) : 0
+        self.b = b.isFinite ? max(0, min(1, b)) : 0
+        self.a = a.isFinite ? max(0, min(1, a)) : 0
         self.isDisplayP3 = isDisplayP3
     }
 
@@ -136,9 +136,11 @@ public enum EBookSlideGeometry {
             return EBookSlideRGBA(r: 0, g: 0, b: 0, a: 1)
         }
         if trimmed.hasPrefix("#") {
-            let hex = String(trimmed.dropFirst())
-            var value: UInt64 = 0
-            guard Scanner(string: hex).scanHexInt64(&value) else { return nil }
+            let hex = trimmed.dropFirst()
+            guard hex.utf8.allSatisfy({ ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }),
+                  let value = UInt64(hex, radix: 16) else {
+                return nil
+            }
             switch hex.count {
             case 3:
                 return EBookSlideRGBA(
@@ -176,28 +178,35 @@ public enum EBookSlideGeometry {
                 return nil
             }
         }
-        if trimmed.hasPrefix("rgb(") || trimmed.hasPrefix("rgba("),
-           let openParen = trimmed.firstIndex(of: "("),
-           let closeParen = trimmed.lastIndex(of: ")"),
-           openParen < closeParen {
-            let inner = trimmed[trimmed.index(after: openParen)..<closeParen]
+        if (trimmed.hasPrefix("rgb(") || trimmed.hasPrefix("rgba(")),
+           trimmed.hasSuffix(")"),
+           let openParen = trimmed.firstIndex(of: "(") {
+            let inner = trimmed[trimmed.index(after: openParen)..<trimmed.index(before: trimmed.endIndex)]
+            guard !inner.contains("("), !inner.contains(")") else { return nil }
             let cleaned = inner.replacingOccurrences(of: ",", with: " ").replacingOccurrences(of: "/", with: " ")
             let tokens = cleaned.split(whereSeparator: { $0.isWhitespace })
-            if tokens.count >= 3 {
+            if tokens.count == 3 || tokens.count == 4 {
                 let parseChan: (Substring) -> Double? = { tok in
-                    if tok.hasSuffix("%"), let pct = Double(tok.dropLast()) { return pct / 100.0 }
-                    if let val = Double(tok) { return val / 255.0 }
-                    return nil
+                    if tok.hasSuffix("%") {
+                        guard let pct = Double(tok.dropLast()), pct.isFinite else { return nil }
+                        return pct / 100.0
+                    }
+                    guard let val = Double(tok), val.isFinite else { return nil }
+                    return val / 255.0
+                }
+                let parseAlpha: (Substring) -> Double? = { tok in
+                    if tok.hasSuffix("%") {
+                        guard let pct = Double(tok.dropLast()), pct.isFinite else { return nil }
+                        return pct / 100.0
+                    }
+                    guard let val = Double(tok), val.isFinite else { return nil }
+                    return val
                 }
                 if let r = parseChan(tokens[0]), let g = parseChan(tokens[1]), let b = parseChan(tokens[2]) {
                     let a: Double
-                    if tokens.count >= 4 {
-                        let aTok = tokens[3]
-                        if aTok.hasSuffix("%"), let pct = Double(aTok.dropLast()) {
-                            a = pct / 100.0
-                        } else {
-                            a = Double(aTok) ?? 1.0
-                        }
+                    if tokens.count == 4 {
+                        guard let parsedAlpha = parseAlpha(tokens[3]) else { return nil }
+                        a = parsedAlpha
                     } else {
                         a = 1.0
                     }
@@ -207,21 +216,31 @@ public enum EBookSlideGeometry {
             }
         }
         if trimmed.hasPrefix("color("),
-           let openParen = trimmed.firstIndex(of: "("),
-           let closeParen = trimmed.lastIndex(of: ")"),
-           openParen < closeParen {
-            let inner = trimmed[trimmed.index(after: openParen)..<closeParen]
+           trimmed.hasSuffix(")"),
+           let openParen = trimmed.firstIndex(of: "(") {
+            let inner = trimmed[trimmed.index(after: openParen)..<trimmed.index(before: trimmed.endIndex)]
+            guard !inner.contains("("), !inner.contains(")") else { return nil }
             let cleaned = inner.replacingOccurrences(of: "/", with: " ")
             let tokens = cleaned.split(whereSeparator: { $0.isWhitespace })
-            if tokens.count >= 4 {
+            if tokens.count == 4 || tokens.count == 5 {
                 let colorSpace = String(tokens[0])
                 if colorSpace == "srgb" || colorSpace == "display-p3" {
                     let parseUnit: (Substring) -> Double? = { tok in
-                        if tok.hasSuffix("%"), let pct = Double(tok.dropLast()) { return pct / 100.0 }
-                        return Double(tok)
+                        if tok.hasSuffix("%") {
+                            guard let pct = Double(tok.dropLast()), pct.isFinite else { return nil }
+                            return pct / 100.0
+                        }
+                        guard let val = Double(tok), val.isFinite else { return nil }
+                        return val
                     }
                     if let r = parseUnit(tokens[1]), let g = parseUnit(tokens[2]), let b = parseUnit(tokens[3]) {
-                        let a = tokens.count >= 5 ? (parseUnit(tokens[4]) ?? 1.0) : 1.0
+                        let a: Double
+                        if tokens.count == 5 {
+                            guard let parsedAlpha = parseUnit(tokens[4]) else { return nil }
+                            a = parsedAlpha
+                        } else {
+                            a = 1.0
+                        }
                         guard a > 0.01 else { return nil }
                         return EBookSlideRGBA(r: r, g: g, b: b, a: 1, isDisplayP3: colorSpace == "display-p3")
                     }
@@ -401,22 +420,28 @@ public enum EBookSlideGeometry {
         direction: Int
     ) -> Double {
         guard samples.count >= 2, releaseTimeMs.isFinite,
-              let latest = samples.last else { return 0 }
+              let latest = samples.last,
+              latest.timeMs.isFinite, latest.signed.isFinite else { return 0 }
+        let prev = samples[samples.count - 2]
+        guard prev.timeMs.isFinite, prev.signed.isFinite else { return 0 }
         if releaseTimeMs - latest.timeMs > flickMaxPauseMs { return 0 }
         let cutoff = releaseTimeMs - flickSampleWindowMs
-        let trailingDelta = latest.signed - samples[samples.count - 2].signed
+        let trailingDelta = latest.signed - prev.signed
         let trailingSign = trailingDelta > 0 ? 1 : (trailingDelta < 0 ? -1 : 0)
         var startIdx = samples.count - 2
-        while startIdx > 0 && samples[startIdx - 1].timeMs >= cutoff {
-            let stepDelta = samples[startIdx].signed - samples[startIdx - 1].signed
+        while startIdx > 0 {
+            let candidate = samples[startIdx - 1]
+            guard candidate.timeMs.isFinite, candidate.signed.isFinite,
+                  candidate.timeMs >= cutoff else { break }
+            let stepDelta = samples[startIdx].signed - candidate.signed
             let stepSign = stepDelta > 0 ? 1 : (stepDelta < 0 ? -1 : 0)
             if trailingSign != 0 && stepSign != 0 && stepSign != trailingSign { break }
             startIdx -= 1
         }
         let earliest = samples[startIdx]
         let dt = latest.timeMs - earliest.timeMs
-        guard dt >= flickMinDtMs && dt <= flickSampleWindowMs * 2 else { return 0 }
-        let deltaProgress = (latest.signed - earliest.signed) * Double(direction)
-        return deltaProgress / dt
+        guard dt.isFinite, dt >= flickMinDtMs && dt <= flickSampleWindowMs * 2 else { return 0 }
+        let velocity = ((latest.signed - earliest.signed) * Double(direction)) / dt
+        return velocity.isFinite ? velocity : 0
     }
 }
