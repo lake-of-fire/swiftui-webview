@@ -417,6 +417,9 @@ public class EnhancedWKWebView: WKWebView {
     }
 
     func resetPooledContentNavigation() {
+#if os(iOS)
+        invalidateReaderDocumentBackgroundApplication()
+#endif
         poolContentNavigationGate.resetNavigationOwnership()
     }
 
@@ -430,7 +433,10 @@ public class EnhancedWKWebView: WKWebView {
     func handleProvisionalNavigationStarted(
         _ navigation: WKNavigation?
     ) -> WebViewNavigationCallbackDisposition {
-        poolContentNavigationGate.handleProvisionalNavigationStarted(navigation)
+#if os(iOS)
+        invalidateReaderDocumentBackgroundApplication()
+#endif
+        return poolContentNavigationGate.handleProvisionalNavigationStarted(navigation)
     }
 
     @discardableResult
@@ -2121,8 +2127,31 @@ extension WKWebView {
         UIColor(config.backgroundColor)
     }
 
+    private static var readerDocumentBackgroundGenerationKey: UInt8 = 0
+
+    @MainActor
+    private var readerDocumentBackgroundGeneration: UInt64 {
+        get {
+            (objc_getAssociatedObject(self, &Self.readerDocumentBackgroundGenerationKey) as? UInt64) ?? 0
+        }
+        set {
+            objc_setAssociatedObject(
+                self,
+                &Self.readerDocumentBackgroundGenerationKey,
+                newValue,
+                .OBJC_ASSOCIATION_RETAIN_NONATOMIC
+            )
+        }
+    }
+
+    @MainActor
+    func invalidateReaderDocumentBackgroundApplication() {
+        readerDocumentBackgroundGeneration &+= 1
+    }
+
     @MainActor
     func applyUnderPageFallbackBackgroundColor(config: WebViewConfig) {
+        invalidateReaderDocumentBackgroundApplication()
         let fallbackColor = underPageFallbackBackgroundColor(config: config)
         if #available(iOS 15.0, *) {
             underPageBackgroundColor = fallbackColor
@@ -2163,6 +2192,9 @@ extension WKWebView {
 
     func applyConfiguredBackgroundForReaderDocumentIfNeeded(config: WebViewConfig, reason: String) {
         guard config.usesConfiguredBackgroundForReaderDocuments else { return }
+        invalidateReaderDocumentBackgroundApplication()
+        let generation = readerDocumentBackgroundGeneration
+        let expectedURL = self.url
         let js = """
         (function() {
           const body = document.body;
@@ -2170,7 +2202,10 @@ extension WKWebView {
         })()
         """
         evaluateJavaScript(js) { [weak self] result, _ in
-            guard let self, result as? Bool == true else { return }
+            guard let self,
+                  self.readerDocumentBackgroundGeneration == generation,
+                  self.url == expectedURL,
+                  result as? Bool == true else { return }
             let resolvedColor = UIColor(config.backgroundColor)
             self.underPageBackgroundColor = resolvedColor
             self.scrollView.backgroundColor = resolvedColor

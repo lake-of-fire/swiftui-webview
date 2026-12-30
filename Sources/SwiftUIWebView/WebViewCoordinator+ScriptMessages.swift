@@ -12,6 +12,11 @@ extension WebViewCoordinator: WKScriptMessageHandler {
         return .some(text)
     }
 
+    nonisolated static func isAllowedMetadataImageURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased() else { return false }
+        return scheme == "http" || scheme == "https"
+    }
+
     public func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let sourceWebView = message.webView,
               admitsScriptMessage(
@@ -77,21 +82,25 @@ extension WebViewCoordinator: WKScriptMessageHandler {
             )
             return
         } else if message.name == "swiftUIWebViewImageUpdated" {
-            guard let body = message.body as? [String: Any],
+            guard message.frameInfo.isMainFrame,
+                  let body = message.body as? [String: Any],
                   let imageURLRaw = body["imageURL"] as? String,
                   let urlRaw = body["url"] as? String,
                   let url = URL(string: urlRaw),
                   let imageURL = URL(string: imageURLRaw),
+                  Self.isAllowedMetadataImageURL(imageURL),
                   url == webView.state.pageURL else { return }
             var newState = webView.state
             newState.pageImageURL = imageURL
             webView.state = newState
         } else if message.name == "swiftUIWebViewPageIconUpdated" {
-            guard let body = message.body as? [String: Any],
+            guard message.frameInfo.isMainFrame,
+                  let body = message.body as? [String: Any],
                   let imageURLRaw = body["pageIconURL"] as? String,
                   let urlRaw = body["url"] as? String,
                   let url = URL(string: urlRaw),
                   let imageURL = URL(string: imageURLRaw),
+                  Self.isAllowedMetadataImageURL(imageURL),
                   url == webView.state.pageURL else { return }
             var newState = webView.state
             newState.pageIconURL = imageURL
