@@ -1403,43 +1403,52 @@ extension WebView {
 
     @MainActor
     func updateCoordinatorBindings(context: Context) {
-        context.coordinator.config = config
-        context.coordinator.messageHandlers = webViewMessageHandlers
-        context.coordinator.onNavigationCommitted = onNavigationCommitted
-        context.coordinator.onNavigationFinished = onNavigationFinished
-        context.coordinator.onNavigationFailed = onNavigationFailed
-        context.coordinator.onNavigationFailedWithDisposition = onNavigationFailedWithDisposition
-        context.coordinator.onDocumentContextInvalidated = onDocumentContextInvalidated
-        context.coordinator.onMainFrameDocument = onMainFrameDocument
-        context.coordinator.onURLChanged = onURLChanged
-        context.coordinator.onNavigationAction = onNavigationAction
-        context.coordinator.onScrollBottomStateChanged = onScrollBottomStateChanged
-        context.coordinator.shouldSuppressNativeDownwardNavigationHide = shouldSuppressNativeDownwardNavigationHide
+        updateCoordinatorBindings(on: context.coordinator, messageHandlers: webViewMessageHandlers)
+    }
+
+    @MainActor
+    func updateCoordinatorBindings(
+        on coordinator: WebViewCoordinator,
+        messageHandlers: WebViewMessageHandlers
+    ) {
+        coordinator.webView = self
+        coordinator.config = config
+        coordinator.messageHandlers = messageHandlers
+        coordinator.onNavigationCommitted = onNavigationCommitted
+        coordinator.onNavigationFinished = onNavigationFinished
+        coordinator.onNavigationFailed = onNavigationFailed
+        coordinator.onNavigationFailedWithDisposition = onNavigationFailedWithDisposition
+        coordinator.onDocumentContextInvalidated = onDocumentContextInvalidated
+        coordinator.onMainFrameDocument = onMainFrameDocument
+        coordinator.onURLChanged = onURLChanged
+        coordinator.onNavigationAction = onNavigationAction
+        coordinator.onScrollBottomStateChanged = onScrollBottomStateChanged
+        coordinator.shouldSuppressNativeDownwardNavigationHide = shouldSuppressNativeDownwardNavigationHide
 #if os(iOS)
-        if let webView = context.coordinator.navigator.webView {
-            context.coordinator.installScrollBottomStateObservations(for: webView.scrollView)
+        if let webView = coordinator.navigator.webView {
+            coordinator.installScrollBottomStateObservations(for: webView.scrollView)
         }
 #endif
 #if os(iOS)
-        let unloadOwnershipChanged = context.coordinator.lifecycleConfig != lifecycleConfig
+        let unloadOwnershipChanged = coordinator.lifecycleConfig != lifecycleConfig
         if unloadOwnershipChanged || !lifecycleConfig.autoUnloadOnDisappear {
-            context.coordinator.cancelPendingWebViewUnload()
+            coordinator.cancelPendingWebViewUnload()
         }
-        context.coordinator.discardSnapshotPresentationIfContentIdentityChanged(
+        coordinator.discardSnapshotPresentationIfContentIdentityChanged(
             to: lifecycleConfig.snapshotCacheKey
         )
 #endif
-        context.coordinator.webViewPool = resolvedWebViewPool
-        context.coordinator.lifecycleConfig = lifecycleConfig
+        coordinator.webViewPool = resolvedWebViewPool
+        coordinator.lifecycleConfig = lifecycleConfig
         if lifecycleConfig.idleLoadURL != nil {
-            context.coordinator.navigator.attachFallbackURL = lifecycleConfig.idleLoadURL
+            coordinator.navigator.attachFallbackURL = lifecycleConfig.idleLoadURL
         }
-        context.coordinator.navigator.forceClearLoadingIndicatorsHandler = { [weak coordinator = context.coordinator] reason, pageURL in
+        coordinator.navigator.forceClearLoadingIndicatorsHandler = { [weak coordinator] reason, pageURL in
             coordinator?.forceClearLoadingIndicators(reason: reason, pageURL: pageURL)
         }
-        context.coordinator.hideNavigationDueToScroll = $hideNavigationDueToScroll
-        context.coordinator.syncHideNavigationDueToScrollFromHost(hideNavigationDueToScroll)
-        context.coordinator.textSelection = $textSelection
+        coordinator.hideNavigationDueToScroll = $hideNavigationDueToScroll
+        coordinator.syncHideNavigationDueToScrollFromHost(hideNavigationDueToScroll)
+        coordinator.textSelection = $textSelection
     }
 
     @MainActor

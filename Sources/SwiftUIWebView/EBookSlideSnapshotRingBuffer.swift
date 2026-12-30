@@ -18,8 +18,8 @@ public struct EBookSlideSnapshotContext: Equatable, Hashable, Sendable {
         self.sectionIndex = sectionIndex
         self.totalPages = totalPages
         self.presentationSignature = presentationSignature
-        let w = viewportSize.width.isFinite ? Int((max(0, viewportSize.width) * 10).rounded()) : 0
-        let h = viewportSize.height.isFinite ? Int((max(0, viewportSize.height) * 10).rounded()) : 0
+        let w = sanitizedDeciPoints(viewportSize.width, clampNegativeToZero: true)
+        let h = sanitizedDeciPoints(viewportSize.height, clampNegativeToZero: true)
         self.viewportSizeDeciPoints = (w, h)
     }
 

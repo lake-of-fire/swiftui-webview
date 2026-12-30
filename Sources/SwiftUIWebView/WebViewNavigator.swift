@@ -1721,8 +1721,13 @@ public class WebViewNavigator: NSObject, ObservableObject {
     }
 
     @MainActor
+    private static let emptyBackForwardList: WKBackForwardList = {
+        WKWebView(frame: .zero, configuration: WKWebViewConfiguration()).backForwardList
+    }()
+
+    @MainActor
     public var backForwardList: WKBackForwardList {
-        return webView?.backForwardList ?? WKBackForwardList()
+        webView?.backForwardList ?? Self.emptyBackForwardList
     }
     
     @MainActor

@@ -17,7 +17,7 @@ import AppKit
 
 @MainActor
 public class WebViewCoordinator: NSObject {
-    let webView: WebView
+    var webView: WebView
 #if os(macOS)
     var makeOpenPanel: @MainActor () -> NSOpenPanel = { NSOpenPanel() }
 #endif
@@ -2851,8 +2851,8 @@ extension WebViewCoordinator: WKNavigationDelegate {
                         ownedBy: contentRulesBypassOwner,
                         on: webView
                     )
+                    setLoading(false, isProvisionallyNavigating: false)
                 }
-                setLoading(false, isProvisionallyNavigating: false)
                 return (.cancel, preferences)
             }
         }

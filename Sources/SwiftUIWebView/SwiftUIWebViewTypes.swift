@@ -1501,7 +1501,7 @@ public struct WebViewUserScript: Equatable, Hashable, Sendable {
 
     public func applies(to url: URL?) -> Bool {
         if !allowedDomains.isEmpty {
-            guard let host = url?.domainURL.host, allowedDomains.contains(host) else {
+            guard let host = url?.domainURL.host?.lowercased(), allowedDomains.contains(host) else {
                 return false
             }
         }
@@ -1536,13 +1536,14 @@ public struct WebViewUserScript: Equatable, Hashable, Sendable {
         allowedSchemes: Set<String> = Set(),
         excludedSchemes: Set<String> = Set()
     ) {
+        let normalizedAllowedDomains = Set(allowedDomains.map { $0.lowercased() })
         let normalizedAllowedSchemes = Set(allowedSchemes.map { $0.lowercased() })
         let normalizedExcludedSchemes = Set(excludedSchemes.map { $0.lowercased() })
         self.source = source
         self.injectionTime = injectionTime
         self.isForMainFrameOnly = forMainFrameOnly
         self.world = world
-        self.allowedDomains = allowedDomains
+        self.allowedDomains = normalizedAllowedDomains
         self.allowedSchemes = normalizedAllowedSchemes
         self.excludedSchemes = normalizedExcludedSchemes
         self.configurationSignatureComponent = [
@@ -1550,7 +1551,7 @@ public struct WebViewUserScript: Equatable, Hashable, Sendable {
             "\(injectionTime.rawValue)",
             "\(forMainFrameOnly)",
             "\(world.map { String(describing: $0) } ?? "nil")",
-            allowedDomains.sorted().joined(separator: ","),
+            normalizedAllowedDomains.sorted().joined(separator: ","),
             normalizedAllowedSchemes.sorted().joined(separator: ","),
             normalizedExcludedSchemes.sorted().joined(separator: ","),
         ].joined(separator: "|")

@@ -169,6 +169,20 @@ public enum WebViewSnapshotColorScheme: Int, Sendable {
     case unspecified
 }
 
+func sanitizedDeciPoints(_ value: CGFloat, clampNegativeToZero: Bool) -> Int {
+    guard value.isFinite else { return 0 }
+    let clampedInput = clampNegativeToZero ? max(0, value) : value
+    let scaled = (Double(clampedInput) * 10.0).rounded()
+    guard scaled.isFinite else { return clampedInput < 0 ? Int.min : Int.max }
+    let maxRepresentable = Double(Int.max).nextDown
+    if scaled >= maxRepresentable { return Int.max }
+    if !clampNegativeToZero {
+        let minRepresentable = Double(Int.min).nextUp
+        if scaled <= minRepresentable { return Int.min }
+    }
+    return Int(scaled)
+}
+
 public struct WebViewSnapshotCacheKey: Hashable, Sendable {
     public let htmlHash: Int
     public let htmlLength: Int
@@ -183,7 +197,7 @@ public struct WebViewSnapshotCacheKey: Hashable, Sendable {
     ) {
         self.htmlHash = htmlHash
         self.htmlLength = htmlLength
-        self.widthBucket = Int((width * 10).rounded())
+        self.widthBucket = sanitizedDeciPoints(width, clampNegativeToZero: false)
         self.colorScheme = colorScheme
     }
 
