@@ -39,7 +39,7 @@ final class WebViewNavigationIntentTests: XCTestCase {
         configuration.websiteDataStore = .nonPersistent()
         configuration.setURLSchemeHandler(probe, forURLScheme: "fixture")
         configuration.setURLSchemeHandler(probe, forURLScheme: "internal")
-        let view = EnhancedWKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480), configuration: configuration)
+        let view = IssuedRequestProbeWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480), configuration: configuration)
         let navigator = WebViewNavigator()
         navigator.shouldLoadFallbackOnAttach = false
         let model = WebView(navigator: navigator, state: .constant(.empty))
@@ -86,8 +86,15 @@ final class WebViewNavigationIntentTests: XCTestCase {
         }
         let firstFinished = expectation(description: "request finished")
         probe.finished = { _ in firstFinished.fulfill() }
-        navigator.load(URLRequest(url: URL(string: "fixture://local/article")!))
+        let firstURL = URL(string: "fixture://local/article")!
+        view.refusedRequestURL = firstURL
+        let intent = navigator.beginNavigationIntent()
+        guard case .issued(let receipt) = navigator.dispatch(URLRequest(url: firstURL), for: intent) else {
+            return XCTFail("The first native refusal must leave the request accepted for retry")
+        }
         let first = try XCTUnwrap(navigator.issuedNavigationIdentity)
+        XCTAssertEqual(receipt.issuedNavigationIdentity, first)
+        XCTAssertEqual(view.refusedRequests, 1)
         await fulfillment(of: [firstFinished], timeout: 10)
         XCTAssertTrue(navigator.isCurrent(first), "Native policy/start/commit must keep the exact request")
         XCTAssertNil(navigator.issuedDataNavigationIdentity)
@@ -105,6 +112,38 @@ final class WebViewNavigationIntentTests: XCTestCase {
         _ = await coordinator.webView(view, decidePolicyFor: oldPolicy, preferences: WKWebpagePreferences())
         XCTAssertTrue(navigator.isCurrent(reload), "An older failed navigation or policy cannot retire the successor")
 
+        XCTAssertFalse(view.canGoForward)
+        var displacedReload: WKNavigation?
+        view.afterReloadStarts = { navigation in
+            displacedReload = navigation
+            navigator.goForward()
+        }
+        navigator.reloadWithoutContentRules()
+        XCTAssertEqual(view.navigationCallbackDisposition(try XCTUnwrap(displacedReload)), .stale)
+        XCTAssertFalse(navigator.peekContentRulesBypass(for: view))
+
+        let successorURL = URL(string: "fixture://local/reentrant-reload-successor")!
+        let successorFinished = expectation(description: "request issued during native reload finished")
+        probe.finished = { source in
+            guard source.url == successorURL else { return }
+            probe.finished = nil
+            successorFinished.fulfill()
+        }
+        var successorIdentity: WebViewNavigator.IssuedNavigationIdentity?
+        var supersededReload: WKNavigation?
+        view.afterReloadStarts = { navigation in
+            supersededReload = navigation
+            navigator.load(URLRequest(url: successorURL))
+            successorIdentity = navigator.issuedNavigationIdentity
+        }
+        navigator.reloadWithoutContentRules()
+        let successor = try XCTUnwrap(successorIdentity)
+        XCTAssertTrue(navigator.isCurrent(successor))
+        XCTAssertEqual(view.navigationCallbackDisposition(try XCTUnwrap(supersededReload)), .stale)
+        XCTAssertFalse(navigator.peekContentRulesBypass(for: view))
+        await fulfillment(of: [successorFinished], timeout: 10)
+        XCTAssertTrue(navigator.isCurrent(successor), "Reload completion cannot replace its reentrant successor")
+
         let stagedFinished = expectation(description: "owned blank stage and final reader request finished")
         let target = URL(string: "internal://local/load/reader?reader-url=https%3A%2F%2Fexample.com%2Farticle")!
         probe.finished = { source in
@@ -118,7 +157,7 @@ final class WebViewNavigationIntentTests: XCTestCase {
         await fulfillment(of: [stagedFinished], timeout: 15)
         XCTAssertTrue(probe.committedURLs.contains("about:blank"))
         XCTAssertTrue(navigator.isCurrent(staged), "Owned blank staging and final native request share one producer")
-        XCTAssertFalse(navigator.isCurrent(reload))
+        XCTAssertFalse(navigator.isCurrent(successor))
         let blankNavigation = try XCTUnwrap(probe.committedNavigations["about:blank"])
         coordinator.webView(view, didStartProvisionalNavigation: blankNavigation)
         coordinator.webView(view, didCommit: blankNavigation)
@@ -152,6 +191,7 @@ final class WebViewNavigationIntentTests: XCTestCase {
             return XCTFail("Current reservation must dispatch")
         }
         XCTAssertTrue(navigator.isCurrent(receipt))
+        XCTAssertTrue(navigator.isCurrent(receipt.issuedNavigationIdentity))
         XCTAssertFalse(navigator.isCurrent(reserved))
         navigator.load(URLRequest(url: url))
         XCTAssertFalse(navigator.isCurrent(receipt))
@@ -379,6 +419,26 @@ final class WebViewNavigationIntentTests: XCTestCase {
         let expectedReplacementProgressID = try XCTUnwrap(replacementProgressID)
         XCTAssertEqual(replacementProgressSourceID, expectedReplacementProgressID)
         XCTAssertEqual(navigator.issuedNavigationProgressSourceID, expectedReplacementProgressID)
+
+        // A real Reader Mode render transfers only restore ownership. It does
+        // not make the original native request current for playback or reload.
+        probe.finished = nil
+        observeHistoryCommit = nil
+        let linked = try XCTUnwrap(navigator.latestRequestReceipt)
+        XCTAssertTrue(linked.issuedNavigationIdentity.matchesProgressID(expectedReplacementProgressID))
+        let prepared = try XCTUnwrap(navigator.loadPreparedData(
+            Data("<p>Reader</p>".utf8), mimeType: "text/html", characterEncodingName: "utf-8",
+            baseURL: secondURL, progressSourceID: expectedReplacementProgressID
+        ))
+        XCTAssertEqual(navigator.latestRequestReceipt, linked)
+        XCTAssertFalse(navigator.isCurrent(linked))
+        XCTAssertTrue(navigator.isCurrent(prepared))
+        XCTAssertNil(navigator.loadPreparedData(
+            Data(), mimeType: "text/html", characterEncodingName: "utf-8",
+            baseURL: secondURL, progressSourceID: expectedReplacementProgressID
+        ))
+        XCTAssertEqual(navigator.latestRequestReceipt, linked)
+        XCTAssertTrue(navigator.isCurrent(prepared))
     }
 
     func testRefusedAndReplayedReservationsCannotChangeActualRequest() {
@@ -458,6 +518,30 @@ final class WebViewNavigationIntentTests: XCTestCase {
         let nextIntent = navigator.beginNavigationIntent()
         navigator.webView = replacement
         XCTAssertTrue(navigator.isCurrent(nextIntent))
+    }
+}
+
+@MainActor
+private final class IssuedRequestProbeWebView: EnhancedWKWebView {
+    var refusedRequestURL: URL?
+    var afterReloadStarts: ((WKNavigation?) -> Void)?
+    private(set) var refusedRequests = 0
+
+    override func load(_ request: URLRequest) -> WKNavigation? {
+        if let refusedRequestURL, request.url == refusedRequestURL {
+            self.refusedRequestURL = nil
+            refusedRequests += 1
+            return nil
+        }
+        return super.load(request)
+    }
+
+    override func reload() -> WKNavigation? {
+        let navigation = super.reload()
+        let action = afterReloadStarts
+        afterReloadStarts = nil
+        action?(navigation)
+        return navigation
     }
 }
 

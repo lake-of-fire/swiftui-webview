@@ -298,7 +298,7 @@ extension WebViewCoordinator: UIScrollViewDelegate {
                 return
             }
             // A failed renderer wait does not sample geometry or retry. A later native
-            // geometry event can still recover after resolving the document's axis.
+            // geometry event can still recover after requiring the document's axis.
             guard error == nil else {
                 publication.rendererWaitState = .needsScrollSemantics
                 return
@@ -418,6 +418,7 @@ extension WebViewCoordinator: UIScrollViewDelegate {
         }
     }
 
+    @MainActor
     internal func refreshNavigationScrollSemantics(
         _ scrollView: UIScrollView, completing publication: InitialScrollBottomPublication? = nil
     ) {
