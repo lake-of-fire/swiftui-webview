@@ -1760,13 +1760,37 @@ extension WebViewCoordinator: WKUIDelegate {
         return nil
     }
     
+    nonisolated static func isHostBlocked(_ host: String, blockedHosts: Set<String>) -> Bool {
+        let normalizedHost = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !normalizedHost.isEmpty else { return false }
+        return blockedHosts.contains { rawBlocked in
+            let blocked = rawBlocked.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            guard !blocked.isEmpty else { return false }
+            return normalizedHost == blocked || normalizedHost.hasSuffix("." + blocked)
+        }
+    }
+
+    nonisolated static func sanitizedDownloadFilename(_ suggestedFilename: String) -> String {
+        let trimmed = suggestedFilename.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate = (trimmed as NSString).lastPathComponent
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candidate.isEmpty,
+              candidate != ".",
+              candidate != "..",
+              candidate != "/",
+              !candidate.contains("/"),
+              !candidate.contains("\0") else {
+            return "download"
+        }
+        return candidate
+    }
+
 #if os(macOS)
     public func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String) async -> URL? {
         guard let documentsDirectory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
             return nil
         }
-        let sanitizedFilename = (suggestedFilename as NSString).lastPathComponent
-        let filename = sanitizedFilename.isEmpty ? "download" : sanitizedFilename
+        let filename = Self.sanitizedDownloadFilename(suggestedFilename)
         return documentsDirectory.appendingPathComponent(filename, isDirectory: false)
     }
     
@@ -2704,7 +2728,7 @@ extension WebViewCoordinator: WKNavigationDelegate {
         let canonicalRequestedURL = canonicalContentURLForReaderLoader(navigationAction.request.url)
             ?? navigationAction.request.url
         if let host = canonicalRequestedURL?.host, let blockedHosts = self.webView.blockedHosts {
-            if blockedHosts.contains(where: { host.contains($0) }) {
+            if Self.isHostBlocked(host, blockedHosts: blockedHosts) {
                 if isInternalReaderLoaderNavigation {
                     navigator.clearActiveInternalReaderLoadSignal(matching: activeInternalReaderLoadID)
                 }

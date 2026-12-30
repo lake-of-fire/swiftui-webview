@@ -1548,26 +1548,48 @@ struct ImageChangeUserScript {
     
     init() {
         let contents = """
-var lastURL;
-new MutationObserver(function(mutations) {
-    let node = document.querySelector('head meta[property="og:image"]')
-    if (node && window.webkit) {
-        let url = node.getAttribute('content')
-        if (lastURL === url) { return }
-        window.webkit.messageHandlers.swiftUIWebViewImageUpdated.postMessage({
-            imageURL: url, url: window.location.href})
-        lastURL = url
-    } else if (window.webkit) {
-        let node = document.querySelector('#reader-header img')
-        if (node && window.webkit) {
-            let url = node.getAttribute('src')
-            if (lastURL === url) { return }
-            window.webkit.messageHandlers.swiftUIWebViewImageUpdated.postMessage({
-                imageURL: url, url: window.location.href})
-            lastURL = url
+(function() {
+    var lastURL = null;
+
+    function resolveURL(rawURL) {
+        if (!rawURL) return null;
+        try {
+            return new URL(rawURL, document.baseURI).href;
+        } catch (e) {
+            return null;
         }
     }
-}).observe(document, {childList: true, subtree: true, attributes: true, attributeOldValue: false, attributeFilter: ['property', 'content']})
+
+    function postImageURL(rawURL) {
+        if (!window.webkit || !window.webkit.messageHandlers || !window.webkit.messageHandlers.swiftUIWebViewImageUpdated) {
+            return;
+        }
+        var url = resolveURL(rawURL);
+        if (!url || lastURL === url) { return; }
+        window.webkit.messageHandlers.swiftUIWebViewImageUpdated.postMessage({
+            imageURL: url, url: window.location.href
+        });
+        lastURL = url;
+    }
+
+    new MutationObserver(function() {
+        var ogNode = document.querySelector('head meta[property="og:image"]');
+        if (ogNode) {
+            postImageURL(ogNode.getAttribute('content'));
+            return;
+        }
+        var headerImg = document.querySelector('#reader-header img');
+        if (headerImg) {
+            postImageURL(headerImg.getAttribute('src'));
+        }
+    }).observe(document, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeOldValue: false,
+        attributeFilter: ['property', 'content', 'src']
+    });
+})();
 """
         userScript = WebViewUserScript(
             source: contents,
