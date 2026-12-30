@@ -17,7 +17,7 @@ import AppKit
 
 @MainActor
 public class WebViewCoordinator: NSObject {
-    let webView: WebView
+    var webView: WebView
     
     var navigator: WebViewNavigator
     var scriptCaller: WebViewScriptCaller?
@@ -2737,8 +2737,8 @@ extension WebViewCoordinator: WKNavigationDelegate {
                         ownedBy: contentRulesBypassOwner,
                         on: webView
                     )
+                    setLoading(false, isProvisionallyNavigating: false)
                 }
-                setLoading(false, isProvisionallyNavigating: false)
                 return (.cancel, preferences)
             }
         }
