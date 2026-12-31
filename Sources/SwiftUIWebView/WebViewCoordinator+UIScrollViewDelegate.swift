@@ -418,6 +418,7 @@ extension WebViewCoordinator: UIScrollViewDelegate {
         }
     }
 
+    @MainActor
     internal func refreshNavigationScrollSemantics(
         _ scrollView: UIScrollView, completing publication: InitialScrollBottomPublication? = nil
     ) {

@@ -1929,8 +1929,11 @@ extension WebViewCoordinator: WKNavigationDelegate {
            enhanced.recordStartupPreloadFinish(navigation) {
             return
         }
-        guard ownsWebView(webView),
-              !navigator.isRetiredIssuedStagingNavigation(navigation, in: webView) else { return }
+        guard ownsWebView(webView) else { return }
+        if navigator.isDisplacedNavigation(navigation, in: webView) {
+            restoreConfiguredContentRulesAfterBypassIfNeeded(on: webView, navigation: navigation)
+            return
+        }
         if let enhanced = webView as? EnhancedWKWebView {
             flushPendingStartupPreloadReconciliationIfNeeded(
                 inlineBeforeFinishFor: navigation,
@@ -2099,8 +2102,11 @@ extension WebViewCoordinator: WKNavigationDelegate {
            enhanced.recordStartupPreloadFailure(navigation) {
             return
         }
-        guard ownsWebView(webView),
-              !navigator.isRetiredIssuedStagingNavigation(navigation, in: webView) else { return }
+        guard ownsWebView(webView) else { return }
+        if navigator.isDisplacedNavigation(navigation, in: webView) {
+            restoreConfiguredContentRulesAfterBypassIfNeeded(on: webView, navigation: navigation)
+            return
+        }
         clearPendingStartupPreloadReconciliationIfNeeded(for: webView, navigation: navigation)
         let navigationDisposition = (webView as? EnhancedWKWebView)?
             .handleNavigationFailed(navigation) ?? .unknown
@@ -2212,8 +2218,11 @@ extension WebViewCoordinator: WKNavigationDelegate {
            enhanced.recordStartupPreloadFailure(navigation) {
             return
         }
-        guard ownsWebView(webView),
-              !navigator.isRetiredIssuedStagingNavigation(navigation, in: webView) else { return }
+        guard ownsWebView(webView) else { return }
+        if navigator.isDisplacedNavigation(navigation, in: webView) {
+            restoreConfiguredContentRulesAfterBypassIfNeeded(on: webView, navigation: navigation)
+            return
+        }
         clearPendingStartupPreloadReconciliationIfNeeded(for: webView, navigation: navigation)
         let navigationDisposition = (webView as? EnhancedWKWebView)?
             .handleNavigationFailed(navigation) ?? .unknown
@@ -2348,7 +2357,7 @@ extension WebViewCoordinator: WKNavigationDelegate {
            enhanced.recordStartupPreloadCommit(navigation) {
             return
         }
-        guard !navigator.isRetiredIssuedStagingNavigation(navigation, in: webView) else { return }
+        guard !navigator.isDisplacedNavigation(navigation, in: webView) else { return }
         // A replacement binding remains pending until its first committed
         // document. The commit callback is that ownership boundary; claim it
         // before applying document-generation fencing so the outgoing view
@@ -2504,7 +2513,7 @@ extension WebViewCoordinator: WKNavigationDelegate {
     @MainActor
     public func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         guard ownsWebView(webView),
-              !navigator.isRetiredIssuedStagingNavigation(navigation, in: webView) else { return }
+              !navigator.isDisplacedNavigation(navigation, in: webView) else { return }
         if let enhancedWebView = webView as? EnhancedWKWebView,
            enhancedWebView.handleProvisionalNavigationStarted(navigation) == .stale {
             return

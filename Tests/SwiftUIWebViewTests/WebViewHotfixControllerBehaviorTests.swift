@@ -1,4 +1,5 @@
 #if os(iOS)
+import Combine
 import SwiftUI
 import UIKit
 import WebKit
@@ -364,6 +365,34 @@ final class WebViewHotfixControllerBehaviorTests: XCTestCase {
         coordinator.tearDownBindingsForDetachedWebView(web)
         coordinator.setWebView(web)
         XCTAssertEqual(web.requests.count, 2, "The successor's own start must consume its request before reattachment")
+    }
+
+    func testExhaustedNativeRetriesPreserveAcceptedRequestForRestoreRecovery() async throws {
+        let (navigator, coordinator, web, window) = requestHost()
+        defer {
+            coordinator.tearDownBindingsForDetachedWebView(web)
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        web.requestsToRefuse = .max
+        let request = URLRequest(url: try XCTUnwrap(URL(string: "https://pending.example/exhausted")))
+        guard case let .issued(receipt) = navigator.dispatch(request, for: navigator.navigationIntent) else {
+            return XCTFail("The request must be accepted before native retries begin")
+        }
+        let retired = expectation(description: "Exhausted native retries retire progress")
+        let observer = navigator.$issuedNavigationProgressID.dropFirst().filter { $0 == nil }.first().sink { _ in
+            retired.fulfill()
+        }
+        defer { observer.cancel() }
+
+        coordinator.setWebView(web)
+        await fulfillment(of: [retired], timeout: 12)
+        XCTAssertGreaterThan(web.requests.count, 1)
+        XCTAssertFalse(navigator.isCurrent(receipt.issuedNavigationIdentity))
+        XCTAssertEqual(navigator.latestRequestReceipt, receipt)
+        let requestCount = web.requests.count
+        navigator.handleWindowAttachmentChanged(webView: web)
+        XCTAssertEqual(web.requests.count, requestCount)
     }
 
     func testNilReturnRetryCannotReplayAfterPreparedDataSupersedesRequest() async throws {
