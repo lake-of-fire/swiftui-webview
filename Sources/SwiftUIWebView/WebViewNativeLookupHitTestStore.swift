@@ -704,6 +704,49 @@ public final class WebViewNativeLookupHitTestStore {
         }
     }
 
+    /// Find the nearest ink on either side of a gap or fragment edge in
+    /// one pass. Return points just inside the actual fragments so callers
+    /// can apply their normal exact-hit, frame and viewport checks.
+    public func lookupRailNeighbors(
+        at point: CGPoint, vertical: Bool, maximumGap: CGFloat,
+        in containerSize: CGSize, coordinateViewWindowOrigin: CGPoint
+    ) -> (before: CGPoint?, after: CGPoint?) {
+        guard isEnabled, maximumGap.isFinite, maximumGap >= 0 else { return (nil, nil) }
+        var before: CGPoint?, after: CGPoint?
+        var backward = maximumGap, forward = maximumGap
+        func shifted(_ distance: CGFloat) -> CGPoint {
+            vertical ? CGPoint(x: point.x, y: point.y + distance)
+                     : CGPoint(x: point.x + distance, y: point.y)
+        }
+        for entry in entries {
+            let local = rebasedHitTestPoint(
+                point, containerSize: containerSize, coordinateViewWindowMinY: nil,
+                coordinateViewWindowOrigin: coordinateViewWindowOrigin,
+                targetCoordinateOriginInWindow: entry.target.coordinateOriginInWindow
+            ).point
+            let along = vertical ? local.y : local.x
+            for rect in entry.rects {
+                guard vertical ? (local.x >= rect.minX && local.x < rect.maxX)
+                               : (local.y >= rect.minY && local.y < rect.maxY) else { continue }
+                let end = vertical ? rect.maxY : rect.maxX
+                let start = vertical ? rect.minY : rect.minX
+                // Some adjoining glyphs overlap by a fraction of a point.
+                // Use only the portion extending past the queried edge.
+                let left = min(along, end)
+                let right = max(along, start)
+                if start < left, along - left <= backward {
+                    backward = along - left
+                    before = shifted(-backward - min(0.125, (left - start) / 2))
+                }
+                if right < end, right - along <= forward {
+                    forward = right - along
+                    after = shifted(forward + min(0.125, (end - right) / 2))
+                }
+            }
+        }
+        return (before, after)
+    }
+
     /// Resolves an exact component rectangle first, then permits the configured hit slop.
     ///
     /// Ordinary lookup interaction must use ``hitTarget(at:in:coordinateViewWindowMinY:coordinateViewWindowOrigin:)``
