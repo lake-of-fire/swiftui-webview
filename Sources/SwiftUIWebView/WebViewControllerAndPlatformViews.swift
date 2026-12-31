@@ -648,7 +648,7 @@ private final class NativeLookupHitTestOverlayView: UIView {
 
 /// Track only touches in the underlying web view. Article lookups use DOM taps,
 /// whereas ebooks use native targets. Neither tap path needs to own the drag.
-private final class LookupOutsideDragRecognizer: UIGestureRecognizer {
+private final class LookupOutsideDragRecognizer: UIGestureRecognizer, UIGestureRecognizerDelegate {
     weak var store: WebViewNativeLookupHitTestStore?
     weak var tapRecognizer: NativeLookupHitTestTapGestureRecognizer?
     private var origin: CGPoint?
@@ -656,6 +656,14 @@ private final class LookupOutsideDragRecognizer: UIGestureRecognizer {
     private var beganAt: TimeInterval = 0
     private var checkedSelectionStart = false
     private weak var selectionOwner: (any WebViewLookupSelectionDragDelegate)?
+
+    override init(target: Any?, action: Selector?) {
+        super.init(target: target, action: action)
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+        delegate = self
+    }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         if state == .began {
@@ -757,9 +765,33 @@ private final class LookupOutsideDragRecognizer: UIGestureRecognizer {
         super.reset()
     }
 
+    /// Only prevent high-level web gestures (scroll, tap, long-press, pinch,
+    /// swipe). Preventing WebKit's internal touch/deferral recognizers
+    /// (`UIWebTouchEventsGestureRecognizer`, `WKDeferringGestureRecognizer`)
+    /// wedges gesture deferral so subsequent taps stop reaching the DOM.
+    private static func isPreventableWebGesture(_ other: UIGestureRecognizer) -> Bool {
+        if other is UIScreenEdgePanGestureRecognizer { return false }
+        return other is UIPanGestureRecognizer
+            || other is UITapGestureRecognizer
+            || other is UILongPressGestureRecognizer
+            || other is UIPinchGestureRecognizer
+            || other is UISwipeGestureRecognizer
+    }
+
+    override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool {
+        Self.isPreventableWebGesture(preventedGestureRecognizer)
+    }
+
     override func canBePrevented(by other: UIGestureRecognizer) -> Bool {
-        if other is UIScreenEdgePanGestureRecognizer { return true }
-        return !(other is UIPanGestureRecognizer) && super.canBePrevented(by: other)
+        other is UIScreenEdgePanGestureRecognizer
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        !Self.isPreventableWebGesture(otherGestureRecognizer)
+            && !(otherGestureRecognizer is UIScreenEdgePanGestureRecognizer)
     }
 }
 
@@ -2076,8 +2108,10 @@ public class WebViewController: UIViewController {
         NSLayoutConstraint.activate(webViewConstraints)
         attachSlideTransitionOverlay()
         lookupOutsideDrag.tapRecognizer = nativeLookupHitTestGestureRecognizer
-        lookupOutsideDrag.delaysTouchesEnded = false
-        webView.addGestureRecognizer(lookupOutsideDrag)
+        if lookupOutsideDrag.view !== view {
+            lookupOutsideDrag.view?.removeGestureRecognizer(lookupOutsideDrag)
+            view.addGestureRecognizer(lookupOutsideDrag)
+        }
         attachNativeLookupHitTestOverlay()
         ensureSubviewZOrder()
     }
