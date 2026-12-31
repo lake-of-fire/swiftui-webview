@@ -155,7 +155,18 @@ public struct WebViewNativeLookupHit {
     }
 }
 
+/// Coordinates are in the web view's window. The original owner keeps
+/// receiving the stroke even when a lookup changes under the finger.
+@MainActor
+public protocol WebViewLookupSelectionDragDelegate: AnyObject {
+    func stopSelectionMomentum()
+    func beginSelectionDrag(at origin: CGPoint, initialTranslation: CGSize, timestamp: TimeInterval) -> Bool
+    func moveSelectionDrag(by translation: CGSize, timestamp: TimeInterval)
+    func finishSelectionDrag(cancelled: Bool, timestamp: TimeInterval)
+}
+
 public final class WebViewNativeLookupHitTestStore {
+    @MainActor public weak var selectionDragDelegate: (any WebViewLookupSelectionDragDelegate)?
     public static let lookupDismissalPaginationSuppressionJS = """
         if (typeof globalThis.manabiSuppressLookupPagination === 'function') {
             globalThis.manabiSuppressLookupPagination(700);
@@ -522,6 +533,9 @@ public final class WebViewNativeLookupHitTestStore {
     func lookupDismissalInteractionID(startY: CGFloat, windowBottom: CGFloat, bottomInset: CGFloat) -> UUID? {
         guard startY < windowBottom - max(0, bottomInset),
               hasActiveLookupForInteraction, !shouldPassThroughForWebTextSelection else { return nil }
+        // Freeze the destination before a queued coast step can change the
+        // generation between the next finger-down and the accepted tap.
+        selectionDragDelegate?.stopSelectionMomentum()
         return captureActiveLookupInteractionID()
     }
 
