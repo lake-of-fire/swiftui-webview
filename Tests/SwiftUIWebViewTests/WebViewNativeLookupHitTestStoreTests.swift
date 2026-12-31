@@ -149,6 +149,27 @@ final class WebViewNativeLookupHitTestStoreTests: XCTestCase {
         XCTAssertFalse(store.matchesActiveLookupTarget(secondTarget))
     }
 
+    func testNewDocumentTouchStopsMomentumBeforeCapturingTheTapGeneration() {
+        @MainActor final class Coast: WebViewLookupSelectionDragDelegate {
+            var advancing = true
+            func stopSelectionMomentum() { advancing = false }
+            func beginSelectionDrag(at origin: CGPoint, initialTranslation: CGSize, timestamp: TimeInterval) -> Bool { false }
+            func moveSelectionDrag(by translation: CGSize, timestamp: TimeInterval) {}
+            func finishSelectionDrag(cancelled: Bool, timestamp: TimeInterval) {}
+        }
+        let store = WebViewNativeLookupHitTestStore()
+        let coast = Coast()
+        store.selectionDragDelegate = coast
+        store.isLookupPresented = { true }
+        let id = UUID()
+        store.activeLookupInteractionID = { coast.advancing ? UUID() : id }
+        XCTAssertNil(store.lookupDismissalInteractionID(startY: 820, windowBottom: 844, bottomInset: 34))
+        XCTAssertTrue(coast.advancing)
+        let tap = store.lookupDismissalInteractionID(startY: 120, windowBottom: 844, bottomInset: 34)
+        XCTAssertEqual(tap, id)
+        XCTAssertTrue(store.isActiveLookupInteractionCurrent(tap))
+    }
+
     func testHomeIndicatorSwipeCannotAcquireLookupDismissalAtTouchDown() {
         let store = WebViewNativeLookupHitTestStore()
         let id = UUID()

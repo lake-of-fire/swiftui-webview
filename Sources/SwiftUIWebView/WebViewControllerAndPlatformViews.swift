@@ -542,7 +542,7 @@ public class EnhancedWKWebView: WKWebView {
 #if os(iOS)
 private final class NativeLookupHitTestOverlayView: UIView {
     private enum PressedSegmentStyle {
-        static let pressedStrokeAlpha: CGFloat = 0.8
+        static let pressedStrokeAlpha: CGFloat = 0.48
         static let strokeWidth: CGFloat = 1
         static let cornerRadius: CGFloat = 5
         static let inset: CGFloat = 0.5
@@ -653,6 +653,9 @@ private final class LookupOutsideDragRecognizer: UIGestureRecognizer {
     weak var tapRecognizer: NativeLookupHitTestTapGestureRecognizer?
     private var origin: CGPoint?
     private var interactionID: UUID?
+    private var beganAt: TimeInterval = 0
+    private var checkedSelectionStart = false
+    private weak var selectionOwner: (any WebViewLookupSelectionDragDelegate)?
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         if state == .began {
@@ -670,19 +673,42 @@ private final class LookupOutsideDragRecognizer: UIGestureRecognizer {
             return
         }
         origin = touch.location(in: window)
+        beganAt = event.timestamp
         interactionID = id
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
-        guard state == .possible, let origin, let interactionID, let touch = touches.first,
-              let store, let window = view?.window else { return }
+        guard state == .possible || selectionOwner != nil, let origin, let interactionID,
+              let touch = touches.first, let store, let window = view?.window else { return }
         guard event.allTouches?.count == 1, window.windowScene?.activationState != .foregroundInactive,
               window.windowScene?.activationState != .background else {
             finish(cancelled: true)
             return
         }
         let point = touch.location(in: window)
-        let distance = hypot(point.x - origin.x, point.y - origin.y)
+        let delta = CGSize(width: point.x - origin.x, height: point.y - origin.y)
+        let distance = hypot(delta.width, delta.height)
+        if let selectionOwner {
+            selectionOwner.moveSelectionDrag(by: delta, timestamp: event.timestamp)
+            return
+        }
+        // Decide once on initial intent. A scrolling gesture that later
+        // turns along the line must not be reclaimed by a nearby outline.
+        if !checkedSelectionStart, distance >= 6 {
+            checkedSelectionStart = true
+            if event.timestamp - beganAt < 0.42,
+               store.isActiveLookupInteractionCurrent(interactionID),
+               !store.shouldPassThroughForWebTextSelection,
+               let owner = store.selectionDragDelegate,
+               owner.beginSelectionDrag(at: origin, initialTranslation: delta, timestamp: beganAt) {
+                selectionOwner = owner
+                tapRecognizer?.cancelForExternalInteraction(reason: "lookupSelectionDrag")
+                state = .began
+                store.suppressPaginationAfterLookupDismissal()
+                owner.moveSelectionDrag(by: delta, timestamp: event.timestamp)
+                return
+            }
+        }
         guard store.beginLookupDismissalDrag(distance: distance, interactionID: interactionID) else { return }
         guard state == .possible, self.store === store, self.interactionID == interactionID else { return }
         tapRecognizer?.cancelForExternalInteraction(reason: "lookupOutsideDrag")
@@ -690,17 +716,30 @@ private final class LookupOutsideDragRecognizer: UIGestureRecognizer {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
-        finish(cancelled: false)
+        // UIKit can coalesce the final motion into touchesEnded. Commit
+        // that point before calculating momentum or releasing the owner.
+        if let selectionOwner, let origin, let window = view?.window, let touch = touches.first {
+            let point = touch.location(in: window)
+            selectionOwner.moveSelectionDrag(by: CGSize(width: point.x - origin.x, height: point.y - origin.y),
+                                             timestamp: event.timestamp)
+        }
+        finish(cancelled: false, timestamp: event.timestamp)
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
         finish(cancelled: true)
     }
 
-    func finish(cancelled: Bool) {
+    func finish(cancelled: Bool, timestamp: TimeInterval = 0) {
         guard interactionID != nil else { return }
         interactionID = nil
-        store?.endLookupDismissalDrag()
+        if let owner = selectionOwner {
+            selectionOwner = nil
+            owner.finishSelectionDrag(cancelled: cancelled, timestamp: timestamp)
+            store?.suppressPaginationAfterLookupDismissal()
+        } else {
+            store?.endLookupDismissalDrag()
+        }
         if state == .began {
             state = cancelled ? .cancelled : .ended
         } else if state == .possible {
@@ -709,6 +748,9 @@ private final class LookupOutsideDragRecognizer: UIGestureRecognizer {
     }
 
     override func reset() {
+        checkedSelectionStart = false
+        selectionOwner?.finishSelectionDrag(cancelled: true, timestamp: 0)
+        selectionOwner = nil
         if interactionID != nil { store?.endLookupDismissalDrag() }
         interactionID = nil
         origin = nil
@@ -829,7 +871,7 @@ private final class NativeLookupHitTestTapGestureRecognizer: UIGestureRecognizer
         let activeLookupElementID = store?.activeLookupElementID?()
         let hadActiveLookup = activeLookupElementID != nil
         touchStartWasActiveTarget = store?.matchesActiveLookupTarget(target) == true
-        if store?.showsPressedTargetOverlay == true {
+        if store?.showsPressedTargetOverlay == true, !touchStartWasActiveTarget {
             touchStartOverlay = coordinateView
             touchStartOverlay?.showPressedTarget(target)
         } else {
