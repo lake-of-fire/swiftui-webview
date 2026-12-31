@@ -134,13 +134,13 @@ extension WebViewCoordinator: WKScriptMessageHandler {
                requestedHideNavigation == currentHideNavigationDueToScroll {
                 return
             }
-            if !isNavigationStateMessage, navigator.nativeLookupHitTesting.handleUnhandledWebTap() {
-                return
-            }
             if !isNavigationStateMessage,
                let body = message.body as? [String: Any],
                let targetClosestSegment = body["targetClosestSegment"] as? String,
                !targetClosestSegment.isEmpty {
+                return
+            }
+            if !isNavigationStateMessage, navigator.nativeLookupHitTesting.handleUnhandledWebTap() {
                 return
             }
 #if DEBUG
