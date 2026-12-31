@@ -657,6 +657,8 @@ private final class LookupOutsideDragRecognizer: UIGestureRecognizer, UIGestureR
     private var checkedSelectionStart = false
     private weak var selectionOwner: (any WebViewLookupSelectionDragDelegate)?
 
+    private var isTrackingDrag: Bool { state == .began || state == .changed }
+
     override init(target: Any?, action: Selector?) {
         super.init(target: target, action: action)
         cancelsTouchesInView = false
@@ -666,7 +668,7 @@ private final class LookupOutsideDragRecognizer: UIGestureRecognizer, UIGestureR
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-        if state == .began {
+        if isTrackingDrag {
             for touch in touches { ignore(touch, for: event) }
             return
         }
@@ -697,6 +699,7 @@ private final class LookupOutsideDragRecognizer: UIGestureRecognizer, UIGestureR
         let delta = CGSize(width: point.x - origin.x, height: point.y - origin.y)
         let distance = hypot(delta.width, delta.height)
         if let selectionOwner {
+            state = .changed
             selectionOwner.moveSelectionDrag(by: delta, timestamp: event.timestamp)
             return
         }
@@ -739,30 +742,41 @@ private final class LookupOutsideDragRecognizer: UIGestureRecognizer, UIGestureR
     }
 
     func finish(cancelled: Bool, timestamp: TimeInterval = 0) {
-        guard interactionID != nil else { return }
-        interactionID = nil
-        if let owner = selectionOwner {
-            selectionOwner = nil
+        // Both recognized states must terminate before callbacks can
+        // detach the view or install the next interaction. Otherwise the
+        // next finger looks like an extra touch in the previous stroke.
+        let store = self.store
+        let owner = selectionOwner
+        let hadInteraction = interactionID != nil
+        clearStroke()
+        if isTrackingDrag {
+            state = cancelled ? .cancelled : .ended
+        } else if state == .possible && hadInteraction {
+            state = .failed
+        }
+        if let owner {
             owner.finishSelectionDrag(cancelled: cancelled, timestamp: timestamp)
             store?.suppressPaginationAfterLookupDismissal()
-        } else {
+        } else if hadInteraction {
             store?.endLookupDismissalDrag()
-        }
-        if state == .began {
-            state = cancelled ? .cancelled : .ended
-        } else if state == .possible {
-            state = .failed
         }
     }
 
-    override func reset() {
+    private func clearStroke() {
         checkedSelectionStart = false
-        selectionOwner?.finishSelectionDrag(cancelled: true, timestamp: 0)
         selectionOwner = nil
-        if interactionID != nil { store?.endLookupDismissalDrag() }
         interactionID = nil
         origin = nil
+    }
+
+    override func reset() {
+        // UIKit may reset without a terminal touch on interruption.
+        let owner = selectionOwner
+        let dismissing = interactionID != nil && owner == nil
+        clearStroke()
         super.reset()
+        owner?.finishSelectionDrag(cancelled: true, timestamp: 0)
+        if dismissing { store?.endLookupDismissalDrag() }
     }
 
     /// Only prevent high-level web gestures (scroll, tap, long-press, pinch,
