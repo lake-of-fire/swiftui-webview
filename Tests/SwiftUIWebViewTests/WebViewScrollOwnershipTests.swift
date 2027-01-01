@@ -52,7 +52,7 @@ private final class BottomNavigationProbe: NSObject, WKNavigationDelegate {
 
 @MainActor
 private final class BottomLayoutHeldWebView: WKWebView {
-    enum ScrollSemantics { case vertical, horizontal, unavailable }
+    enum ScrollSemantics { case vertical, horizontal, unknown, unavailable }
     private var heldSemantics: [@MainActor @Sendable (Any?, Error?) -> Void] = []
     var holdsScrollSemantics = false
     var nextScrollSemantics: ScrollSemantics?
@@ -85,6 +85,8 @@ private final class BottomLayoutHeldWebView: WKWebView {
             completionHandler?(["axis": "vertical", "horizontalForwardSign": 1], nil)
         case .horizontal:
             completionHandler?(["axis": "horizontal", "horizontalForwardSign": 1], nil)
+        case .unknown:
+            completionHandler?(["axis": "unknown"], nil)
         case .unavailable:
             completionHandler?(["axis": "vertical", "horizontalForwardSign": 1], URLError(.cannotDecodeContentData))
         }
@@ -103,19 +105,6 @@ private final class BottomLayoutHeldWebView: WKWebView {
         nextScrollSemantics = semantics
         defer { nextScrollSemantics = nil }
         layoutCompletions.removeFirst()(true, error)
-    }
-
-    var navigationScrollSemantics: [String: Any] = ["axis": "vertical", "horizontalForwardSign": 1]
-
-    override func evaluateJavaScript(
-        _ javaScriptString: String,
-        completionHandler: (@MainActor @Sendable (Any?, Error?) -> Void)? = nil
-    ) {
-        guard javaScriptString == WebViewNavigationScrollSemantics.javaScript else {
-            super.evaluateJavaScript(javaScriptString, completionHandler: completionHandler)
-            return
-        }
-        completionHandler?(navigationScrollSemantics, nil)
     }
 
     func discardLayoutCompletions() { layoutCompletions.removeAll() }
@@ -354,11 +343,11 @@ final class WebViewScrollOwnershipTests: XCTestCase {
         XCTAssertTrue(publications.isEmpty)
         coordinator.webView(view, didFinish: nil)
         XCTAssertTrue(view.layoutCompletions.isEmpty)
-        view.navigationScrollSemantics = ["axis": "unknown"]
+        view.nextScrollSemantics = .unknown
         view.scrollView.contentSize = CGSize(width: 960, height: 240)
         coordinator.scrollViewDidScroll(view.scrollView)
         XCTAssertTrue(publications.isEmpty, "Unknown semantics cannot publish with default vertical geometry")
-        view.navigationScrollSemantics = ["axis": "horizontal", "horizontalForwardSign": 1]
+        view.nextScrollSemantics = .horizontal
         coordinator.scrollViewDidScroll(view.scrollView)
         XCTAssertEqual(publications, [false])
         view.scrollView.contentOffset.x = 640
