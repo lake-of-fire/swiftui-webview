@@ -213,4 +213,47 @@ final class WebViewMainFrameDocumentsTests: XCTestCase {
         XCTAssertEqual(directMimeType, "text/html")
         XCTAssertEqual(directHTTPStatus, 200)
     }
+
+    func testLegacyFragmentAddChangeAndStripDoNotConsumeReload() throws {
+        let plain = try XCTUnwrap(URL(string: "https://example.org/article"))
+        let fragA = try XCTUnwrap(URL(string: "https://example.org/article#a"))
+        let fragB = try XCTUnwrap(URL(string: "https://example.org/article#b"))
+        let cases: [(from: URL, to: URL, type: WKNavigationType)] = [
+            (plain, fragA, .linkActivated),
+            (plain, fragA, .other),
+            (fragA, fragB, .other),
+            (fragA, plain, .linkActivated),
+            (fragA, plain, .other),
+        ]
+        for (from, to, navType) in cases {
+            var documents = WebViewMainFrameDocuments()
+            documents.allow(URLRequest(url: to), type: navType, navigation: nil, currentURL: from)
+            documents.beginPolicy()
+            let reloadNav = NSObject()
+            documents.allow(URLRequest(url: to), type: .reload, navigation: nil, currentURL: to)
+            documents.start(reloadNav)
+            documents.respond(URLResponse(url: to, mimeType: "text/html",
+                                          expectedContentLength: 4, textEncodingName: "utf-8"),
+                              navigation: nil)
+            guard case let .committed(_, _, req, type, mime, _) = documents.commit(reloadNav, url: to, item: nil)
+            else { return XCTFail("Missing commit for \(from) -> \(to)") }
+            XCTAssertEqual(req?.url, to, "\(from) -> \(to) (\(navType.rawValue))")
+            XCTAssertEqual(type, .reload, "\(from) -> \(to) (\(navType.rawValue))")
+            XCTAssertEqual(mime, "text/html", "\(from) -> \(to) (\(navType.rawValue))")
+        }
+
+        // Same-URL navigation on a fragment URL is a real load, not skipped.
+        var documents = WebViewMainFrameDocuments()
+        let nav = NSObject()
+        documents.allow(URLRequest(url: fragA), type: .reload, navigation: nil, currentURL: fragA)
+        documents.start(nav)
+        documents.respond(URLResponse(url: fragA, mimeType: "text/html",
+                                      expectedContentLength: 4, textEncodingName: "utf-8"),
+                          navigation: nil)
+        guard case let .committed(_, _, req, type, mime, _) = documents.commit(nav, url: fragA, item: nil)
+        else { return XCTFail("Missing commit for same-URL fragment reload") }
+        XCTAssertEqual(req?.url, fragA)
+        XCTAssertEqual(type, .reload)
+        XCTAssertEqual(mime, "text/html")
+    }
 }

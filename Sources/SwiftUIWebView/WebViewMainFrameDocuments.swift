@@ -41,11 +41,14 @@ struct WebViewMainFrameDocuments {
                         currentURL: URL? = nil) {
         accepted = nil
         if navigation == nil {
-            // A fragment link can finish without a provisional start. It
-            // provides no document evidence and must not poison a reload.
-            if type == .linkActivated, let url = request.url, let currentURL,
-               url.fragment != nil, url.absoluteString.split(separator: "#").first
-                == currentURL.absoluteString.split(separator: "#").first { return }
+            // A same-document fragment transition (add, change, or strip) can
+            // finish without a provisional start. It provides no document
+            // evidence and must not poison a reload.
+            if let url = request.url, let currentURL,
+               (url.fragment != nil || currentURL.fragment != nil),
+               url != currentURL,
+               url.absoluteString.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first
+                == currentURL.absoluteString.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first { return }
             guard !awaitingLegacyStart else { return }
             awaitingLegacyStart = true
         }

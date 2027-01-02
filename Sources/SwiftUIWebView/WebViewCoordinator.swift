@@ -1367,7 +1367,8 @@ public class WebViewCoordinator: NSObject {
         let previousWebView = navigator.webView
         invalidateForeignContentRulesApplication(on: webView)
         if previousWebView !== webView {
-            if previousWebView != nil {
+            if let previousWebView {
+                retireMainFrame(in: previousWebView)
                 invalidateDocumentCallbackContext()
                 hasCommittedDocument = false
                 scriptCaller?.removeAllMultiTargetFrames()
@@ -2489,12 +2490,10 @@ extension WebViewCoordinator: WKNavigationDelegate {
         guard isCurrentCallback() else { return }
         onDocumentContextInvalidated?(newState, .navigationCommitted)
         guard isCurrentCallback() else { return }
-        if let onMainFrameDocument {
-            let event = mainFrameDocuments.commit(navigation, url: newState.pageURL,
-                                                   item: webView.backForwardList.currentItem)
-            onMainFrameDocument(event, webView.configuration.websiteDataStore)
-            guard isCurrentCallback() else { return }
-        }
+        let event = mainFrameDocuments.commit(navigation, url: newState.pageURL,
+                                              item: webView.backForwardList.currentItem)
+        onMainFrameDocument?(event, webView.configuration.websiteDataStore)
+        guard isCurrentCallback() else { return }
         onNavigationCommitted?(newState)
         guard isCurrentCallback() else { return }
 #if os(iOS)
